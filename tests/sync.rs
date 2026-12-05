@@ -3,6 +3,7 @@ use axum::{body::Body, http::Request, http::StatusCode};
 use common::*;
 use serde_json::{Value, json};
 
+const I32: i64 = 2_147_483_648;
 const ID: &str = "11111111-2222-4333-8444-555555555555";
 
 fn content() -> Value {
@@ -75,7 +76,8 @@ async fn create_then_pull_round_trips_content_verbatim() {
     let (s, v) = push(&app, &tok, "/api/v1/sync/push", body(ID, None)).await;
     assert_eq!(s, StatusCode::OK);
     let t1 = v["updated_time"].as_i64().unwrap();
-    assert!(t1 > 0);
+    assert!(t1 > 0 && t1 < I32);
+    assert_eq!(t1, NOW_MS / 1000);
     let (s, v) = pull(&app, &tok, None).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["upserts"][0]["id"], ID);
@@ -84,6 +86,7 @@ async fn create_then_pull_round_trips_content_verbatim() {
     assert_eq!(v["upserts"][0]["updated_time"], t1);
     assert_eq!(v["upserts"][0]["created_time"], t1);
     assert_eq!(v["next_cursor"], t1);
+    assert!(v["upserts"][0]["created_time"].as_i64().unwrap() < I32);
     assert_eq!(v["deletes"], json!([]));
 }
 
@@ -144,6 +147,8 @@ async fn stale_update_is_409_minus_1() {
     assert_eq!(s, StatusCode::CONFLICT);
     assert_eq!(v["code"], -1);
     assert_eq!(v["server_profile"]["updated_time"], t2);
+    assert!(t2 < I32);
+    assert!(v["server_profile"]["updated_time"].as_i64().unwrap() < I32);
     assert_eq!(v["server_profile"]["id"], ID);
     assert_eq!(v["server_profile"]["name"], "PETG fast");
 }
@@ -250,7 +255,10 @@ async fn updated_time_strictly_increases_with_frozen_clock() {
         ts.push(v["updated_time"].as_i64().unwrap());
     }
     assert!(ts[0] < ts[1] && ts[1] < ts[2], "{ts:?}");
-    assert_eq!(ts[0], NOW_MS);
+    assert_eq!(
+        ts,
+        vec![NOW_MS / 1000, NOW_MS / 1000 + 1, NOW_MS / 1000 + 2]
+    );
 }
 
 #[tokio::test]
