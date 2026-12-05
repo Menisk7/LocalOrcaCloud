@@ -20,7 +20,7 @@ pub const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 pub fn test_app() -> (Router, AppState, Arc<AtomicI64>) {
     let t = Arc::new(AtomicI64::new(NOW_MS));
     let db = db::open_in_memory();
-    let secret = Arc::new(tokens::load_or_create_secret(&db));
+    let secret = Arc::new(tokens::load_or_create_secret(&db).unwrap());
     let state = AppState {
         db,
         secret,
@@ -81,7 +81,7 @@ pub async fn sign_in(app: &Router, state: &AppState, username: &str) -> serde_js
         "correct horse battery",
     )
     .unwrap();
-    let code = tokens::issue_auth_code(&state.db, (state.clock)(), &user.id, CHALLENGE);
+    let code = tokens::issue_auth_code(&state.db, (state.clock)(), &user.id, CHALLENGE).unwrap();
     let (status, _, v) = call(
         app,
         json_post(

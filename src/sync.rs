@@ -7,8 +7,8 @@
 //! `BEGIN IMMEDIATE` transaction so version assignment and the conflict check
 //! are atomic.
 
-use crate::db::Db;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use crate::db::{Db, lock};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -86,10 +86,6 @@ impl From<rusqlite::Error> for PushError {
     fn from(e: rusqlite::Error) -> Self {
         PushError::Store(e)
     }
-}
-
-fn lock(db: &Db) -> std::sync::MutexGuard<'_, Connection> {
-    db.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// All ids and times are the caller's; no query below ever omits `user_id`.

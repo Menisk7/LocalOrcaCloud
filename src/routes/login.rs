@@ -137,6 +137,10 @@ fn check_challenge(method: &str, challenge: &str) -> Result<(), Response> {
     }
 }
 
+fn code_error(_: tokens::TokenError) -> AccountError {
+    AccountError::Internal(anyhow::anyhow!("storing auth code failed"))
+}
+
 fn code_response(code: String) -> Response {
     Json(json!({"code": code})).into_response()
 }
@@ -173,7 +177,7 @@ async fn signin(State(state): State<AppState>, req: Request) -> Response {
     let challenge = body.code_challenge;
     let result = blocking(move || {
         let user = accounts::verify_login(&db, &body.username, &body.password)?;
-        Ok::<_, AccountError>(tokens::issue_auth_code(&db, now, &user.id, &challenge))
+        tokens::issue_auth_code(&db, now, &user.id, &challenge).map_err(code_error)
     })
     .await;
     match result {
@@ -210,12 +214,7 @@ async fn signup(State(state): State<AppState>, req: Request) -> Response {
             body.display_name.trim()
         };
         let user = accounts::create_user(&db, now, &body.username, display, &body.password)?;
-        Ok::<_, AccountError>(tokens::issue_auth_code(
-            &db,
-            now,
-            &user.id,
-            &body.code_challenge,
-        ))
+        tokens::issue_auth_code(&db, now, &user.id, &body.code_challenge).map_err(code_error)
     })
     .await;
     match result {

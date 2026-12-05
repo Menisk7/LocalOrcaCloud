@@ -1,4 +1,4 @@
-use crate::db::Db;
+use crate::db::{Db, lock};
 use argon2::Argon2;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use rand::Rng;
@@ -86,7 +86,7 @@ pub fn create_user(
     };
     let hash = hash_password(password)?;
     let id = uuid::Uuid::new_v4().to_string();
-    let conn = db.lock().unwrap();
+    let conn = lock(db);
     match conn.execute(
         "INSERT INTO users(id, username, display_name, password_hash, created_at) VALUES(?,?,?,?,?)",
         params![id, username, display_name, hash, now_ms],
@@ -104,7 +104,7 @@ pub fn create_user(
 pub fn verify_login(db: &Db, username: &str, password: &str) -> Result<User, AccountError> {
     let username = username.to_lowercase();
     let row = {
-        let conn = db.lock().unwrap();
+        let conn = lock(db);
         conn.query_row(
             "SELECT id, display_name, password_hash FROM users WHERE username=?",
             [&username],
@@ -133,7 +133,7 @@ pub fn verify_login(db: &Db, username: &str, password: &str) -> Result<User, Acc
 }
 
 pub fn find_by_id(db: &Db, id: &str) -> Result<User, AccountError> {
-    let conn = db.lock().unwrap();
+    let conn = lock(db);
     conn.query_row(
         "SELECT id, username, display_name FROM users WHERE id=?",
         [id],
@@ -152,7 +152,7 @@ fn row_to_user(r: &rusqlite::Row) -> rusqlite::Result<User> {
 }
 
 pub fn list_users(db: &Db) -> Vec<User> {
-    let conn = db.lock().unwrap();
+    let conn = lock(db);
     let Ok(mut stmt) =
         conn.prepare("SELECT id, username, display_name FROM users ORDER BY username")
     else {
@@ -180,7 +180,7 @@ pub fn reset_password(db: &Db, username: &str) -> Result<String, AccountError> {
         .map(char::from)
         .collect();
     let hash = hash_password(&new_pw)?;
-    let mut conn = db.lock().unwrap();
+    let mut conn = lock(db);
     let id = user_id(&conn, username)?;
     let tx = conn.transaction()?;
     tx.execute(
@@ -193,14 +193,14 @@ pub fn reset_password(db: &Db, username: &str) -> Result<String, AccountError> {
 }
 
 pub fn delete_user(db: &Db, username: &str) -> Result<(), AccountError> {
-    let conn = db.lock().unwrap();
+    let conn = lock(db);
     let id = user_id(&conn, username)?;
     conn.execute("DELETE FROM users WHERE id=?", [id])?;
     Ok(())
 }
 
 pub fn revoke_sessions(db: &Db, username: &str) -> Result<usize, AccountError> {
-    let conn = db.lock().unwrap();
+    let conn = lock(db);
     let id = user_id(&conn, username)?;
     Ok(conn.execute("UPDATE sessions SET revoked=1 WHERE user_id=?", [id])?)
 }
