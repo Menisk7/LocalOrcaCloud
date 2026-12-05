@@ -81,9 +81,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("loc.db");
         let db = open(&p).unwrap();
-        let v: i64 = db.lock().unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        let v: i64 = db
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(v, 1);
-        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         drop(db);
         open(&p).unwrap();
     }
@@ -92,10 +99,17 @@ mod tests {
     fn in_memory_has_tables_and_fk_cascade() {
         let db = open_in_memory();
         let c = db.lock().unwrap();
-        c.execute("INSERT INTO users VALUES('u','n','N','h',1)", []).unwrap();
-        c.execute("INSERT INTO sessions(id,user_id,created_at) VALUES('s','u',1)", []).unwrap();
+        c.execute("INSERT INTO users VALUES('u','n','N','h',1)", [])
+            .unwrap();
+        c.execute(
+            "INSERT INTO sessions(id,user_id,created_at) VALUES('s','u',1)",
+            [],
+        )
+        .unwrap();
         c.execute("DELETE FROM users", []).unwrap();
-        let n: i64 = c.query_row("SELECT count(*) FROM sessions", [], |r| r.get(0)).unwrap();
+        let n: i64 = c
+            .query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(n, 0);
     }
 }
