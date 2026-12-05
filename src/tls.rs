@@ -1,0 +1,359 @@
+//! Per-instance local CA and server certificate.
+//!
+//! The CA is created once and never regenerated (PCs install it once); the
+//! server certificate is re-issued from it when the SAN list changes or it is
+//! close to expiry.
+
+use anyhow::{Context, anyhow, bail};
+use axum_server::tls_rustls::RustlsConfig;
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+    Issuer, KeyPair, KeyUsagePurpose,
+};
+use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use time::{Duration, OffsetDateTime};
+
+const CA_DAYS: i64 = 3650;
+const SERVER_DAYS: i64 = 825;
+const RENEW_BEFORE_SECS: i64 = 30 * 86400;
+
+#[derive(Debug, Clone)]
+pub struct CertPaths {
+    pub ca_cert: PathBuf,
+    pub server_cert: PathBuf,
+    pub server_key: PathBuf,
+}
+
+fn write_file(path: &Path, bytes: &[u8], mode: u32) -> anyhow::Result<()> {
+    // Write to a private temp file, then rename, so a crash never leaves a
+    // half-written certificate or key.
+    let tmp = path.with_extension("tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&tmp)
+        .with_context(|| format!("creating {}", tmp.display()))?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+fn pem_to_der(pem: &str) -> anyhow::Result<Vec<u8>> {
+    rustls_pemfile::certs(&mut pem.as_bytes())
+        .next()
+        .ok_or_else(|| anyhow!("no certificate in PEM"))?
+        .map(|c| c.to_vec())
+        .map_err(Into::into)
+}
+
+fn load_ca(dir: &Path) -> Option<(String, KeyPair)> {
+    let cert = std::fs::read_to_string(dir.join("ca.crt")).ok()?;
+    let key = std::fs::read_to_string(dir.join("ca.key")).ok()?;
+    let key = KeyPair::from_pem(&key).ok()?;
+    pem_to_der(&cert).ok()?;
+    Some((cert, key))
+}
+
+fn create_ca(dir: &Path) -> anyhow::Result<(String, KeyPair)> {
+    let key = KeyPair::generate()?;
+    let suffix = hex::encode(rand_bytes::<4>());
+    let mut params = CertificateParams::default();
+    let mut dn = DistinguishedName::new();
+    dn.push(
+        DnType::CommonName,
+        format!("LocalOrcaCloud Local CA ({suffix})"),
+    );
+    params.distinguished_name = dn;
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let now = OffsetDateTime::now_utc();
+    params.not_before = now - Duration::hours(1);
+    params.not_after = now + Duration::days(CA_DAYS);
+    let cert = params.self_signed(&key)?;
+    let pem = cert.pem();
+    write_file(&dir.join("ca.key"), key.serialize_pem().as_bytes(), 0o600)?;
+    write_file(&dir.join("ca.crt"), pem.as_bytes(), 0o644)?;
+    Ok((pem, key))
+}
+
+fn rand_bytes<const N: usize>() -> [u8; N] {
+    use rand::RngCore;
+    let mut b = [0u8; N];
+    rand::rngs::OsRng.fill_bytes(&mut b);
+    b
+}
+
+fn server_cert_current(dir: &Path, sans: &[String]) -> bool {
+    let read = |n: &str| std::fs::read_to_string(dir.join(n)).ok();
+    let (Some(crt), Some(listed), true) = (
+        read("server.crt"),
+        read("server.sans"),
+        dir.join("server.key").exists(),
+    ) else {
+        return false;
+    };
+    if listed
+        .lines()
+        .map(str::trim)
+        .ne(sans.iter().map(String::as_str))
+    {
+        return false;
+    }
+    let Ok(der) = pem_to_der(&crt) else {
+        return false;
+    };
+    let Ok((_, x)) = x509_parser::parse_x509_certificate(&der) else {
+        return false;
+    };
+    x.validity().not_after.timestamp() - OffsetDateTime::now_utc().unix_timestamp()
+        > RENEW_BEFORE_SECS
+}
+
+fn issue_server(dir: &Path, sans: &[String], ca_pem: &str, ca_key: KeyPair) -> anyhow::Result<()> {
+    let issuer = Issuer::from_ca_cert_pem(ca_pem, ca_key).context("loading CA for signing")?;
+    let key = KeyPair::generate()?;
+    // `new` turns IP literals into IP SANs and everything else into DNS SANs.
+    let mut params =
+        CertificateParams::new(sans.to_vec()).context("invalid hostname for certificate")?;
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, sans[0].clone());
+    params.distinguished_name = dn;
+    params.is_ca = IsCa::NoCa;
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let now = OffsetDateTime::now_utc();
+    params.not_before = now - Duration::hours(1);
+    params.not_after = now + Duration::days(SERVER_DAYS);
+    let cert = params.signed_by(&key, &issuer)?;
+    // Key first: a crash between writes then just triggers a re-issue.
+    write_file(
+        &dir.join("server.key"),
+        key.serialize_pem().as_bytes(),
+        0o600,
+    )?;
+    write_file(&dir.join("server.crt"), cert.pem().as_bytes(), 0o644)?;
+    write_file(
+        &dir.join("server.sans"),
+        format!("{}\n", sans.join("\n")).as_bytes(),
+        0o644,
+    )?;
+    Ok(())
+}
+
+/// Creates (once) the CA and (re)issues the server certificate as needed.
+pub fn ensure_certs(dir: &Path, hostnames: &[String]) -> anyhow::Result<CertPaths> {
+    let sans: Vec<String> = hostnames
+        .iter()
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .collect();
+    if sans.is_empty() {
+        bail!("at least one hostname is required for the server certificate");
+    }
+    std::fs::create_dir_all(dir)?;
+    let (ca_pem, ca_key, ca_new) = match load_ca(dir) {
+        Some((p, k)) => (p, k, false),
+        None => {
+            let (p, k) = create_ca(dir)?;
+            (p, k, true)
+        }
+    };
+    if ca_new || !server_cert_current(dir, &sans) {
+        issue_server(dir, &sans, &ca_pem, ca_key)?;
+    }
+    Ok(CertPaths {
+        ca_cert: dir.join("ca.crt"),
+        server_cert: dir.join("server.crt"),
+        server_key: dir.join("server.key"),
+    })
+}
+
+/// SHA-256 of the certificate DER, uppercase hex, colon-separated.
+pub fn fingerprint_sha256(cert_pem: &str) -> String {
+    let der = pem_to_der(cert_pem).unwrap_or_default();
+    Sha256::digest(&der)
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// The `ring` provider. Deprecated upstream only for lacking post-quantum
+/// suites; chosen deliberately so the static musl build needs no aws-lc.
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+/// Installs `ring` as the process-wide rustls provider (idempotent).
+pub fn install_crypto_provider() {
+    let _ = ring_provider().install_default();
+}
+
+/// rustls server config with TLS 1.2 and 1.3 (Orca on Windows caps at 1.2).
+pub fn rustls_config(paths: &CertPaths) -> anyhow::Result<RustlsConfig> {
+    let certs = rustls_pemfile::certs(&mut std::fs::read(&paths.server_cert)?.as_slice())
+        .collect::<Result<Vec<_>, _>>()?;
+    let key = rustls_pemfile::private_key(&mut std::fs::read(&paths.server_key)?.as_slice())?
+        .ok_or_else(|| anyhow!("no private key in {}", paths.server_key.display()))?;
+    let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(ring_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)?;
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(RustlsConfig::from_config(Arc::new(cfg)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::RootCertStore;
+    use rustls::client::WebPkiServerVerifier;
+    use rustls::client::danger::ServerCertVerifier;
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    fn der(path: &Path) -> CertificateDer<'static> {
+        let pem = fs::read(path).unwrap();
+        rustls_pemfile::certs(&mut pem.as_slice())
+            .next()
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn ensure_certs_is_stable_across_runs() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        let a = ensure_certs(d, &["orca.lan".into()]).unwrap();
+        let ca1 = fs::read(&a.ca_cert).unwrap();
+        let srv1 = fs::read(&a.server_cert).unwrap();
+        ensure_certs(d, &["orca.lan".into()]).unwrap();
+        assert_eq!(fs::read(&a.ca_cert).unwrap(), ca1);
+        assert_eq!(fs::read(&a.server_cert).unwrap(), srv1);
+        assert_eq!(
+            fs::read_to_string(d.join("server.sans")).unwrap().trim(),
+            "orca.lan"
+        );
+    }
+
+    #[test]
+    fn san_change_reissues_server_cert_same_ca() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        let a = ensure_certs(d, &["orca.lan".into()]).unwrap();
+        let (ca1, srv1) = (
+            fs::read(&a.ca_cert).unwrap(),
+            fs::read(&a.server_cert).unwrap(),
+        );
+        ensure_certs(d, &["orca.lan".into(), "192.168.1.20".into()]).unwrap();
+        assert_eq!(fs::read(&a.ca_cert).unwrap(), ca1);
+        let srv2 = fs::read(&a.server_cert).unwrap();
+        assert_ne!(srv2, srv1);
+        let c = der(&a.server_cert);
+        let (_, x) = x509_parser::parse_x509_certificate(&c).unwrap();
+        let san = x.subject_alternative_name().unwrap().unwrap();
+        assert!(san.value.general_names.iter().any(|g| matches!(
+            g,
+            x509_parser::extensions::GeneralName::IPAddress(b) if *b == [192, 168, 1, 20]
+        )));
+        assert!(
+            san.value
+                .general_names
+                .iter()
+                .any(|g| matches!(g, x509_parser::extensions::GeneralName::DNSName("orca.lan")))
+        );
+        // still chains to the unchanged CA
+        verify(&a, "orca.lan");
+    }
+
+    fn verify(a: &CertPaths, name: &'static str) {
+        install_crypto_provider();
+        let mut roots = RootCertStore::empty();
+        roots.add(der(&a.ca_cert)).unwrap();
+        let v = WebPkiServerVerifier::builder(Arc::new(roots))
+            .build()
+            .unwrap();
+        v.verify_server_cert(
+            &der(&a.server_cert),
+            &[],
+            &ServerName::try_from(name).unwrap(),
+            &[],
+            UnixTime::now(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn server_cert_chains_to_ca() {
+        let t = tempfile::tempdir().unwrap();
+        let a = ensure_certs(t.path(), &["orca.lan".into(), "localhost".into()]).unwrap();
+        verify(&a, "orca.lan");
+        verify(&a, "localhost");
+    }
+
+    #[test]
+    fn ca_is_constrained_and_named() {
+        let t = tempfile::tempdir().unwrap();
+        let a = ensure_certs(t.path(), &["orca.lan".into()]).unwrap();
+        let c = der(&a.ca_cert);
+        let (_, x) = x509_parser::parse_x509_certificate(&c).unwrap();
+        let bc = x.basic_constraints().unwrap().unwrap().value;
+        assert!(bc.ca);
+        assert_eq!(bc.path_len_constraint, Some(0));
+        let cn = x
+            .subject()
+            .iter_common_name()
+            .next()
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert!(cn.starts_with("LocalOrcaCloud Local CA ("), "{cn}");
+        let days =
+            (x.validity().not_after.timestamp() - x.validity().not_before.timestamp()) / 86400;
+        assert!(days >= 3650, "{days}");
+    }
+
+    #[test]
+    fn keys_are_0600() {
+        let t = tempfile::tempdir().unwrap();
+        let a = ensure_certs(t.path(), &["orca.lan".into()]).unwrap();
+        for p in [t.path().join("ca.key"), a.server_key.clone()] {
+            assert_eq!(
+                fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "{p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fingerprint_is_colon_hex_uppercase() {
+        let t = tempfile::tempdir().unwrap();
+        let a = ensure_certs(t.path(), &["orca.lan".into()]).unwrap();
+        let f = fingerprint_sha256(&fs::read_to_string(&a.ca_cert).unwrap());
+        assert_eq!(f.len(), 32 * 3 - 1);
+        assert!(f.split(':').all(|p| {
+            p.len() == 2
+                && p.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+        }));
+    }
+
+    #[tokio::test]
+    async fn rustls_config_loads() {
+        let t = tempfile::tempdir().unwrap();
+        let a = ensure_certs(t.path(), &["orca.lan".into()]).unwrap();
+        install_crypto_provider();
+        rustls_config(&a).unwrap();
+    }
+}

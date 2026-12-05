@@ -1,0 +1,184 @@
+//! Listeners: the main router (HTTPS or plain HTTP) and the CA download port.
+
+use crate::{
+    app::{AppState, build_router},
+    clock,
+    config::{Config, TlsMode},
+    db, tls, tokens,
+};
+use axum::{
+    Router,
+    http::{HeaderValue, header},
+    response::IntoResponse,
+    routing::get,
+};
+use axum_server::{Handle, tls_rustls::from_tcp_rustls};
+use std::{
+    net::{SocketAddr, TcpListener},
+    os::unix::fs::DirBuilderExt,
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::sync::oneshot;
+use tower_http::trace::{DefaultOnResponse, TraceLayer};
+use tracing::{Level, info, info_span, warn};
+
+const GRACE: Duration = Duration::from_secs(10);
+
+fn private_dir(p: &Path) -> anyhow::Result<()> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(p)?;
+    Ok(())
+}
+
+fn bind(port: u16) -> anyhow::Result<(TcpListener, u16)> {
+    let l = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port)))?;
+    let p = l.local_addr()?.port();
+    Ok((l, p))
+}
+
+fn ca_router(ca_pem: String, fingerprint: String) -> Router {
+    let help = format!(
+        "LocalOrcaCloud local CA\n\n\
+         Download: /ca.crt\n\
+         SHA-256 fingerprint: {fingerprint}\n\n\
+         Install this certificate as a trusted root on each PC that runs OrcaSlicer\n\
+         (Windows: Trusted Root Certification Authorities; Linux: update-ca-certificates\n\
+         or trust anchor; macOS: Keychain, set to Always Trust). Compare the fingerprint\n\
+         above with the one in the server log before trusting it.\n"
+    );
+    Router::new()
+        .route(
+            "/ca.crt",
+            get(move || {
+                let pem = ca_pem.clone();
+                async move {
+                    (
+                        [
+                            (
+                                header::CONTENT_TYPE,
+                                HeaderValue::from_static("application/x-x509-ca-cert"),
+                            ),
+                            (
+                                header::CONTENT_DISPOSITION,
+                                HeaderValue::from_static(
+                                    "attachment; filename=\"LocalOrcaCloud-CA.crt\"",
+                                ),
+                            ),
+                        ],
+                        pem,
+                    )
+                        .into_response()
+                }
+            }),
+        )
+        .route(
+            "/",
+            get(move || {
+                let help = help.clone();
+                async move { ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], help) }
+            }),
+        )
+}
+
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+    let mut int = signal(SignalKind::interrupt()).expect("SIGINT handler");
+    tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
+    info!("shutdown signal received");
+}
+
+/// Runs the server until SIGTERM/SIGINT. `ready` receives the bound
+/// `(port, ca_port)`; `ca_port` is 0 when TLS is off. Ports of 0 are allowed.
+pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> anyhow::Result<()> {
+    tls::install_crypto_provider();
+    private_dir(&cfg.data_dir)?;
+    let tls_dir = cfg.data_dir.join("tls");
+    private_dir(&tls_dir)?;
+
+    let db = db::open(&cfg.data_dir.join("localorcacloud.db"))?;
+    let secret = Arc::new(tokens::load_or_create_secret(&db));
+    let state = AppState {
+        db,
+        secret,
+        clock: clock::system(),
+        registration_open: cfg.registration_open,
+        login_limiter: Default::default(),
+    };
+    let app = build_router(state).layer(
+        TraceLayer::new_for_http()
+            .make_span_with(|req: &axum::http::Request<_>| {
+                // path only: the query string may carry codes or tokens
+                info_span!("request", method = %req.method(), path = %req.uri().path())
+            })
+            .on_response(DefaultOnResponse::new().level(Level::INFO)),
+    );
+
+    let scheme = if cfg.tls == TlsMode::Internal {
+        "https"
+    } else {
+        "http"
+    };
+    let first = cfg.hostnames[0].clone();
+    let (main_l, port) = bind(cfg.port)?;
+    let handle = Handle::<SocketAddr>::new();
+    let ctl = handle.control();
+    tokio::spawn({
+        let ctl = ctl.clone();
+        async move {
+            shutdown_signal().await;
+            ctl.graceful_shutdown(Some(GRACE));
+        }
+    });
+
+    let mut ca_port = 0;
+    let mut tasks = tokio::task::JoinSet::new();
+    match cfg.tls {
+        TlsMode::Internal => {
+            let paths = tls::ensure_certs(&tls_dir, &cfg.hostnames)?;
+            let ca_pem = std::fs::read_to_string(&paths.ca_cert)?;
+            let fp = tls::fingerprint_sha256(&ca_pem);
+            let (ca_l, p) = bind(cfg.ca_port)?;
+            ca_port = p;
+            let rustls = tls::rustls_config(&paths)?;
+            info!("HTTPS listening on 0.0.0.0:{port}");
+            info!("CA download (plain HTTP) on http://{first}:{ca_port}/ca.crt");
+            info!("CA SHA-256 fingerprint: {fp}");
+            let srv = from_tcp_rustls(main_l, rustls)?
+                .handle(Handle::with_control(ctl.clone()))
+                .serve(app.into_make_service_with_connect_info::<SocketAddr>());
+            tasks.spawn(srv);
+            let ca_srv = axum_server::from_tcp(ca_l)?
+                .handle(Handle::with_control(ctl.clone()))
+                .serve(ca_router(ca_pem, fp).into_make_service_with_connect_info::<SocketAddr>());
+            tasks.spawn(ca_srv);
+        }
+        TlsMode::Off => {
+            warn!(
+                "LOC_TLS=off: traffic is unencrypted (tokens and presets cross the network in \
+                 clear text) unless this server is behind a TLS-terminating proxy"
+            );
+            info!("HTTP listening on 0.0.0.0:{port}");
+            let srv = axum_server::from_tcp(main_l)?
+                .handle(Handle::with_control(ctl.clone()))
+                .serve(app.into_make_service_with_connect_info::<SocketAddr>());
+            tasks.spawn(srv);
+        }
+    }
+    let _ = handle;
+    for key in ["orca_api_url", "orca_auth_url", "orca_cloud_url"] {
+        info!("OrcaSlicer.conf: \"{key}\": \"{scheme}://{first}:{port}\"");
+    }
+    if let Some(tx) = ready {
+        let _ = tx.send((port, ca_port));
+    }
+    while let Some(res) = tasks.join_next().await {
+        res??;
+    }
+    info!("server stopped");
+    Ok(())
+}
