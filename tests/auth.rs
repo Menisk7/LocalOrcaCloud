@@ -13,7 +13,7 @@ async fn pkce_exchange_matches_gotrue_shape() {
     let (app, state, _) = test_app();
     let user =
         accounts::create_user(&state.db, NOW_MS, "duck", "Duck", "correct horse battery").unwrap();
-    let code = tokens::issue_auth_code(&state.db, NOW_MS, &user.id, CHALLENGE);
+    let code = tokens::issue_auth_code(&state.db, NOW_MS, &user.id, CHALLENGE).unwrap();
     let (status, _, v) = call(
         &app,
         json_post(
@@ -36,7 +36,7 @@ async fn pkce_bad_verifier_and_replay_are_invalid_grant() {
     let (app, state, _) = test_app();
     let user =
         accounts::create_user(&state.db, NOW_MS, "duck", "Duck", "correct horse battery").unwrap();
-    let code = tokens::issue_auth_code(&state.db, NOW_MS, &user.id, CHALLENGE);
+    let code = tokens::issue_auth_code(&state.db, NOW_MS, &user.id, CHALLENGE).unwrap();
     let (s, _, v) = call(
         &app,
         json_post(
@@ -56,7 +56,7 @@ async fn pkce_for_deleted_user_is_invalid_grant() {
     let (app, state, _) = test_app();
     let user =
         accounts::create_user(&state.db, NOW_MS, "duck", "Duck", "correct horse battery").unwrap();
-    let code = tokens::issue_auth_code(&state.db, NOW_MS, &user.id, CHALLENGE);
+    let code = tokens::issue_auth_code(&state.db, NOW_MS, &user.id, CHALLENGE).unwrap();
     accounts::delete_user(&state.db, "duck").unwrap();
     let (s, _, v) = call(
         &app,
@@ -152,7 +152,7 @@ async fn internal_error_is_500_not_grant_error() {
     let (app, state, _) = test_app();
     let user =
         accounts::create_user(&state.db, NOW_MS, "duck", "Duck", "correct horse battery").unwrap();
-    let code = tokens::issue_auth_code(&state.db, NOW_MS, &user.id, CHALLENGE);
+    let code = tokens::issue_auth_code(&state.db, NOW_MS, &user.id, CHALLENGE).unwrap();
     state
         .db
         .lock()
@@ -212,4 +212,38 @@ async fn health_needs_no_auth() {
     .await;
     assert_eq!(st, 200);
     assert_eq!(v, json!({"status": "ok"}));
+}
+
+#[tokio::test]
+async fn poisoned_db_mutex_does_not_take_server_down() {
+    let (app, state, _) = test_app();
+    let db = state.db.clone();
+    let _ = std::thread::spawn(move || {
+        let _guard = db.lock().unwrap();
+        panic!("poison the db mutex on purpose");
+    })
+    .join();
+    assert!(state.db.is_poisoned());
+    let (st, _, v) = call(
+        &app,
+        json_post(
+            "/orcaslicer-login/api/signup",
+            json!({"username": "duck", "display_name": "Duck", "password": "correct horse battery",
+                   "code_challenge": CHALLENGE, "code_challenge_method": "S256", "state": "st"}),
+        ),
+    )
+    .await;
+    assert_eq!(st, 200, "{v}");
+    let (st, _, s) = call(
+        &app,
+        json_post(
+            "/auth/v1/token?grant_type=pkce",
+            json!({"auth_code": v["code"], "code_verifier": VERIFIER}),
+        ),
+    )
+    .await;
+    assert_eq!(st, 200, "{s}");
+    let tok = s["access_token"].as_str().unwrap();
+    let (st, _, v) = call(&app, authed("GET", "/api/v1/sync/pull", tok, None)).await;
+    assert_eq!(st, 200, "{v}");
 }

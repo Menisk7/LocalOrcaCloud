@@ -84,7 +84,7 @@ async fn token(State(st): State<AppState>, Query(q): Query<TokenQuery>, body: By
                     accounts::AccountError::NotFound => TokenError::InvalidGrant,
                     _ => TokenError::Internal,
                 })?;
-                Ok(tokens::start_session(&db, &secret, now, &user))
+                tokens::start_session(&db, &secret, now, &user)
             })
             .await;
             respond(res)
@@ -111,7 +111,8 @@ fn respond(res: Result<Result<tokens::SessionResponse, TokenError>, Response>) -
 async fn logout(State(st): State<AppState>, user: AuthUser) -> Response {
     let db = st.db.clone();
     match blocking(move || tokens::logout(&db, &user.session_id)).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(_)) => internal_error(),
         Err(r) => r,
     }
 }

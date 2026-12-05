@@ -2,7 +2,7 @@ use anyhow::Context;
 use rusqlite::Connection;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub type Db = Arc<Mutex<Connection>>;
 
@@ -44,6 +44,13 @@ CREATE TABLE IF NOT EXISTS meta(
   value BLOB NOT NULL);
 PRAGMA user_version = 1;
 ";
+
+/// Locks the connection, recovering from poison: a panic in one request must
+/// not turn every later request into a 500. SQLite itself stays consistent
+/// (an interrupted transaction is rolled back when its guard drops).
+pub fn lock(db: &Db) -> MutexGuard<'_, Connection> {
+    db.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 pub fn open(path: &Path) -> anyhow::Result<Db> {
     // Create the file with 0600 before SQLite touches it.

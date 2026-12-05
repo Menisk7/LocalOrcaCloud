@@ -101,7 +101,10 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
     private_dir(&tls_dir)?;
 
     let db = db::open(&cfg.data_dir.join("localorcacloud.db"))?;
-    let secret = Arc::new(tokens::load_or_create_secret(&db));
+    let secret = Arc::new(
+        tokens::load_or_create_secret(&db)
+            .map_err(|_| anyhow::anyhow!("cannot load or create the token signing secret"))?,
+    );
     let state = AppState {
         db,
         secret,
