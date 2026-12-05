@@ -46,17 +46,21 @@ impl Config {
         let default_port = if tls == TlsMode::Off { 8080 } else { 8443 };
         let port = parse_port(m, "LOC_PORT", default_port)?;
         let ca_port = parse_port(m, "LOC_CA_PORT", 8080)?;
-        let hostnames = match m.get("LOC_HOSTNAMES") {
-            Some(s) => s
-                .split(',')
-                .map(|h| h.trim().to_string())
-                .filter(|h| !h.is_empty())
-                .collect(),
-            None => vec![
+        let mut hostnames: Vec<String> = m
+            .get("LOC_HOSTNAMES")
+            .map(|s| {
+                s.split(',')
+                    .map(|h| h.trim().to_string())
+                    .filter(|h| !h.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if hostnames.is_empty() {
+            hostnames = vec![
                 gethostname::gethostname().to_string_lossy().into_owned(),
                 "localhost".to_string(),
-            ],
-        };
+            ];
+        }
         let data_dir = m
             .get("LOC_DATA")
             .map(PathBuf::from)
@@ -119,6 +123,14 @@ mod tests {
     fn hostnames_split_and_trimmed() {
         let c = Config::from_map(&m(&[("LOC_HOSTNAMES", "orca.lan, 192.168.1.92")])).unwrap();
         assert_eq!(c.hostnames, vec!["orca.lan", "192.168.1.92"]);
+    }
+    #[test]
+    fn blank_hostnames_fall_back_to_defaults() {
+        for v in ["", ",", " , "] {
+            let c = Config::from_map(&m(&[("LOC_HOSTNAMES", v)])).unwrap();
+            assert_eq!(c.hostnames.len(), 2, "{v:?}");
+            assert_eq!(c.hostnames[1], "localhost");
+        }
     }
     #[test]
     fn bad_values_rejected() {

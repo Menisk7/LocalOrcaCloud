@@ -4,5 +4,9 @@ pub mod clock;
 pub mod config;
 pub mod db;
 pub mod routes;
+pub mod server;
 pub mod sync;
+pub mod tls;
 pub mod tokens;
+
+pub use server::serve;
