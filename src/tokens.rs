@@ -1,0 +1,480 @@
+//! Access JWTs, PKCE auth codes and rotating refresh tokens (no HTTP).
+
+use crate::accounts::User;
+use crate::db::Db;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
+use rand::{RngCore, rngs::OsRng};
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TokenError {
+    InvalidGrant,
+    RefreshTokenNotFound,
+    RefreshTokenAlreadyUsed,
+    Unauthorized,
+}
+
+impl TokenError {
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            TokenError::InvalidGrant => "invalid_grant",
+            TokenError::RefreshTokenNotFound => "refresh_token_not_found",
+            TokenError::RefreshTokenAlreadyUsed => "refresh_token_already_used",
+            TokenError::Unauthorized => "unauthorized",
+        }
+    }
+}
+
+#[derive(Serialize, Debug)]
+pub struct UserMetadata {
+    pub username: String,
+    pub display_name: String,
+}
+
+#[derive(Serialize, Debug)]
+pub struct SessionUser {
+    pub id: String,
+    pub user_metadata: UserMetadata,
+}
+
+#[derive(Serialize, Debug)]
+pub struct SessionResponse {
+    pub access_token: String,
+    pub token_type: &'static str,
+    pub expires_in: i64,
+    pub expires_at: i64,
+    pub refresh_token: String,
+    pub user: SessionUser,
+}
+
+const ACCESS_TTL_S: i64 = 3600;
+const CODE_TTL_MS: i64 = 300_000;
+const REFRESH_GRACE_MS: i64 = 10_000;
+
+#[derive(Serialize, Deserialize)]
+struct Claims {
+    sub: String,
+    exp: i64,
+    iat: i64,
+    sid: String,
+}
+
+fn random_token() -> String {
+    let mut b = [0u8; 32];
+    OsRng.fill_bytes(&mut b);
+    URL_SAFE_NO_PAD.encode(b)
+}
+
+fn sha256_hex(s: &str) -> String {
+    Sha256::digest(s.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+pub fn load_or_create_secret(db: &Db) -> Vec<u8> {
+    let conn = db.lock().unwrap();
+    let mut fresh = [0u8; 32];
+    OsRng.fill_bytes(&mut fresh);
+    conn.execute(
+        "INSERT OR IGNORE INTO meta(key, value) VALUES('jwt_secret', ?)",
+        params![fresh.to_vec()],
+    )
+    .expect("store jwt secret");
+    conn.query_row("SELECT value FROM meta WHERE key='jwt_secret'", [], |r| {
+        r.get(0)
+    })
+    .expect("read jwt secret")
+}
+
+pub fn issue_auth_code(db: &Db, now_ms: i64, user_id: &str, code_challenge: &str) -> String {
+    let code = random_token();
+    db.lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO auth_codes(code_hash, user_id, code_challenge, expires_at, used) VALUES(?,?,?,?,0)",
+            params![sha256_hex(&code), user_id, code_challenge, now_ms + CODE_TTL_MS],
+        )
+        .expect("insert auth code");
+    code
+}
+
+/// Single use: the code is consumed by any redemption attempt, successful or not.
+pub fn redeem_auth_code(
+    db: &Db,
+    now_ms: i64,
+    code: &str,
+    code_verifier: &str,
+) -> Result<String, TokenError> {
+    let mut conn = db.lock().unwrap();
+    let tx = conn.transaction().map_err(|_| TokenError::InvalidGrant)?;
+    let hash = sha256_hex(code);
+    let row: Option<(String, String, i64, bool)> = tx
+        .query_row(
+            "SELECT user_id, code_challenge, expires_at, used FROM auth_codes WHERE code_hash=?",
+            params![hash],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(|_| TokenError::InvalidGrant)?;
+    let Some((user_id, challenge, expires_at, used)) = row else {
+        return Err(TokenError::InvalidGrant);
+    };
+    tx.execute(
+        "UPDATE auth_codes SET used=1 WHERE code_hash=?",
+        params![hash],
+    )
+    .map_err(|_| TokenError::InvalidGrant)?;
+    tx.commit().map_err(|_| TokenError::InvalidGrant)?;
+    let computed = URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()));
+    if used || now_ms > expires_at || computed != challenge {
+        return Err(TokenError::InvalidGrant);
+    }
+    Ok(user_id)
+}
+
+fn mint_refresh(conn: &rusqlite::Connection, session_id: &str, now_ms: i64) -> String {
+    let token = random_token();
+    conn.execute(
+        "INSERT INTO refresh_tokens(token_hash, session_id, issued_at, used_at) VALUES(?,?,?,NULL)",
+        params![sha256_hex(&token), session_id, now_ms],
+    )
+    .expect("insert refresh token");
+    token
+}
+
+fn build_response(
+    secret: &[u8],
+    now_ms: i64,
+    session_id: &str,
+    user: &User,
+    refresh_token: String,
+) -> SessionResponse {
+    let iat = now_ms / 1000;
+    let exp = iat + ACCESS_TTL_S;
+    let claims = Claims {
+        sub: user.id.clone(),
+        exp,
+        iat,
+        sid: session_id.to_string(),
+    };
+    let access_token = encode(
+        &Header::new(Algorithm::HS256),
+        &claims,
+        &EncodingKey::from_secret(secret),
+    )
+    .expect("sign jwt");
+    SessionResponse {
+        access_token,
+        token_type: "bearer",
+        expires_in: ACCESS_TTL_S,
+        expires_at: exp,
+        refresh_token,
+        user: SessionUser {
+            id: user.id.clone(),
+            user_metadata: UserMetadata {
+                username: user.username.clone(),
+                display_name: user.display_name.clone(),
+            },
+        },
+    }
+}
+
+pub fn start_session(db: &Db, secret: &[u8], now_ms: i64, user: &User) -> SessionResponse {
+    let sid = uuid::Uuid::new_v4().to_string();
+    let refresh_token = {
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO sessions(id, user_id, created_at, revoked) VALUES(?,?,?,0)",
+            params![sid, user.id, now_ms],
+        )
+        .expect("insert session");
+        mint_refresh(&conn, &sid, now_ms)
+    };
+    build_response(secret, now_ms, &sid, user, refresh_token)
+}
+
+pub fn refresh(
+    db: &Db,
+    secret: &[u8],
+    now_ms: i64,
+    refresh_token: &str,
+) -> Result<SessionResponse, TokenError> {
+    let mut conn = db.lock().unwrap();
+    let tx = conn
+        .transaction()
+        .map_err(|_| TokenError::RefreshTokenNotFound)?;
+    let hash = sha256_hex(refresh_token);
+    let row: Option<(String, String, Option<i64>)> = tx
+        .query_row(
+            "SELECT t.session_id, s.user_id, t.used_at FROM refresh_tokens t
+             JOIN sessions s ON s.id = t.session_id
+             WHERE t.token_hash=? AND s.revoked=0",
+            params![hash],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|_| TokenError::RefreshTokenNotFound)?;
+    let Some((session_id, user_id, used_at)) = row else {
+        return Err(TokenError::RefreshTokenNotFound);
+    };
+    match used_at {
+        None => {
+            tx.execute(
+                "UPDATE refresh_tokens SET used_at=? WHERE token_hash=?",
+                params![now_ms, hash],
+            )
+            .map_err(|_| TokenError::RefreshTokenNotFound)?;
+        }
+        Some(t) if now_ms - t <= REFRESH_GRACE_MS => {}
+        Some(_) => {
+            tx.execute(
+                "UPDATE sessions SET revoked=1 WHERE id=?",
+                params![session_id],
+            )
+            .map_err(|_| TokenError::RefreshTokenNotFound)?;
+            tx.commit().map_err(|_| TokenError::RefreshTokenNotFound)?;
+            return Err(TokenError::RefreshTokenAlreadyUsed);
+        }
+    }
+    let user = tx
+        .query_row(
+            "SELECT id, username, display_name FROM users WHERE id=?",
+            params![user_id],
+            |r| {
+                Ok(User {
+                    id: r.get(0)?,
+                    username: r.get(1)?,
+                    display_name: r.get(2)?,
+                })
+            },
+        )
+        .map_err(|_| TokenError::RefreshTokenNotFound)?;
+    let new_token = mint_refresh(&tx, &session_id, now_ms);
+    tx.commit().map_err(|_| TokenError::RefreshTokenNotFound)?;
+    Ok(build_response(
+        secret,
+        now_ms,
+        &session_id,
+        &user,
+        new_token,
+    ))
+}
+
+fn decode_claims(secret: &[u8], jwt: &str) -> Option<Claims> {
+    let mut v = Validation::new(Algorithm::HS256);
+    v.validate_exp = false;
+    v.leeway = 0;
+    v.required_spec_claims.clear();
+    decode::<Claims>(jwt, &DecodingKey::from_secret(secret), &v)
+        .ok()
+        .map(|d| d.claims)
+}
+
+pub fn verify_access(db: &Db, secret: &[u8], now_ms: i64, jwt: &str) -> Result<String, TokenError> {
+    let c = decode_claims(secret, jwt).ok_or(TokenError::Unauthorized)?;
+    if c.exp.saturating_mul(1000) < now_ms {
+        return Err(TokenError::Unauthorized);
+    }
+    let live: bool = db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT 1 FROM sessions WHERE id=? AND user_id=? AND revoked=0",
+            params![c.sid, c.sub],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(|_| TokenError::Unauthorized)?
+        .is_some();
+    if live {
+        Ok(c.sub)
+    } else {
+        Err(TokenError::Unauthorized)
+    }
+}
+
+pub fn logout(db: &Db, session_id: &str) {
+    db.lock()
+        .unwrap()
+        .execute(
+            "UPDATE sessions SET revoked=1 WHERE id=?",
+            params![session_id],
+        )
+        .expect("revoke session");
+}
+
+/// Session id from a validly signed token, ignoring expiry.
+pub fn session_of(secret: &[u8], jwt: &str) -> Option<String> {
+    decode_claims(secret, jwt).map(|c| c.sid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{accounts, db};
+
+    const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+    fn setup() -> (Db, Vec<u8>, User) {
+        let d = db::open_in_memory();
+        let user = accounts::create_user(&d, 0, "duck", "Duck", "correct horse battery").unwrap();
+        let sec = load_or_create_secret(&d);
+        (d, sec, user)
+    }
+
+    #[test]
+    fn pkce_code_round_trip() {
+        let (d, _, u) = setup();
+        let code = issue_auth_code(&d, 0, &u.id, CHALLENGE);
+        assert_eq!(redeem_auth_code(&d, 1000, &code, VERIFIER).unwrap(), u.id);
+        assert!(matches!(
+            redeem_auth_code(&d, 1000, &code, VERIFIER),
+            Err(TokenError::InvalidGrant)
+        ));
+    }
+
+    #[test]
+    fn code_rejects_wrong_verifier_and_expiry() {
+        let (d, _, u) = setup();
+        let code = issue_auth_code(&d, 0, &u.id, CHALLENGE);
+        assert!(matches!(
+            redeem_auth_code(&d, 1000, &code, "wrong-verifier"),
+            Err(TokenError::InvalidGrant)
+        ));
+        // a failed attempt consumes the code
+        assert!(matches!(
+            redeem_auth_code(&d, 1000, &code, VERIFIER),
+            Err(TokenError::InvalidGrant)
+        ));
+        let ok = issue_auth_code(&d, 0, &u.id, CHALLENGE);
+        assert_eq!(redeem_auth_code(&d, 300_000, &ok, VERIFIER).unwrap(), u.id);
+        let code2 = issue_auth_code(&d, 0, &u.id, CHALLENGE);
+        assert!(matches!(
+            redeem_auth_code(&d, 300_001, &code2, VERIFIER),
+            Err(TokenError::InvalidGrant)
+        ));
+        assert!(matches!(
+            redeem_auth_code(&d, 0, "nonexistent", VERIFIER),
+            Err(TokenError::InvalidGrant)
+        ));
+    }
+
+    #[test]
+    fn access_token_has_sub_and_exp() {
+        let (d, sec, user) = setup();
+        let s = start_session(&d, &sec, 1_000_000, &user);
+        assert_eq!(
+            verify_access(&d, &sec, 1_000_000, &s.access_token).unwrap(),
+            user.id
+        );
+        assert_eq!(s.expires_in, 3600);
+        assert_eq!(s.expires_at, 1_000 + 3600);
+        assert_eq!(s.token_type, "bearer");
+        assert_eq!(s.user.id, user.id);
+        assert_eq!(s.user.user_metadata.username, "duck");
+        assert!(verify_access(&d, &sec, 1_000_000 + 3_600_001, &s.access_token).is_err());
+        assert!(
+            verify_access(
+                &d,
+                b"other-secret-other-secret-other!",
+                1_000_000,
+                &s.access_token
+            )
+            .is_err()
+        );
+        assert!(session_of(&sec, &s.access_token).is_some());
+    }
+
+    #[test]
+    fn refresh_rotates() {
+        let (d, sec, user) = setup();
+        let r1 = start_session(&d, &sec, 0, &user).refresh_token;
+        let s2 = refresh(&d, &sec, 1000, &r1).unwrap();
+        assert_ne!(s2.refresh_token, r1);
+        let s3 = refresh(&d, &sec, 2000, &s2.refresh_token).unwrap();
+        assert_ne!(s3.refresh_token, s2.refresh_token);
+        assert_eq!(
+            verify_access(&d, &sec, 2000, &s3.access_token).unwrap(),
+            user.id
+        );
+        assert_eq!(
+            refresh(&d, &sec, 0, "bogus").unwrap_err(),
+            TokenError::RefreshTokenNotFound
+        );
+    }
+
+    #[test]
+    fn refresh_reuse_within_grace_keeps_both_alive() {
+        let (d, sec, user) = setup();
+        let r1 = start_session(&d, &sec, 0, &user).refresh_token;
+        let a = refresh(&d, &sec, 10_000, &r1).unwrap();
+        let b = refresh(&d, &sec, 15_000, &r1).unwrap();
+        assert!(refresh(&d, &sec, 16_000, &a.refresh_token).is_ok());
+        assert!(refresh(&d, &sec, 16_000, &b.refresh_token).is_ok());
+    }
+
+    #[test]
+    fn refresh_reuse_after_grace_revokes_family() {
+        let (d, sec, user) = setup();
+        let s1 = start_session(&d, &sec, 0, &user);
+        let r2 = refresh(&d, &sec, 0, &s1.refresh_token).unwrap();
+        assert_eq!(
+            refresh(&d, &sec, 10_001, &s1.refresh_token).unwrap_err(),
+            TokenError::RefreshTokenAlreadyUsed
+        );
+        assert_eq!(
+            refresh(&d, &sec, 10_002, &r2.refresh_token).unwrap_err(),
+            TokenError::RefreshTokenNotFound
+        );
+        assert!(verify_access(&d, &sec, 10_002, &s1.access_token).is_err());
+    }
+
+    #[test]
+    fn logout_revokes() {
+        let (d, sec, user) = setup();
+        let s = start_session(&d, &sec, 0, &user);
+        let sid = session_of(&sec, &s.access_token).unwrap();
+        logout(&d, &sid);
+        assert!(verify_access(&d, &sec, 0, &s.access_token).is_err());
+        assert_eq!(
+            refresh(&d, &sec, 0, &s.refresh_token).unwrap_err(),
+            TokenError::RefreshTokenNotFound
+        );
+    }
+
+    #[test]
+    fn tokens_stored_hashed() {
+        let (d, sec, user) = setup();
+        let s = start_session(&d, &sec, 0, &user);
+        let code = issue_auth_code(&d, 0, &user.id, CHALLENGE);
+        let conn = d.lock().unwrap();
+        let n: i64 = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM refresh_tokens WHERE token_hash=?1)
+                      + (SELECT COUNT(*) FROM auth_codes WHERE code_hash=?2)",
+                [&s.refresh_token, &code],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0);
+        let h: String = conn
+            .query_row("SELECT token_hash FROM refresh_tokens", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(h.len(), 64);
+    }
+
+    #[test]
+    fn secret_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let a = load_or_create_secret(&db::open(&path).unwrap());
+        let b = load_or_create_secret(&db::open(&path).unwrap());
+        assert_eq!(a.len(), 32);
+        assert_eq!(a, b);
+    }
+}
