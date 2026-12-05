@@ -1,0 +1,20 @@
+[package]
+name = "localorcacloud"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "localorcacloud"
+path = "src/lib.rs"
+
+[[bin]]
+name = "localorcacloud"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+gethostname = "0.5"
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[dev-dependencies]
+tempfile = "3"
