@@ -45,7 +45,7 @@ impl Config {
                 "localhost".to_string(),
             ],
         };
-        let data_dir = m.get("LOC_DATA_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/data"));
+        let data_dir = m.get("LOC_DATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/data"));
         Ok(Config { data_dir, tls, port, ca_port, hostnames, registration_open })
     }
 }
@@ -73,6 +73,11 @@ mod tests {
         assert_eq!((c.tls, c.port, c.ca_port, c.registration_open), (TlsMode::Internal, 8443, 8080, true));
         assert_eq!(c.data_dir, PathBuf::from("/data"));
         assert_eq!(c.hostnames.last().unwrap(), "localhost");
+    }
+    #[test]
+    fn loc_data_sets_data_dir() {
+        let c = Config::from_map(&m(&[("LOC_DATA", "/var/loc")])).unwrap();
+        assert_eq!(c.data_dir, PathBuf::from("/var/loc"));
     }
     #[test]
     fn tls_off_defaults_port_8080() {
