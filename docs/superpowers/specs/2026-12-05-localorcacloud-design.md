@@ -133,7 +133,7 @@ uses no external assets and must not use the page's own `code_verifier`.
 
 - `POST /auth/v1/token?grant_type=refresh_token` body `{refresh_token}` →
   same response shape; **rotates** the refresh token. Reuse of an already-rotated
-  token within a 10 s grace window returns the current successor; after that,
+  token within a 10 s grace window mints another successor in the same session (tokens are stored hashed, so the existing successor cannot be returned); after that,
   `400 {"error_code":"refresh_token_already_used"}` and the whole token family
   is revoked (GoTrue behaviour; the slicer's logging relies on `error_code`).
   Invalid/expired: `400 {"error_code":"refresh_token_not_found"}`.
