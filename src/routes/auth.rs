@@ -2,14 +2,14 @@
 
 use crate::{
     accounts,
-    app::{AppState, AuthUser, blocking, internal_error},
+    app::{AppState, bearer, blocking, internal_error, unauthorized},
     tokens::{self, TokenError},
 };
 use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::post,
 };
@@ -108,10 +108,35 @@ fn respond(res: Result<Result<tokens::SessionResponse, TokenError>, Response>) -
     }
 }
 
-async fn logout(State(st): State<AppState>, user: AuthUser) -> Response {
+#[derive(Deserialize, Default)]
+struct LogoutBody {
+    refresh_token: Option<String>,
+}
+
+/// Orca logs out without refreshing first, so the bearer may be expired: a
+/// validly signed token still names its session. The body's refresh token
+/// identifies the session on its own. 401 only when neither names a live one.
+async fn logout(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let session = bearer(&headers).and_then(|t| tokens::session_of(&st.secret, t));
+    let refresh = serde_json::from_slice::<LogoutBody>(&body)
+        .unwrap_or_default()
+        .refresh_token
+        .filter(|t| !t.is_empty());
     let db = st.db.clone();
-    match blocking(move || tokens::logout(&db, &user.session_id)).await {
-        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+    let res = blocking(move || {
+        let mut revoked = false;
+        if let Some(sid) = session {
+            revoked |= tokens::logout(&db, &sid)?;
+        }
+        if let Some(rt) = refresh {
+            revoked |= tokens::logout_by_refresh(&db, &rt)?;
+        }
+        Ok::<_, TokenError>(revoked)
+    })
+    .await;
+    match res {
+        Ok(Ok(true)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(false)) => unauthorized(),
         Ok(Err(_)) => internal_error(),
         Err(r) => r,
     }

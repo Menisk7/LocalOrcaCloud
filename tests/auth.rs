@@ -247,3 +247,57 @@ async fn poisoned_db_mutex_does_not_take_server_down() {
     let (st, _, v) = call(&app, authed("GET", "/api/v1/sync/pull", tok, None)).await;
     assert_eq!(st, 200, "{v}");
 }
+
+#[tokio::test]
+async fn logout_with_expired_access_token_kills_session() {
+    let (app, state, t) = test_app();
+    let s = sign_in(&app, &state, "duck").await;
+    t.fetch_add(2 * 3600 * 1000, Ordering::SeqCst);
+    let tok = s["access_token"].as_str().unwrap();
+    let (st, _, _) = call(
+        &app,
+        authed(
+            "POST",
+            "/auth/v1/logout",
+            tok,
+            Some(json!({"refresh_token": s["refresh_token"]})),
+        ),
+    )
+    .await;
+    assert_eq!(st, 204);
+    let (st, _, v) = call(
+        &app,
+        json_post(
+            "/auth/v1/token?grant_type=refresh_token",
+            json!({"refresh_token": s["refresh_token"]}),
+        ),
+    )
+    .await;
+    assert_eq!(st, 400);
+    assert_eq!(v["error_code"], "refresh_token_not_found");
+}
+
+#[tokio::test]
+async fn logout_with_refresh_token_body_only() {
+    let (app, state, _) = test_app();
+    let s = sign_in(&app, &state, "duck").await;
+    let (st, _, _) = call(
+        &app,
+        json_post(
+            "/auth/v1/logout",
+            json!({"refresh_token": s["refresh_token"]}),
+        ),
+    )
+    .await;
+    assert_eq!(st, 204);
+    let tok = s["access_token"].as_str().unwrap();
+    let (st, _, _) = call(&app, authed("GET", "/api/v1/sync/pull", tok, None)).await;
+    assert_eq!(st, 401);
+    let (st, _, v) = call(
+        &app,
+        json_post("/auth/v1/logout", json!({"refresh_token": "bogus"})),
+    )
+    .await;
+    assert_eq!(st, 401);
+    assert_eq!(v, json!({"status": "failed", "message": "unauthorized"}));
+}

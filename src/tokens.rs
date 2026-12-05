@@ -309,14 +309,28 @@ pub fn verify_access(db: &Db, secret: &[u8], now_ms: i64, jwt: &str) -> Result<S
     }
 }
 
-pub fn logout(db: &Db, session_id: &str) -> Result<(), TokenError> {
-    lock(db)
+/// Revokes a live session; false when there was none to revoke.
+pub fn logout(db: &Db, session_id: &str) -> Result<bool, TokenError> {
+    let n = lock(db)
         .execute(
-            "UPDATE sessions SET revoked=1 WHERE id=?",
+            "UPDATE sessions SET revoked=1 WHERE id=? AND revoked=0",
             params![session_id],
         )
         .map_err(internal)?;
-    Ok(())
+    Ok(n > 0)
+}
+
+/// Revokes the live session that owns `refresh_token` (used or not); false
+/// when there was none.
+pub fn logout_by_refresh(db: &Db, refresh_token: &str) -> Result<bool, TokenError> {
+    let n = lock(db)
+        .execute(
+            "UPDATE sessions SET revoked=1 WHERE revoked=0 AND id=
+               (SELECT session_id FROM refresh_tokens WHERE token_hash=?)",
+            params![sha256_hex(refresh_token)],
+        )
+        .map_err(internal)?;
+    Ok(n > 0)
 }
 
 /// Session id from a validly signed token, ignoring expiry.
@@ -483,7 +497,8 @@ mod tests {
         let (d, sec, user) = setup();
         let s = start_session(&d, &sec, 0, &user).unwrap();
         let sid = session_of(&sec, &s.access_token).unwrap();
-        logout(&d, &sid).unwrap();
+        assert!(logout(&d, &sid).unwrap());
+        assert!(!logout(&d, &sid).unwrap());
         assert!(verify_access(&d, &sec, 0, &s.access_token).is_err());
         assert_eq!(
             refresh(&d, &sec, 0, &s.refresh_token).unwrap_err(),
