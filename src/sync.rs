@@ -1,7 +1,8 @@
 //! Preset store: pull, push, force-push and delete, all scoped to one user.
 //!
-//! `updated_time` is a per-user, strictly increasing Unix-ms version
-//! (`max(now, highest-existing + 1)`, tombstones included). It serves as the
+//! `updated_time` is a per-user, strictly increasing Unix-seconds version
+//! (`max(now_ms / 1000, highest-existing + 1)`; seconds because the slicer reads
+//! these as 32-bit ints, tombstones included). It serves as the
 //! optimistic-concurrency token and as the pull cursor. Every write runs in a
 //! `BEGIN IMMEDIATE` transaction so version assignment and the conflict check
 //! are atomic.
@@ -158,7 +159,7 @@ fn next_version(tx: &Transaction, now_ms: i64, user_id: &str) -> rusqlite::Resul
         [user_id],
         |r| r.get(0),
     )?;
-    Ok(now_ms.max(max + 1))
+    Ok((now_ms / 1000).max(max + 1))
 }
 
 struct Existing {
