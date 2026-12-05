@@ -53,12 +53,18 @@ fn pem_to_der(pem: &str) -> anyhow::Result<Vec<u8>> {
         .map_err(Into::into)
 }
 
-fn load_ca(dir: &Path) -> Option<(String, KeyPair)> {
-    let cert = std::fs::read_to_string(dir.join("ca.crt")).ok()?;
-    let key = std::fs::read_to_string(dir.join("ca.key")).ok()?;
-    let key = KeyPair::from_pem(&key).ok()?;
-    pem_to_der(&cert).ok()?;
-    Some((cert, key))
+fn load_ca(dir: &Path) -> anyhow::Result<(String, KeyPair)> {
+    let (crt, key) = (dir.join("ca.crt"), dir.join("ca.key"));
+    let hint = format!(
+        "refusing to replace the CA ({} / {}); fix or restore both files, or delete both to force a new CA (every PC must then re-install it)",
+        crt.display(),
+        key.display()
+    );
+    let cert = std::fs::read_to_string(&crt).with_context(|| hint.clone())?;
+    let key_pem = std::fs::read_to_string(&key).with_context(|| hint.clone())?;
+    let key = KeyPair::from_pem(&key_pem).map_err(|e| anyhow!("{hint}: bad ca.key: {e}"))?;
+    pem_to_der(&cert).map_err(|e| anyhow!("{hint}: bad ca.crt: {e}"))?;
+    Ok((cert, key))
 }
 
 fn create_ca(dir: &Path) -> anyhow::Result<(String, KeyPair)> {
@@ -158,12 +164,16 @@ pub fn ensure_certs(dir: &Path, hostnames: &[String]) -> anyhow::Result<CertPath
         bail!("at least one hostname is required for the server certificate");
     }
     std::fs::create_dir_all(dir)?;
-    let (ca_pem, ca_key, ca_new) = match load_ca(dir) {
-        Some((p, k)) => (p, k, false),
-        None => {
-            let (p, k) = create_ca(dir)?;
-            (p, k, true)
-        }
+    // A new CA only when there is no usable trust anchor to lose: neither
+    // file exists, or only ca.key (create_ca writes the key first, so that is
+    // a crash mid-creation). Anything else must not silently re-key.
+    let crt_exists = dir.join("ca.crt").exists();
+    let (ca_pem, ca_key, ca_new) = if !crt_exists {
+        let (p, k) = create_ca(dir)?;
+        (p, k, true)
+    } else {
+        let (p, k) = load_ca(dir)?;
+        (p, k, false)
     };
     if ca_new || !server_cert_current(dir, &sans) {
         issue_server(dir, &sans, &ca_pem, ca_key)?;
@@ -321,6 +331,34 @@ mod tests {
         let days =
             (x.validity().not_after.timestamp() - x.validity().not_before.timestamp()) / 86400;
         assert!(days >= 3650, "{days}");
+    }
+
+    #[test]
+    fn corrupt_ca_key_is_an_error_and_ca_untouched() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        let a = ensure_certs(d, &["orca.lan".into()]).unwrap();
+        let ca1 = fs::read(&a.ca_cert).unwrap();
+        fs::write(d.join("ca.key"), "garbage").unwrap();
+        let e = ensure_certs(d, &["orca.lan".into()]).unwrap_err();
+        let msg = format!("{e:#}");
+        assert!(msg.contains("ca.crt") && msg.contains("ca.key"), "{msg}");
+        assert_eq!(fs::read(&a.ca_cert).unwrap(), ca1);
+        assert_eq!(fs::read_to_string(d.join("ca.key")).unwrap(), "garbage");
+        // ca.key missing while ca.crt exists is also refused
+        fs::remove_file(d.join("ca.key")).unwrap();
+        assert!(ensure_certs(d, &["orca.lan".into()]).is_err());
+        assert_eq!(fs::read(&a.ca_cert).unwrap(), ca1);
+    }
+
+    #[test]
+    fn missing_ca_crt_with_key_regenerates() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        let a = ensure_certs(d, &["orca.lan".into()]).unwrap();
+        fs::remove_file(&a.ca_cert).unwrap();
+        ensure_certs(d, &["orca.lan".into()]).unwrap();
+        verify(&a, "orca.lan");
     }
 
     #[test]
