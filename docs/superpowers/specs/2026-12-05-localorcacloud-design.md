@@ -203,12 +203,12 @@ truncated (found in Task 6 review).
 | `GET /api/v1/plugins/subscriptions?include=changelog` | `200 {"data":[]}` |
 | `POST /api/v1/plugins/subscriptions`, `DELETE …` | `200 {"data":[]}` / `204` |
 | `GET /api/v1/plugins/mine?limit&offset&include` | `200 {"data":[],"next_offset":null}` |
-| `GET /api/v1/plugins/{uuid}/changelog`, `/plugins/download…` | `404 {"status":"failed"}` |
+| `GET /api/v1/plugins/{uuid}/changelog`, `POST /api/v1/plugins/download?os&arch` | `404 {"status":"failed"}` |
 | `GET /api/v1/printers` | `200 {"data":[]}` |
 | `POST /api/v1/account/web-session-handoff` | `404` (no cloud pane) — verified: the slicer stays silent on any non-401 answer |
 | `GET {cloud}/`, `/auth/handoff`, `/app/*` (cloud pane) | minimal static page: "LocalOrcaCloud is running; presets sync from inside OrcaSlicer" |
 
-Unknown `/api/v1/*` routes → `404 {"status":"failed"}` and an info log line
+Unknown `/api/v1/*` routes, and known paths called with another method, → `404 {"status":"failed"}` and an info log line
 naming the route, so future Orca versions' new calls are visible.
 
 ## Configuration (env)
