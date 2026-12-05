@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LocalOrcaCloud</title>
+<style>
+  :root { --teal: #009688; --teal-dark: #00796b; --bg: #f4f6f6; --text: #263238; --err: #c62828; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+         background: var(--bg); color: var(--text); font: 15px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { width: 100%; max-width: 360px; margin: 16px; background: #fff; border-radius: 8px;
+         box-shadow: 0 2px 12px rgba(0,0,0,.12); padding: 24px; }
+  h1 { margin: 0 0 16px; font-size: 22px; color: var(--teal); text-align: center; }
+  .tabs { display: flex; border-bottom: 2px solid #e0e0e0; margin-bottom: 16px; }
+  .tabs button { flex: 1; background: none; border: 0; padding: 10px; font: inherit; cursor: pointer;
+                 color: #607d8b; border-bottom: 2px solid transparent; margin-bottom: -2px; }
+  .tabs button.active { color: var(--teal); border-bottom-color: var(--teal); font-weight: 600; }
+  label { display: block; margin: 12px 0 4px; font-size: 13px; color: #546e7a; }
+  input { width: 100%; padding: 9px 10px; border: 1px solid #b0bec5; border-radius: 4px; font: inherit; }
+  input:focus { outline: 2px solid var(--teal); border-color: var(--teal); }
+  .submit { width: 100%; margin-top: 18px; padding: 10px; border: 0; border-radius: 4px; cursor: pointer;
+            background: var(--teal); color: #fff; font: inherit; font-weight: 600; }
+  .submit:hover { background: var(--teal-dark); }
+  .submit:disabled { opacity: .6; cursor: default; }
+  #error { color: var(--err); min-height: 1.4em; margin-top: 12px; font-size: 14px; }
+  #notice { text-align: center; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>LocalOrcaCloud</h1>
+  <p id="notice" hidden>Open this from OrcaSlicer's Login button.</p>
+  <div id="app">
+    <div class="tabs">
+      <button type="button" id="tab-signin" class="active">Sign in</button>
+      <button type="button" id="tab-signup">Create account</button>
+    </div>
+    <form id="form" autocomplete="on">
+      <label for="username">Username</label>
+      <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+      <div id="display-row" hidden>
+        <label for="display_name">Display name (optional)</label>
+        <input id="display_name" name="display_name" autocomplete="nickname">
+      </div>
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" required>
+      <div id="error" role="alert"></div>
+      <button class="submit" id="submit" type="submit">Sign in</button>
+    </form>
+  </div>
+</main>
+<script>
+(function () {
+  var cfg = null;
+  var mode = "signin";
+  var registrationOpen = true;
+  var $ = function (id) { return document.getElementById(id); };
+  var MESSAGES = {
+    bad_credentials: "Wrong username or password.",
+    too_many_attempts: "Too many failed attempts. Wait a minute and try again.",
+    registration_closed: "Creating accounts is turned off on this server.",
+    username_taken: "That username is already taken.",
+    invalid_username: "Username must be 3 to 32 characters: letters, digits, dot, dash or underscore.",
+    weak_password: "Password must be at least 10 characters.",
+    unsupported_challenge_method: "OrcaSlicer sent a sign-in request this server does not support.",
+    invalid_code_challenge: "OrcaSlicer sent an invalid sign-in request. Close this window and try again."
+  };
+
+  if (!window.wx || typeof window.wx.postMessage !== "function") {
+    $("app").hidden = true;
+    $("notice").hidden = false;
+    return;
+  }
+
+  function setMode(m) {
+    mode = m;
+    $("tab-signin").classList.toggle("active", m === "signin");
+    $("tab-signup").classList.toggle("active", m === "signup");
+    $("display-row").hidden = m !== "signup";
+    $("submit").textContent = m === "signin" ? "Sign in" : "Create account";
+    $("password").autocomplete = m === "signin" ? "current-password" : "new-password";
+    $("error").textContent = "";
+  }
+  $("tab-signin").onclick = function () { setMode("signin"); };
+  $("tab-signup").onclick = function () { setMode("signup"); };
+
+  fetch("/orcaslicer-login/api/config").then(function (r) { return r.json(); }).then(function (c) {
+    registrationOpen = !!c.registration_open;
+    $("tab-signup").hidden = !registrationOpen;
+  }).catch(function () {});
+
+  window.addEventListener("message", function (e) {
+    var d = e.data;
+    if (typeof d === "string") { try { d = JSON.parse(d); } catch (x) { return; } }
+    if (d && d.action === "login_config" && d.pkce) {
+      cfg = { code_challenge: d.pkce.code_challenge, state: d.pkce.state };
+    }
+  });
+
+  $("form").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var err = $("error");
+    err.textContent = "";
+    if (!cfg) { err.textContent = "Still waiting for OrcaSlicer. Try again in a moment."; return; }
+    var body = {
+      username: $("username").value.trim(),
+      password: $("password").value,
+      code_challenge: cfg.code_challenge,
+      code_challenge_method: "S256",
+      state: cfg.state
+    };
+    if (mode === "signup") { body.display_name = $("display_name").value.trim(); }
+    $("submit").disabled = true;
+    fetch("/orcaslicer-login/api/" + mode, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body)
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) { return { ok: r.ok, j: j }; });
+    }).then(function (res) {
+      if (res.ok && res.j.code) {
+        window.wx.postMessage(JSON.stringify({ command: "user_login", data: { code: res.j.code, state: cfg.state } }));
+        return;
+      }
+      err.textContent = MESSAGES[res.j.error] || "Something went wrong on the server. Try again.";
+      $("submit").disabled = false;
+    }).catch(function () {
+      err.textContent = "Could not reach the server.";
+      $("submit").disabled = false;
+    });
+  });
+
+  window.wx.postMessage(JSON.stringify({ command: "get_login_cmd" }));
+})();
+</script>
+</body>
+</html>
