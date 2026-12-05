@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - Every response shape and status listed in the spec's Auth, Sync and Remaining-endpoints sections is exact; field names are case-sensitive.
-- `updated_time`, `created_time`, cursors: integer Unix **milliseconds**, strictly increasing per user (`max(now_ms, last_for_user + 1)`).
+- `updated_time`, `created_time`, cursors: integer Unix **seconds**, strictly increasing per user (`max(now_ms / 1000, last_for_user + 1)`), always < 2^31 (the slicer parses them as 32-bit `int`). Internal clock stays ms; only sync versions are seconds.
 - `original_updated_time` arrives as a JSON **string**; accept string or number.
 - Profiles keyed by `(user_id, id)`; no query may touch another user's rows.
 - `content` stored and returned verbatim (JSON object); reject non-object with 400.

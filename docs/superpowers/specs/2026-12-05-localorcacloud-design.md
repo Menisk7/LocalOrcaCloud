@@ -165,9 +165,11 @@ Stored per profile: `id` (UUID string), `name`, `content` (JSON object stored
 verbatim — never interpreted beyond being an object), `created_time`,
 `updated_time`, `deleted` flag (tombstone), `seq`.
 
-Time and cursor: `updated_time` = integer Unix ms, strictly increasing per user
-(max(now, last+1)) so it doubles as an optimistic-concurrency version and as the
-pull cursor.
+Time and cursor: `updated_time` = integer Unix **seconds**, strictly increasing per
+user (max(now_s, last+1)) so it doubles as an optimistic-concurrency version and as
+the pull cursor. Must stay < 2^31: the slicer reads these fields with
+`json.value(key, 0)`, which nlohmann types as `int`, so millisecond values are
+truncated (found in Task 6 review).
 
 - `GET /api/v1/sync/pull[?cursor=N]` → `200 {next_cursor, upserts:[{id, name,
   content, updated_time, created_time}], deletes:[id…]}` for rows with
