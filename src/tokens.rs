@@ -15,6 +15,8 @@ pub enum TokenError {
     RefreshTokenNotFound,
     RefreshTokenAlreadyUsed,
     Unauthorized,
+    /// Storage failure; the HTTP layer maps this to 500, never to a grant error.
+    Internal,
 }
 
 impl TokenError {
@@ -24,6 +26,7 @@ impl TokenError {
             TokenError::RefreshTokenNotFound => "refresh_token_not_found",
             TokenError::RefreshTokenAlreadyUsed => "refresh_token_already_used",
             TokenError::Unauthorized => "unauthorized",
+            TokenError::Internal => "server_error",
         }
     }
 }
@@ -110,7 +113,7 @@ pub fn redeem_auth_code(
     code_verifier: &str,
 ) -> Result<String, TokenError> {
     let mut conn = db.lock().unwrap();
-    let tx = conn.transaction().map_err(|_| TokenError::InvalidGrant)?;
+    let tx = conn.transaction().map_err(|_| TokenError::Internal)?;
     let hash = sha256_hex(code);
     let row: Option<(String, String, i64, bool)> = tx
         .query_row(
@@ -119,7 +122,7 @@ pub fn redeem_auth_code(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
-        .map_err(|_| TokenError::InvalidGrant)?;
+        .map_err(|_| TokenError::Internal)?;
     let Some((user_id, challenge, expires_at, used)) = row else {
         return Err(TokenError::InvalidGrant);
     };
@@ -127,8 +130,8 @@ pub fn redeem_auth_code(
         "UPDATE auth_codes SET used=1 WHERE code_hash=?",
         params![hash],
     )
-    .map_err(|_| TokenError::InvalidGrant)?;
-    tx.commit().map_err(|_| TokenError::InvalidGrant)?;
+    .map_err(|_| TokenError::Internal)?;
+    tx.commit().map_err(|_| TokenError::Internal)?;
     let computed = URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()));
     if used || now_ms > expires_at || computed != challenge {
         return Err(TokenError::InvalidGrant);
@@ -204,9 +207,7 @@ pub fn refresh(
     refresh_token: &str,
 ) -> Result<SessionResponse, TokenError> {
     let mut conn = db.lock().unwrap();
-    let tx = conn
-        .transaction()
-        .map_err(|_| TokenError::RefreshTokenNotFound)?;
+    let tx = conn.transaction().map_err(|_| TokenError::Internal)?;
     let hash = sha256_hex(refresh_token);
     let row: Option<(String, String, Option<i64>)> = tx
         .query_row(
@@ -217,7 +218,7 @@ pub fn refresh(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
-        .map_err(|_| TokenError::RefreshTokenNotFound)?;
+        .map_err(|_| TokenError::Internal)?;
     let Some((session_id, user_id, used_at)) = row else {
         return Err(TokenError::RefreshTokenNotFound);
     };
@@ -227,7 +228,7 @@ pub fn refresh(
                 "UPDATE refresh_tokens SET used_at=? WHERE token_hash=?",
                 params![now_ms, hash],
             )
-            .map_err(|_| TokenError::RefreshTokenNotFound)?;
+            .map_err(|_| TokenError::Internal)?;
         }
         Some(t) if now_ms - t <= REFRESH_GRACE_MS => {}
         Some(_) => {
@@ -235,8 +236,8 @@ pub fn refresh(
                 "UPDATE sessions SET revoked=1 WHERE id=?",
                 params![session_id],
             )
-            .map_err(|_| TokenError::RefreshTokenNotFound)?;
-            tx.commit().map_err(|_| TokenError::RefreshTokenNotFound)?;
+            .map_err(|_| TokenError::Internal)?;
+            tx.commit().map_err(|_| TokenError::Internal)?;
             return Err(TokenError::RefreshTokenAlreadyUsed);
         }
     }
@@ -252,9 +253,9 @@ pub fn refresh(
                 })
             },
         )
-        .map_err(|_| TokenError::RefreshTokenNotFound)?;
+        .map_err(|_| TokenError::Internal)?;
     let new_token = mint_refresh(&tx, &session_id, now_ms);
-    tx.commit().map_err(|_| TokenError::RefreshTokenNotFound)?;
+    tx.commit().map_err(|_| TokenError::Internal)?;
     Ok(build_response(
         secret,
         now_ms,
@@ -288,7 +289,7 @@ pub fn verify_access(db: &Db, secret: &[u8], now_ms: i64, jwt: &str) -> Result<S
             |_| Ok(()),
         )
         .optional()
-        .map_err(|_| TokenError::Unauthorized)?
+        .map_err(|_| TokenError::Internal)?
         .is_some();
     if live {
         Ok(c.sub)
@@ -432,6 +433,38 @@ mod tests {
             TokenError::RefreshTokenNotFound
         );
         assert!(verify_access(&d, &sec, 10_002, &s1.access_token).is_err());
+    }
+
+    #[test]
+    fn db_errors_are_internal_not_grant_errors() {
+        let (d, sec, user) = setup();
+        let s = start_session(&d, &sec, 0, &user);
+        let code = issue_auth_code(&d, 0, &user.id, CHALLENGE);
+        d.lock()
+            .unwrap()
+            .execute_batch("DROP TABLE refresh_tokens")
+            .unwrap();
+        assert_eq!(
+            refresh(&d, &sec, 0, &s.refresh_token).unwrap_err(),
+            TokenError::Internal
+        );
+        d.lock()
+            .unwrap()
+            .execute_batch("DROP TABLE auth_codes")
+            .unwrap();
+        assert_eq!(
+            redeem_auth_code(&d, 0, &code, VERIFIER).unwrap_err(),
+            TokenError::Internal
+        );
+        d.lock()
+            .unwrap()
+            .execute_batch("DROP TABLE sessions")
+            .unwrap();
+        assert_eq!(
+            verify_access(&d, &sec, 0, &s.access_token).unwrap_err(),
+            TokenError::Internal
+        );
+        assert_eq!(TokenError::Internal.error_code(), "server_error");
     }
 
     #[test]
