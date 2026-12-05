@@ -18,6 +18,8 @@ struct Cli {
 enum Cmd {
     /// Run the server (default)
     Serve,
+    /// Exit 0 if the server accepts TCP connections on LOC_PORT, else 1 (container HEALTHCHECK)
+    Healthcheck,
     /// Account administration (run via `docker exec`)
     Admin {
         #[command(subcommand)]
@@ -45,6 +47,13 @@ enum Admin {
 fn init_logging() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
+}
+
+fn healthcheck(cfg: &Config) -> bool {
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+    use std::time::Duration;
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, cfg.port));
+    TcpStream::connect_timeout(&addr, Duration::from_secs(3)).is_ok()
 }
 
 fn admin(cfg: Config, action: Admin) -> anyhow::Result<()> {
@@ -91,6 +100,12 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Serve => {
             init_logging();
             localorcacloud::serve(cfg, None).await
+        }
+        Cmd::Healthcheck => {
+            if !healthcheck(&cfg) {
+                std::process::exit(1);
+            }
+            Ok(())
         }
         Cmd::Admin { action } => admin(cfg, action),
     }

@@ -1,0 +1,17 @@
+services:
+  localorcacloud:
+    image: ghcr.io/menisk7/localorcacloud:latest
+    ports:
+      - "8443:8443" # HTTPS API (what OrcaSlicer talks to)
+      - "8080:8080" # plain HTTP, serves only the CA certificate (/ca.crt)
+    volumes:
+      - loc_data:/data
+    environment:
+      # Change this: every name or IP your PCs will use to reach this server.
+      LOC_HOSTNAMES: "orca.lan,192.168.1.50"
+      LOC_REGISTRATION: "open"
+    read_only: true
+    restart: unless-stopped
+
+volumes:
+  loc_data:
