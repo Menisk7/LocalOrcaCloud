@@ -122,3 +122,35 @@ async fn off_mode_serves_plain_http() {
     assert_eq!(codes[10], 429, "{codes:?}");
     h.abort();
 }
+
+fn healthcheck_status(port: u16) -> i32 {
+    std::process::Command::new(env!("CARGO_BIN_EXE_localorcacloud"))
+        .arg("healthcheck")
+        .env("LOC_PORT", port.to_string())
+        .env("LOC_TLS", "off")
+        .status()
+        .unwrap()
+        .code()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn healthcheck_subcommand() {
+    let dir = tempfile::tempdir().unwrap();
+    let (port, _, h) = start(cfg(dir.path(), TlsMode::Off)).await;
+    assert_eq!(
+        tokio::task::spawn_blocking(move || healthcheck_status(port))
+            .await
+            .unwrap(),
+        0
+    );
+    h.abort();
+    let _ = h.await;
+    // Nothing listens any more: the same port must now report failure.
+    assert_eq!(
+        tokio::task::spawn_blocking(move || healthcheck_status(port))
+            .await
+            .unwrap(),
+        1
+    );
+}
