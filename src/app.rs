@@ -4,7 +4,7 @@ use crate::{clock::Clock, db::Db, routes, tokens};
 use axum::{
     Json, Router,
     extract::FromRequestParts,
-    http::{StatusCode, header, request::Parts},
+    http::{HeaderMap, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
 use serde_json::json;
@@ -57,6 +57,18 @@ where
     })
 }
 
+/// The token from `Authorization: Bearer <token>`, if present.
+pub fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            let (scheme, rest) = v.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
+        })
+        .filter(|t| !t.is_empty())
+}
+
 /// Authenticated caller, from `Authorization: Bearer <access token>`.
 #[derive(Debug, Clone)]
 pub struct AuthUser {
@@ -71,17 +83,7 @@ impl FromRequestParts<AppState> for AuthUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let token = parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| {
-                let (scheme, rest) = v.split_once(' ')?;
-                scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
-            })
-            .filter(|t| !t.is_empty())
-            .ok_or_else(unauthorized)?
-            .to_string();
+        let token = bearer(&parts.headers).ok_or_else(unauthorized)?.to_string();
         let (db, secret, now) = (state.db.clone(), state.secret.clone(), (state.clock)());
         let result = blocking(move || {
             let user_id = tokens::verify_access(&db, &secret, now, &token)?;
