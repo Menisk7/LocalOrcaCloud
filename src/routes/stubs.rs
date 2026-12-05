@@ -16,20 +16,49 @@ const INFO_PAGE: &str = include_str!("../assets/info.html");
 const EMPTY_ETAG: &str = "\"loc-empty-v1\"";
 
 pub fn router() -> Router<AppState> {
+    // Wrong methods on a known /api/v1 path fall to `unhandled` (logged 404)
+    // instead of axum's bare 405, so unexpected Orca calls stay visible.
     Router::new()
-        .route("/api/v1/subscriptions", get(subscriptions))
-        .route("/api/v1/subscriptions/{id}", delete(no_content))
+        .route(
+            "/api/v1/subscriptions",
+            get(subscriptions).fallback(unhandled),
+        )
+        .route(
+            "/api/v1/subscriptions/{id}",
+            delete(no_content).fallback(unhandled),
+        )
         .route(
             "/api/v1/plugins/subscriptions",
-            get(empty_data).post(empty_data).delete(no_content),
+            get(empty_data)
+                .post(empty_data)
+                .delete(no_content)
+                .fallback(unhandled),
         )
-        .route("/api/v1/plugins/subscriptions/{id}", delete(no_content))
-        .route("/api/v1/plugins/mine", get(plugins_mine))
-        .route("/api/v1/plugins/{uuid}/changelog", get(failed))
-        .route("/api/v1/plugins/download", get(failed))
-        .route("/api/v1/plugins/download/{*rest}", get(failed))
-        .route("/api/v1/printers", get(empty_data))
-        .route("/api/v1/account/web-session-handoff", post(failed))
+        .route(
+            "/api/v1/plugins/subscriptions/{id}",
+            delete(no_content).fallback(unhandled),
+        )
+        .route(
+            "/api/v1/plugins/mine",
+            get(plugins_mine).fallback(unhandled),
+        )
+        .route(
+            "/api/v1/plugins/{uuid}/changelog",
+            get(failed).fallback(unhandled),
+        )
+        .route(
+            "/api/v1/plugins/download",
+            get(failed).post(failed).fallback(unhandled),
+        )
+        .route(
+            "/api/v1/plugins/download/{*rest}",
+            get(failed).post(failed).fallback(unhandled),
+        )
+        .route("/api/v1/printers", get(empty_data).fallback(unhandled))
+        .route(
+            "/api/v1/account/web-session-handoff",
+            post(failed).fallback(unhandled),
+        )
         .route("/", get(info))
         .route("/auth/handoff", get(info))
         .route("/app/{*rest}", get(info))

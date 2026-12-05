@@ -111,6 +111,31 @@ async fn plugin_changelog_and_download_404() {
     ] {
         check("GET", uri, StatusCode::NOT_FOUND, failed.clone()).await;
     }
+    // The slicer POSTs a JSON body with os/arch in the query.
+    let (app, t) = token().await;
+    let (s, _, v) = call(
+        &app,
+        authed(
+            "POST",
+            "/api/v1/plugins/download?os=windows&arch=x64",
+            &t,
+            Some(json!({"plugin": "x"})),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(v, failed);
+}
+
+#[tokio::test]
+async fn wrong_method_on_stub_path_is_logged_404() {
+    check(
+        "POST",
+        "/api/v1/printers",
+        StatusCode::NOT_FOUND,
+        json!({"status": "failed"}),
+    )
+    .await;
 }
 
 #[tokio::test]
