@@ -90,14 +90,28 @@ edit its config file:
 | macOS | `~/Library/Application Support/OrcaSlicer/OrcaSlicer.conf` |
 | Linux | `~/.config/OrcaSlicer/OrcaSlicer.conf` |
 
-Add these inside the top-level JSON object (mind the commas), using one of the
-names from `LOC_HOSTNAMES`:
+Close OrcaSlicer completely first (it rewrites the file on exit). Add these
+**inside the `"app": { ... }` section** — not at the top level, where Orca
+ignores them — using one of the names from `LOC_HOSTNAMES`:
 
 ```json
-"orca_api_url": "https://orca.lan:8443",
-"orca_auth_url": "https://orca.lan:8443",
-"orca_cloud_url": "https://orca.lan:8443",
-"orca_pub_key": "local",
+"app": {
+    "orca_api_url": "https://orca.lan:8443",
+    "orca_auth_url": "https://orca.lan:8443",
+    "orca_cloud_url": "https://orca.lan:8443",
+    "orca_pub_key": "local",
+    ...existing entries...
+```
+
+If the edit leaves invalid JSON, Orca silently restores `OrcaSlicer.conf.bak`
+and your change disappears. On Windows you can let PowerShell do the edit
+(Orca closed; change the URL):
+
+```powershell
+$p="$env:APPDATA\OrcaSlicer\OrcaSlicer.conf"; Copy-Item $p "$p.before-local.bak"
+$u='https://orca.lan:8443'
+$add="`"app`": {`n`t`"orca_api_url`": `"$u`",`n`t`"orca_auth_url`": `"$u`",`n`t`"orca_cloud_url`": `"$u`",`n`t`"orca_pub_key`": `"local`","
+(Get-Content $p -Raw -Encoding UTF8) -replace '"app"\s*:\s*\{', $add | Set-Content $p -NoNewline -Encoding UTF8
 ```
 
 The URLs must have **no trailing slash**: with one, Orca requests
