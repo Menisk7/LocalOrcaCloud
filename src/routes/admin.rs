@@ -86,6 +86,7 @@ fn invalid_request() -> Response {
 fn admin_error(e: AdminError) -> Response {
     match e {
         AdminError::NotAdmin => err(StatusCode::FORBIDDEN, "not_admin"),
+        AdminError::Locked => err(StatusCode::FORBIDDEN, "locked"),
         AdminError::NotFound => err(StatusCode::NOT_FOUND, "not_found"),
         AdminError::Yourself => err(StatusCode::CONFLICT, "not_on_yourself"),
         AdminError::NeedsTwoStep => err(StatusCode::CONFLICT, "needs_two_step"),
@@ -149,13 +150,20 @@ async fn unlock(State(st): State<AppState>, AdminUser(s): AdminUser, body: Bytes
     }
     let not_set_up = || err(StatusCode::CONFLICT, "totp_not_set_up");
     let wrong = || err(StatusCode::FORBIDDEN, "wrong_password_or_code");
-    let (db, uid) = (st.db.clone(), s.user.id.clone());
-    match blocking(move || twostep::is_enabled(&db, &uid)).await {
-        Ok(Ok(true)) => {}
-        Ok(Ok(false)) => return not_set_up(),
+    // The lock count is read before the password is checked: a `lock` that
+    // comes in from here on also ends this unlock.
+    let (db, uid, token_hash) = (st.db.clone(), s.user.id.clone(), s.token_hash.clone());
+    let begun = blocking(move || {
+        let enabled = twostep::is_enabled(&db, &uid)?;
+        Ok::<_, rusqlite::Error>((enabled, admin::unlock_epoch(&db, &token_hash)?))
+    })
+    .await;
+    let epoch = match begun {
+        Ok(Ok((true, epoch))) => epoch,
+        Ok(Ok((false, _))) => return not_set_up(),
         Ok(Err(_)) => return internal_error(),
         Err(r) => return r,
-    }
+    };
     match pane_password_ok(&st, &s.user.id, b.password).await {
         Ok(true) => {}
         Ok(false) => return wrong(),
@@ -165,19 +173,17 @@ async fn unlock(State(st): State<AppState>, AdminUser(s): AdminUser, body: Bytes
     let (uid, token_hash, minutes) = (s.user.id.clone(), s.token_hash.clone(), b.minutes);
     let unlocked = blocking(move || {
         twostep::check_code(&db, &key, now, &uid, &b.code)?;
-        admin::unlock(&db, now, &token_hash, minutes).map_err(|e| {
-            tracing::error!("admin store error: {e}");
-            CodeError::Internal
-        })
+        Ok(admin::unlock(&db, now, &token_hash, epoch, minutes))
     })
     .await;
     match unlocked {
-        // The account stopped being an admin, or the session ended, meanwhile.
-        Ok(Ok(0)) => err(StatusCode::FORBIDDEN, "not_admin"),
-        Ok(Ok(until)) => {
+        Ok(Ok(Ok(until))) => {
             log_action(&s.user, "unlock", &s.user.username);
             Json(json!({"elevated_until": until})).into_response()
         }
+        // Meanwhile the account stopped being an admin or the session ended
+        // (`not_admin`), or the session was locked (`locked`).
+        Ok(Ok(Err(e))) => admin_error(e),
         Ok(Err(CodeError::Wrong)) => wrong(),
         Ok(Err(CodeError::Locked)) => err(StatusCode::TOO_MANY_REQUESTS, "totp_locked"),
         Ok(Err(CodeError::NotSetUp)) => not_set_up(),
@@ -213,8 +219,10 @@ async fn signup(
     let Ok(b) = serde_json::from_slice::<SignupBody>(&body) else {
         return invalid_request();
     };
-    let db = st.db.clone();
-    match blocking(move || settings::set_registration(&db, b.open)).await {
+    let (db, now) = (st.db.clone(), (st.clock)());
+    let (actor_id, token_hash) = (s.user.id.clone(), s.token_hash.clone());
+    let change = move || admin::set_signups(&db, &actor_id, &token_hash, now, b.open);
+    match blocking(change).await {
         Ok(Ok(())) => {
             let action = if b.open {
                 "open_signup"
@@ -224,7 +232,7 @@ async fn signup(
             log_action(&s.user, action, "-");
             StatusCode::NO_CONTENT.into_response()
         }
-        Ok(Err(_)) => internal_error(),
+        Ok(Err(e)) => admin_error(e),
         Err(r) => r,
     }
 }
@@ -282,8 +290,9 @@ async fn set_role(
     let Some(role) = role else {
         return invalid_request();
     };
+    let (token_hash, now) = (s.token_hash.clone(), (st.clock)());
     let change = on_account(&st, &s.user, id, move |db, actor, target| {
-        admin::set_role(db, actor, target, role)
+        admin::set_role(db, actor, &token_hash, now, target, role)
     });
     match blocking(change).await {
         Ok(Ok(((), subject))) => {
@@ -305,7 +314,12 @@ async fn reset_password(
     UnlockedAdmin(s): UnlockedAdmin,
     Path(id): Path<String>,
 ) -> Response {
-    let change = on_account(&st, &s.user, id, admin::reset_password);
+    // The clock is handed over so that it is read once the new password has
+    // been hashed: the unlock has to be live then, not when the wait began.
+    let (token_hash, clock) = (s.token_hash.clone(), st.clock.clone());
+    let change = on_account(&st, &s.user, id, move |db, actor, target| {
+        admin::reset_password(db, actor, &token_hash, || clock(), target)
+    });
     match hash_blocking(&HASH_PERMITS, change).await {
         Ok(Ok((password, subject))) => {
             log_action(&s.user, "reset_password", &subject);
@@ -326,7 +340,11 @@ async fn reset_two_step(
     UnlockedAdmin(s): UnlockedAdmin,
     Path(id): Path<String>,
 ) -> Response {
-    match blocking(on_account(&st, &s.user, id, admin::reset_two_step)).await {
+    let (token_hash, now) = (s.token_hash.clone(), (st.clock)());
+    let change = on_account(&st, &s.user, id, move |db, actor, target| {
+        admin::reset_two_step(db, actor, &token_hash, now, target)
+    });
+    match blocking(change).await {
         Ok(Ok((removed, subject))) => {
             log_action(&s.user, "reset_two_step", &subject);
             Json(json!({"demoted": removed.demoted})).into_response()
@@ -351,8 +369,9 @@ async fn delete_account(
     let Ok(b) = serde_json::from_slice::<DeleteBody>(&body) else {
         return invalid_request();
     };
+    let (token_hash, now) = (s.token_hash.clone(), (st.clock)());
     let change = on_account(&st, &s.user, id, move |db, actor, target| {
-        admin::delete_account(db, actor, target, &b.confirm)
+        admin::delete_account(db, actor, &token_hash, now, target, &b.confirm)
     });
     match blocking(change).await {
         Ok(Ok(((), subject))) => {

@@ -114,6 +114,11 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             "ALTER TABLE web_sessions ADD COLUMN elevated_until INTEGER NOT NULL DEFAULT 0",
         )?;
     }
+    if !has_column(&tx, "web_sessions", "unlock_epoch")? {
+        tx.execute_batch(
+            "ALTER TABLE web_sessions ADD COLUMN unlock_epoch INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS user_totp(
            user_id TEXT PRIMARY KEY REFERENCES users ON DELETE CASCADE,
@@ -263,6 +268,7 @@ PRAGMA user_version = 1;
         assert_eq!(SCHEMA_VERSION, 2);
         assert!(has(&c, "users", "role"));
         assert!(has(&c, "web_sessions", "elevated_until"));
+        assert!(has(&c, "web_sessions", "unlock_epoch"));
         assert!(has(&c, "user_totp", "secret_enc"));
     }
 
@@ -283,6 +289,8 @@ PRAGMA user_version = 1;
             .query_row("SELECT count(*) FROM profiles", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 1);
+        assert!(has(&c, "web_sessions", "elevated_until"));
+        assert!(has(&c, "web_sessions", "unlock_epoch"));
         assert_eq!(version(&c), 2);
     }
 
@@ -294,6 +302,7 @@ PRAGMA user_version = 1;
         let db = open(&p).unwrap();
         let c = db.lock().unwrap();
         assert!(has(&c, "web_sessions", "elevated_until"));
+        assert!(has(&c, "web_sessions", "unlock_epoch"));
         assert_eq!(version(&c), 2);
     }
 

@@ -9,11 +9,14 @@ use common::*;
 use http_body_util::BodyExt;
 use localorcacloud::{
     accounts::{self, Role},
-    app::AppState,
+    app::{AppState, build_router},
     db, totp, twostep,
 };
 use serde_json::{Value, json};
-use std::sync::{Arc, atomic::AtomicI64};
+use std::sync::{
+    Arc,
+    atomic::{AtomicI64, Ordering},
+};
 use tower::ServiceExt;
 
 const PW: &str = "correct horse battery";
@@ -554,6 +557,60 @@ async fn unlock_ends_on_lock_signout_reset_and_demotion() {
 }
 
 #[tokio::test]
+async fn change_is_refused_when_the_unlock_runs_out_during_the_request() {
+    let (app, state, t) = test_app();
+    let (_, duck, secret) = admin_pane(&app, &state, &t, "duck").await;
+    let (_, teal) = pane_session(&app, &state, "teal").await;
+    let teal_id = user_id(&state, "teal");
+    unlock(&app, &state, &t, &duck, &secret, 5).await;
+    let before = overview(&app, &duck).await;
+
+    // The same server on a clock that is five minutes ahead from one of its
+    // readings on. A request reads the clock three times: to find its
+    // session, to see that the session is unlocked, and for the change.
+    let (reads, late_from) = (Arc::new(AtomicI64::new(0)), Arc::new(AtomicI64::new(0)));
+    let clock = {
+        let (t, reads, late_from) = (t.clone(), reads.clone(), late_from.clone());
+        move || {
+            let reading = reads.fetch_add(1, Ordering::SeqCst) + 1;
+            let late = reading >= late_from.load(Ordering::SeqCst);
+            t.load(Ordering::SeqCst) + if late { 5 * 60_000 } else { 0 }
+        }
+    };
+    let racing = build_router(AppState {
+        clock: Arc::new(clock),
+        ..state.clone()
+    });
+    let set_late_from = |reading: i64| {
+        reads.store(0, Ordering::SeqCst);
+        late_from.store(reading, Ordering::SeqCst);
+    };
+
+    // The unlock runs out after the request was let in.
+    for (method, path, body) in guarded_calls(&teal_id) {
+        set_late_from(3);
+        let (st, error, _) = send(&racing, method, &format!("{API}{path}"), &duck, body).await;
+        assert_eq!(
+            (st, error.as_str()),
+            (StatusCode::FORBIDDEN, "locked"),
+            "{method} {path}"
+        );
+    }
+    assert_eq!(overview(&app, &duck).await, before);
+    assert_eq!(signups_open(&app).await, true);
+    let (st, _, _) = send(&app, "GET", "/web/api/me", &teal, None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // It is the third reading that counts: one later and the change is made.
+    set_late_from(4);
+    assert_eq!(
+        post(&racing, &duck, "/signup", Some(json!({"open": false}))).await,
+        done(StatusCode::NO_CONTENT)
+    );
+    assert_eq!(signups_open(&app).await, false);
+}
+
+#[tokio::test]
 async fn signup_switch_needs_unlock_and_works() {
     let (app, state, t) = test_app();
     let (_, duck, secret) = admin_pane(&app, &state, &t, "duck").await;
@@ -853,14 +910,33 @@ async fn two_admins_cannot_remove_each_other() {
     // for a request that was already past that point.
     use localorcacloud::admin::{self, AdminError};
     let (db, d, tl) = (&state.db, duck_id.as_str(), teal_id.as_str());
+    let now = (state.clock)();
+    let session: String = db::lock(db)
+        .query_row(
+            "SELECT token_hash FROM web_sessions WHERE user_id = ?1",
+            [tl],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let s = session.as_str();
     assert_eq!(
-        admin::set_role(db, tl, d, Role::User),
+        admin::set_role(db, tl, s, now, d, Role::User),
         Err(AdminError::NotAdmin)
     );
-    assert_eq!(admin::reset_two_step(db, tl, d), Err(AdminError::NotAdmin));
-    assert_eq!(admin::reset_password(db, tl, d), Err(AdminError::NotAdmin));
     assert_eq!(
-        admin::delete_account(db, tl, d, "duck"),
+        admin::reset_two_step(db, tl, s, now, d),
+        Err(AdminError::NotAdmin)
+    );
+    assert_eq!(
+        admin::reset_password(db, tl, s, || now, d),
+        Err(AdminError::NotAdmin)
+    );
+    assert_eq!(
+        admin::delete_account(db, tl, s, now, d, "duck"),
+        Err(AdminError::NotAdmin)
+    );
+    assert_eq!(
+        admin::set_signups(db, tl, s, now, false),
         Err(AdminError::NotAdmin)
     );
     assert_eq!(admin::sign_out(db, tl, d), Err(AdminError::NotAdmin));
