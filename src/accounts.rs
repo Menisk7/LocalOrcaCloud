@@ -175,14 +175,7 @@ pub fn verify_login(db: &Db, username: &str, password: &str) -> Result<User, Acc
 }
 
 pub fn find_by_id(db: &Db, id: &str) -> Result<User, AccountError> {
-    let conn = lock(db);
-    conn.query_row(
-        "SELECT id, username, display_name, role FROM users WHERE id=?",
-        [id],
-        User::from_row,
-    )
-    .optional()?
-    .ok_or(AccountError::NotFound)
+    user_by_id(&lock(db), id)?.ok_or(AccountError::NotFound)
 }
 
 pub fn list_users(db: &Db) -> Vec<User> {
@@ -238,20 +231,11 @@ fn user_id(conn: &rusqlite::Connection, username: &str) -> Result<String, Accoun
 }
 
 pub fn reset_password(db: &Db, username: &str) -> Result<String, AccountError> {
-    let new_pw: String = OsRng
-        .sample_iter(&Alphanumeric)
-        .take(20)
-        .map(char::from)
-        .collect();
-    let hash = hash_password(&new_pw)?;
+    let (new_pw, hash) = generate_password()?;
     let mut conn = lock(db);
     let id = user_id(&conn, username)?;
     let tx = conn.transaction()?;
-    tx.execute(
-        "UPDATE users SET password_hash=? WHERE id=?",
-        params![hash, id],
-    )?;
-    sign_out_everywhere(&tx, &id)?;
+    replace_password(&tx, &id, &hash)?;
     tx.commit()?;
     Ok(new_pw)
 }
@@ -259,17 +243,101 @@ pub fn reset_password(db: &Db, username: &str) -> Result<String, AccountError> {
 pub fn delete_user(db: &Db, username: &str) -> Result<(), AccountError> {
     let conn = lock(db);
     let id = user_id(&conn, username)?;
-    conn.execute("DELETE FROM users WHERE id=?", [id])?;
+    delete_by_id(&conn, &id)?;
+    Ok(())
+}
+
+// The helpers below take an account id and the caller's connection, so a
+// caller can make them one step of its own transaction. The functions for the
+// command line (by username) and the admin operations of the pane (by id)
+// share them.
+
+pub(crate) fn user_by_id(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<User>> {
+    conn.query_row(
+        "SELECT id, username, display_name, role FROM users WHERE id=?",
+        [id],
+        User::from_row,
+    )
+    .optional()
+}
+
+/// A new random password and its hash. Hashing is slow: call this before
+/// taking the database lock.
+pub(crate) fn generate_password() -> Result<(String, String), AccountError> {
+    let password: String = OsRng
+        .sample_iter(&Alphanumeric)
+        .take(20)
+        .map(char::from)
+        .collect();
+    let hash = hash_password(&password)?;
+    Ok((password, hash))
+}
+
+/// Stores `hash` as the password of `user_id` and signs the account out
+/// everywhere. Two-step verification is left as it is.
+pub(crate) fn replace_password(
+    conn: &rusqlite::Connection,
+    user_id: &str,
+    hash: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE users SET password_hash=? WHERE id=?",
+        params![hash, user_id],
+    )?;
+    sign_out_everywhere(conn, user_id)?;
+    Ok(())
+}
+
+/// Deletes the account. Everything stored for it goes with it (foreign keys).
+pub(crate) fn delete_by_id(conn: &rusqlite::Connection, user_id: &str) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM users WHERE id=?", [user_id])?;
     Ok(())
 }
 
 /// Revokes the desktop sessions of `user_id` and ends its cloud-pane sessions,
 /// pending pane handoffs included. Returns how many sessions that ended.
-fn sign_out_everywhere(conn: &rusqlite::Connection, user_id: &str) -> rusqlite::Result<usize> {
+pub(crate) fn sign_out_everywhere(
+    conn: &rusqlite::Connection,
+    user_id: &str,
+) -> rusqlite::Result<usize> {
     let desktop = conn.execute("UPDATE sessions SET revoked=1 WHERE user_id=?", [user_id])?;
     let pane = conn.execute("DELETE FROM web_sessions WHERE user_id=?", [user_id])?;
     conn.execute("DELETE FROM web_handoffs WHERE user_id=?", [user_id])?;
     Ok(desktop + pane)
+}
+
+/// Changes the role of `user_id`. An admin needs two-step verification turned
+/// on; going back to a normal user also ends the admin unlock of its pane
+/// sessions. Run it inside a transaction.
+pub(crate) fn set_role_by_id(
+    conn: &rusqlite::Connection,
+    user_id: &str,
+    role: Role,
+) -> Result<(), AccountError> {
+    if role == Role::Admin {
+        let enabled = conn
+            .query_row(
+                "SELECT 1 FROM user_totp WHERE user_id=? AND confirmed=1",
+                [user_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !enabled {
+            return Err(AccountError::NeedsTwoStep);
+        }
+    }
+    conn.execute(
+        "UPDATE users SET role=? WHERE id=?",
+        params![role.as_str(), user_id],
+    )?;
+    if role == Role::User {
+        conn.execute(
+            "UPDATE web_sessions SET elevated_until=0 WHERE user_id=?",
+            [user_id],
+        )?;
+    }
+    Ok(())
 }
 
 /// An account as the admin views show it. Never touches presets.
@@ -303,29 +371,7 @@ pub fn set_role(db: &Db, username: &str, role: Role) -> Result<(), AccountError>
     let mut conn = lock(db);
     let id = user_id(&conn, username)?;
     let tx = conn.transaction()?;
-    if role == Role::Admin {
-        let enabled = tx
-            .query_row(
-                "SELECT 1 FROM user_totp WHERE user_id=? AND confirmed=1",
-                [&id],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some();
-        if !enabled {
-            return Err(AccountError::NeedsTwoStep);
-        }
-    }
-    tx.execute(
-        "UPDATE users SET role=? WHERE id=?",
-        params![role.as_str(), id],
-    )?;
-    if role == Role::User {
-        tx.execute(
-            "UPDATE web_sessions SET elevated_until=0 WHERE user_id=?",
-            [&id],
-        )?;
-    }
+    set_role_by_id(&tx, &id, role)?;
     tx.commit()?;
     Ok(())
 }

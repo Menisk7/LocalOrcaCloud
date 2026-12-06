@@ -29,6 +29,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(routes::sync::router())
         .merge(routes::login::router())
         .merge(routes::web::router())
+        .merge(routes::admin::router())
         .merge(routes::stubs::router())
         .with_state(state)
 }
