@@ -18,7 +18,9 @@ use std::sync::Arc;
 use time::{Duration, OffsetDateTime};
 
 const CA_DAYS: i64 = 3650;
-const SERVER_DAYS: i64 = 825;
+/// Kept under Apple's 398-day limit for TLS server certificates (the 1 h
+/// backdate included); renewed automatically, see `renew`.
+const SERVER_DAYS: i64 = 397;
 const RENEW_BEFORE_SECS: i64 = 30 * 86400;
 
 #[derive(Debug, Clone)]
@@ -118,8 +120,16 @@ fn server_cert_current(dir: &Path, sans: &[String]) -> bool {
     let Ok((_, x)) = x509_parser::parse_x509_certificate(&der) else {
         return false;
     };
-    x.validity().not_after.timestamp() - OffsetDateTime::now_utc().unix_timestamp()
-        > RENEW_BEFORE_SECS
+    !needs_renewal(
+        x.validity().not_after.timestamp(),
+        OffsetDateTime::now_utc().unix_timestamp(),
+    )
+}
+
+/// True when a certificate expiring at `not_after` (Unix s) is due for
+/// re-issue at `now` (30 days or less left).
+fn needs_renewal(not_after: i64, now: i64) -> bool {
+    not_after - now <= RENEW_BEFORE_SECS
 }
 
 fn issue_server(dir: &Path, sans: &[String], ca_pem: &str, ca_key: KeyPair) -> anyhow::Result<()> {
@@ -209,6 +219,22 @@ pub fn install_crypto_provider() {
 
 /// rustls server config with TLS 1.2 and 1.3 (Orca on Windows caps at 1.2).
 pub fn rustls_config(paths: &CertPaths) -> anyhow::Result<RustlsConfig> {
+    Ok(RustlsConfig::from_config(server_config(paths)?))
+}
+
+/// Re-runs `ensure_certs` and, if that re-issued the server certificate,
+/// swaps it into the running listener. Returns whether it reloaded.
+pub fn renew(dir: &Path, hostnames: &[String], cfg: &RustlsConfig) -> anyhow::Result<bool> {
+    let before = std::fs::read(dir.join("server.crt")).ok();
+    let paths = ensure_certs(dir, hostnames)?;
+    if std::fs::read(&paths.server_cert).ok() == before {
+        return Ok(false);
+    }
+    cfg.reload_from_config(server_config(&paths)?);
+    Ok(true)
+}
+
+fn server_config(paths: &CertPaths) -> anyhow::Result<Arc<rustls::ServerConfig>> {
     let certs = rustls_pemfile::certs(&mut std::fs::read(&paths.server_cert)?.as_slice())
         .collect::<Result<Vec<_>, _>>()?;
     let key = rustls_pemfile::private_key(&mut std::fs::read(&paths.server_key)?.as_slice())?
@@ -218,7 +244,7 @@ pub fn rustls_config(paths: &CertPaths) -> anyhow::Result<RustlsConfig> {
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(RustlsConfig::from_config(Arc::new(cfg)))
+    Ok(Arc::new(cfg))
 }
 
 #[cfg(test)]
@@ -385,6 +411,39 @@ mod tests {
                 && p.bytes()
                     .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
         }));
+    }
+
+    #[test]
+    fn server_cert_validity_is_at_most_397_days() {
+        let t = tempfile::tempdir().unwrap();
+        let a = ensure_certs(t.path(), &["orca.lan".into()]).unwrap();
+        let c = der(&a.server_cert);
+        let (_, x) = x509_parser::parse_x509_certificate(&c).unwrap();
+        let secs = x.validity().not_after.timestamp() - x.validity().not_before.timestamp();
+        assert!(secs <= 397 * 86400 + 3600, "{secs}");
+    }
+
+    #[test]
+    fn renewal_decision() {
+        let now = 1_700_000_000;
+        assert!(!needs_renewal(now + 31 * 86400, now));
+        assert!(needs_renewal(now + 30 * 86400, now));
+        assert!(needs_renewal(now + 86400, now));
+        assert!(needs_renewal(now - 1, now));
+    }
+
+    #[tokio::test]
+    async fn renew_reloads_only_when_cert_changes() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        let a = ensure_certs(d, &["orca.lan".into()]).unwrap();
+        install_crypto_provider();
+        let cfg = rustls_config(&a).unwrap();
+        let first = cfg.get_inner();
+        assert!(!renew(d, &["orca.lan".into()], &cfg).unwrap());
+        assert!(Arc::ptr_eq(&first, &cfg.get_inner()));
+        assert!(renew(d, &["orca.lan".into(), "orca2.lan".into()], &cfg).unwrap());
+        assert!(!Arc::ptr_eq(&first, &cfg.get_inner()));
     }
 
     #[tokio::test]
