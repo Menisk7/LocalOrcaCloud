@@ -83,6 +83,20 @@ impl Recent {
         self.map().entry(key.to_string()).or_default().push(now_ms);
     }
 
+    /// Records an event for `key` unless it already has `max` inside the
+    /// window; the count and the record happen under one lock.
+    fn admit(&self, key: &str, now_ms: i64, max: usize) -> bool {
+        let cutoff = now_ms - self.window_ms;
+        let mut map = self.map();
+        let v = map.entry(key.to_string()).or_default();
+        v.retain(|t| *t > cutoff);
+        if v.len() >= max {
+            return false;
+        }
+        v.push(now_ms);
+        true
+    }
+
     /// Removes one event previously recorded at exactly `now_ms`.
     fn forget(&self, key: &str, now_ms: i64) {
         let mut map = self.map();
@@ -196,6 +210,18 @@ impl Limiter {
     /// Records a wrong password given in the pane for `user_id`.
     pub fn pane_failed(&self, user_id: &str, now_ms: i64) {
         self.failures.record(&format!("pane|{user_id}"), now_ms);
+    }
+
+    /// Counts a pane password attempt before it is checked; false when the
+    /// account is already over its limit (nothing is recorded then).
+    pub fn pane_admit(&self, user_id: &str, now_ms: i64) -> bool {
+        self.failures
+            .admit(&format!("pane|{user_id}"), now_ms, MAX_FAILURES)
+    }
+
+    /// Undoes one `pane_admit` made at `now_ms` (the password was right).
+    pub fn pane_forgive(&self, user_id: &str, now_ms: i64) {
+        self.failures.forget(&format!("pane|{user_id}"), now_ms);
     }
 }
 

@@ -293,3 +293,48 @@ async fn change_password_is_throttled() {
         StatusCode::TOO_MANY_REQUESTS
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_wrong_passwords_cannot_outrun_the_limit() {
+    let (app, state, _) = test_app();
+    let (_, cookie) = pane_session(&app, &state, "duck").await;
+    let mut tasks = Vec::new();
+    for _ in 0..25 {
+        let (app, cookie) = (app.clone(), cookie.clone());
+        tasks.push(tokio::spawn(async move {
+            let req = web_req(
+                "POST",
+                "/web/api/2fa/setup",
+                &cookie,
+                Some(json!({"password": "wrong guess"})),
+            );
+            let (st, _, v) = call(&app, req).await;
+            (st, v["error"].as_str().map(str::to_string))
+        }));
+    }
+    let (mut wrong, mut limited) = (0, 0);
+    for t in tasks {
+        match t.await.unwrap() {
+            (StatusCode::FORBIDDEN, Some(e)) if e == "wrong_password" => wrong += 1,
+            (StatusCode::TOO_MANY_REQUESTS, Some(e)) if e == "too_many_attempts" => limited += 1,
+            other => panic!("unexpected answer {other:?}"),
+        }
+    }
+    assert!(wrong <= 10, "{wrong} guesses were hashed");
+    assert_eq!(wrong + limited, 25);
+}
+
+#[tokio::test]
+async fn right_passwords_are_not_counted() {
+    let (app, state, _) = test_app();
+    let (_, cookie) = pane_session(&app, &state, "duck").await;
+    for _ in 0..11 {
+        let req = web_req(
+            "POST",
+            "/web/api/2fa/setup",
+            &cookie,
+            Some(json!({"password": PW})),
+        );
+        assert_eq!(call(&app, req).await.0, StatusCode::OK);
+    }
+}

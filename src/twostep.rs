@@ -234,6 +234,24 @@ pub fn remove(conn: &Connection, user_id: &str) -> rusqlite::Result<Removed> {
     })
 }
 
+/// Removes the account's two-step setup unless it is an admin, checked in the
+/// same transaction as the removal. `Ok(false)` means refused, nothing changed.
+pub fn remove_unless_admin(db: &Db, user_id: &str) -> rusqlite::Result<bool> {
+    let mut conn = lock(db);
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let role: Option<String> = tx
+        .query_row("SELECT role FROM users WHERE id = ?1", [user_id], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if role.as_deref() == Some("admin") {
+        return Ok(false);
+    }
+    remove(&tx, user_id)?;
+    tx.commit()?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,5 +516,26 @@ mod tests {
                 demoted: false
             }
         );
+    }
+
+    #[test]
+    fn remove_unless_admin_refuses_admins_and_removes_for_users() {
+        let db = open_in_memory();
+        let uid = user(&db);
+        enabled(&db, &uid);
+        crate::accounts::set_role(&db, "duck", crate::accounts::Role::Admin).unwrap();
+        assert!(!remove_unless_admin(&db, &uid).unwrap());
+        assert!(is_enabled(&db, &uid).unwrap());
+        let role: String = lock(&db)
+            .query_row("SELECT role FROM users WHERE id = ?1", [&uid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(role, "admin");
+
+        let other = create_user(&db, T0, "teal", "Teal", "correct horse")
+            .unwrap()
+            .id;
+        enabled(&db, &other);
+        assert!(remove_unless_admin(&db, &other).unwrap());
+        assert!(!is_enabled(&db, &other).unwrap());
     }
 }

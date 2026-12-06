@@ -7,7 +7,7 @@ use crate::accounts::{self, AccountError, User};
 use crate::app::{AppState, AuthUser, blocking, internal_error};
 use crate::routes::login::{HASH_PERMITS, hash_blocking};
 use crate::twostep::{self, CodeError};
-use crate::{db, sync, web};
+use crate::{sync, web};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -274,17 +274,10 @@ async fn password(State(st): State<AppState>, WebUser(u): WebUser, body: Bytes) 
     let Ok(b) = serde_json::from_slice::<PasswordBody>(&body) else {
         return err(StatusCode::BAD_REQUEST, "invalid_request");
     };
-    let now = (st.clock)();
-    if st.login_limiter.pane_blocked(&u.id, now) {
-        return too_many_attempts();
-    }
-    let (db, limiter) = (st.db.clone(), st.login_limiter.clone());
-    match hash_blocking(&HASH_PERMITS, move || {
-        let r = accounts::change_password(&db, &u.id, &b.current, &b.new);
-        if matches!(r, Err(AccountError::BadCredentials)) {
-            limiter.pane_failed(&u.id, now);
-        }
-        r
+    let db = st.db.clone();
+    let uid = u.id.clone();
+    match pane_attempt(&st, &u.id, move || {
+        accounts::change_password(&db, &uid, &b.current, &b.new)
     })
     .await
     {
@@ -300,6 +293,34 @@ fn too_many_attempts() -> Response {
     err(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts")
 }
 
+/// Runs a check of the account password under the per-account pane limit.
+/// The attempt is counted before it is hashed (so parallel or aborted
+/// requests cannot dodge the limit) and given back unless the password was
+/// wrong. `Err` is the 429 or 500 response to send.
+async fn pane_attempt<T, F>(
+    st: &AppState,
+    user_id: &str,
+    check: F,
+) -> Result<Result<T, AccountError>, Response>
+where
+    F: FnOnce() -> Result<T, AccountError> + Send + 'static,
+    T: Send + 'static,
+{
+    let now = (st.clock)();
+    if !st.login_limiter.pane_admit(user_id, now) {
+        return Err(too_many_attempts());
+    }
+    let (limiter, uid) = (st.login_limiter.clone(), user_id.to_string());
+    hash_blocking(&HASH_PERMITS, move || {
+        let r = check();
+        if !matches!(r, Err(AccountError::BadCredentials)) {
+            limiter.pane_forgive(&uid, now);
+        }
+        r
+    })
+    .await
+}
+
 /// Checks `password` against the account, counting a wrong one toward the
 /// per-account pane limit. `Ok(true)` right, `Ok(false)` wrong, `Err` is the
 /// response to send (429 when the account is over its limit, or 500).
@@ -308,20 +329,12 @@ pub(crate) async fn pane_password_ok(
     user_id: &str,
     password: String,
 ) -> Result<bool, Response> {
-    let now = (st.clock)();
-    if st.login_limiter.pane_blocked(user_id, now) {
-        return Err(too_many_attempts());
-    }
-    let (db, limiter, uid) = (st.db.clone(), st.login_limiter.clone(), user_id.to_string());
-    let r = hash_blocking(&HASH_PERMITS, move || {
-        let r = accounts::check_password(&db, &uid, &password);
-        if matches!(r, Err(AccountError::BadCredentials)) {
-            limiter.pane_failed(&uid, now);
-        }
-        r
+    let (db, uid) = (st.db.clone(), user_id.to_string());
+    match pane_attempt(st, user_id, move || {
+        accounts::check_password(&db, &uid, &password)
     })
-    .await?;
-    match r {
+    .await?
+    {
         Ok(()) => Ok(true),
         Err(AccountError::BadCredentials) => Ok(false),
         Err(_) => Err(internal_error()),
@@ -438,18 +451,13 @@ async fn two_step_disable(
         Err(r) => return r,
     }
     let (d, uid) = (st.db.clone(), u.id.clone());
-    let removed = blocking(move || -> rusqlite::Result<()> {
-        let mut conn = db::lock(&d);
-        let tx = conn.transaction()?;
-        twostep::remove(&tx, &uid)?;
-        tx.commit()
-    })
-    .await;
+    let removed = blocking(move || twostep::remove_unless_admin(&d, &uid)).await;
     match removed {
-        Ok(Ok(())) => {
+        Ok(Ok(true)) => {
             tracing::info!(username = %u.username, "two-step verification turned off");
             StatusCode::NO_CONTENT.into_response()
         }
+        Ok(Ok(false)) => err(StatusCode::CONFLICT, "admin_needs_two_step"),
         Ok(Err(_)) => internal_error(),
         Err(r) => r,
     }
