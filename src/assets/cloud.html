@@ -383,7 +383,16 @@
 
   // ---- dialog: a modal built from the page's own cards and forms ----
   // Resolves with onSubmit's result, or null when cancelled. onSubmit(values, setError) returns a
-  // truthy value to close, or calls setError(text) and returns falsy to stay open.
+  // truthy value to close, or calls setError(text) and returns falsy to stay open. While a submit is in
+  // flight Cancel and Escape are ignored. Use dialogPost() for API calls made from onSubmit: a 401
+  // closes the dialog and sends the user to sign-in. A route change closes any open dialog.
+  let openDialog = null;
+  const SESSION_ENDED = Symbol("session ended");
+  async function dialogPost(path, body) {
+    const r = await api(path, {method: "POST", body: JSON.stringify(body)});
+    if (r.status === 401) { openDialog?.close(null, false); toHandoff(); throw SESSION_ENDED; }
+    return r;
+  }
   function dialog({title, text, html, fields = [], submit = "OK", danger = false, onSubmit}) {
     return new Promise(resolve => {
       const opener = document.activeElement, openerId = opener && opener.id;
@@ -401,17 +410,19 @@
       const setError = t => { msg.textContent = t || ""; };
       let busy = false;
       let closed = false;
-      const close = result => {
+      const close = (result, restoreFocus = true) => {
         if (closed) return;
         closed = true;
+        if (openDialog && openDialog.back === back) openDialog = null;
         document.removeEventListener("keydown", onKey, true);
         back.remove();
         const t = opener && opener.isConnected ? opener : (openerId && document.getElementById(openerId));
-        if (t) t.focus();
+        if (restoreFocus && t) t.focus();
         resolve(result);
       };
+      openDialog = {back, close};
       const onKey = e => {
-        if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(null); }
+        if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); if (!busy) close(null); }
         else if (e.key === "Tab") {
           const els = [...form.querySelectorAll("input, button")].filter(x => !x.disabled);
           if (!els.length) return;
@@ -421,16 +432,19 @@
           else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
         }
       };
-      form.querySelector("[data-cancel]").onclick = () => close(null);
+      const cancel = form.querySelector("[data-cancel]");
+      cancel.onclick = () => { if (!busy) close(null); };
       form.onsubmit = async e => {
         e.preventDefault();
         if (busy) return;
-        busy = true; ok.disabled = true; setError("");
+        busy = true; ok.disabled = true; cancel.disabled = true; setError("");
         const values = {};
         fields.forEach(f => { values[f.id] = form.querySelector("#dlg-" + f.id).value; });
         let result;
-        try { result = await onSubmit(values, setError); } catch { setError("Something went wrong. Try again."); }
-        busy = false; ok.disabled = false;
+        try { result = await onSubmit(values, setError); }
+        catch (err) { if (err !== SESSION_ENDED) setError("Something went wrong. Try again."); }
+        busy = false; ok.disabled = false; cancel.disabled = false;
+        if (closed) { if (result) refreshMe(); return; }  // closed by navigation mid-request: the outcome may have changed state
         if (result) close(result);
       };
       document.addEventListener("keydown", onKey, true);
@@ -458,6 +472,20 @@
     already_enabled: "Two-step verification is already on.",
     not_enabled: "Two-step verification is already off.",
   };
+  // Codes meaning the card is out of date or the flow cannot continue: the dialog closes with {ended: code}.
+  const ENDING = new Set(["already_enabled", "not_enabled", "admin_needs_two_step", "no_setup"]);
+  async function twoStepFail(r, setError) {
+    const why = await errOf(r);
+    if (ENDING.has(why)) return {ended: why};
+    setError(twoStepError(why)); return false;
+  }
+  const onSettingsPage = () => ["settings", "account"].includes(location.pathname.split("/")[2]);
+  // Reload `me`; redraw Settings (and put focus on the card's button) only if it is still the page shown.
+  async function afterTwoStep(message, reload = true) {
+    if (reload) await refreshMe();
+    if (onSettingsPage()) { renderSettings(); document.getElementById("twostep-btn")?.focus(); }
+    toast(message);
+  }
   const twoStepError = why => TWO_STEP_ERRORS[why] || "Something went wrong. Try again.";
   const codeField = {id: "code", label: "6-digit code", type: "text", placeholder: "123456", autocomplete: "one-time-code", inputmode: "numeric"};
   const passwordField = {id: "password", label: "Current password", type: "password", placeholder: "Current password", autocomplete: "current-password"};
@@ -472,15 +500,11 @@
     const first = await dialog({title: "Set up two-step verification",
       text: "Enter your password to start.", fields: [passwordField], submit: "Continue",
       onSubmit: async (v, setError) => {
-        const r = await api("/web/api/2fa/setup", {method: "POST", body: JSON.stringify({password: v.password})});
-        if (!r.ok) {
-          const why = await errOf(r);
-          if (why === "already_enabled") { await refreshMe(); renderSettings(); }
-          setError(twoStepError(why)); return false;
-        }
+        const r = await dialogPost("/web/api/2fa/setup", {password: v.password});
+        if (!r.ok) return twoStepFail(r, setError);
         setup = await r.json(); return true;
       }});
-    if (!first || !setup) { setup = null; return; }
+    if (!first || !setup) { setup = null; if (first && first.ended) await afterTwoStep(twoStepError(first.ended)); return; }
     const qr = typeof setup.qr === "string" && setup.qr.startsWith("data:image/") ? setup.qr : "";
     const key = String(setup.secret || "");
     const done = await dialog({title: "Scan the code",
@@ -490,25 +514,27 @@
           <button type="button" class="btn" id="twostep-copy">Copy</button></div>`,
       fields: [codeField], submit: "Turn on",
       onSubmit: async (v, setError) => {
-        const r = await api("/web/api/2fa/enable", {method: "POST", body: JSON.stringify({code: v.code.trim()})});
+        const r = await dialogPost("/web/api/2fa/enable", {code: v.code.trim()});
         if (r.ok) return true;
-        setError(twoStepError(await errOf(r))); return false;
+        return twoStepFail(r, setError);
       }});
     setup = null;
     if (!done) return;
-    await refreshMe(); renderSettings(); toast("Two-step verification is on.");
+    if (done.ended) return afterTwoStep(twoStepError(done.ended), done.ended !== "no_setup");
+    await afterTwoStep("Two-step verification is on.");
   }
 
   async function turnOffTwoStep() {
     const done = await dialog({title: "Turn off two-step verification",
       text: "Enter your password and a current code.", fields: [passwordField, codeField], submit: "Turn off", danger: true,
       onSubmit: async (v, setError) => {
-        const r = await api("/web/api/2fa/disable", {method: "POST", body: JSON.stringify({password: v.password, code: v.code.trim()})});
+        const r = await dialogPost("/web/api/2fa/disable", {password: v.password, code: v.code.trim()});
         if (r.ok) return true;
-        setError(twoStepError(await errOf(r))); return false;
+        return twoStepFail(r, setError);
       }});
     if (!done) return;
-    await refreshMe(); renderSettings(); toast("Two-step verification is off.");
+    if (done.ended) return afterTwoStep(twoStepError(done.ended));
+    await afterTwoStep("Two-step verification is off.");
   }
 
   function twoStepCard() {
@@ -564,6 +590,7 @@
   }
 
   function route() {
+    openDialog?.close(null, false);
     const seg = location.pathname.split("/")[2] || "profiles";
     if (seg === "profiles") return renderProfiles();
     if (seg === "settings" || seg === "account") return renderSettings();
