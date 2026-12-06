@@ -16,6 +16,10 @@ Works with OrcaSlicer 2.5 and newer. Not affiliated with OrcaSlicer or Orca Clou
 | **OrcaCloud tab** in OrcaSlicer | ![Profiles, light](docs/images/cloud-profiles-light.png) | ![Profiles, dark](docs/images/cloud-profiles-dark.png) |
 | **Sign-in window** in OrcaSlicer | ![Sign in, light](docs/images/sign-in-light.png) | ![Sign in, dark](docs/images/sign-in-dark.png) |
 
+Signed in, OrcaSlicer shows your LocalOrcaCloud account like any Orca Cloud account:
+
+![Signed in to LocalOrcaCloud in OrcaSlicer](docs/images/in-orcaslicer.png)
+
 ---
 
 ## 1. Run the server
