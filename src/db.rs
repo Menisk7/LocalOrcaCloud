@@ -6,7 +6,136 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub type Db = Arc<Mutex<Connection>>;
 
+/// Schema version stamped into `PRAGMA user_version` once migrations have run.
+pub const SCHEMA_VERSION: i64 = 2;
+
 const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS users(
+  id TEXT PRIMARY KEY,
+  username TEXT UNIQUE NOT NULL,
+  display_name TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS auth_codes(
+  code_hash TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
+  code_challenge TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  used INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS sessions(
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
+  created_at INTEGER NOT NULL,
+  revoked INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS refresh_tokens(
+  token_hash TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES sessions ON DELETE CASCADE,
+  issued_at INTEGER NOT NULL,
+  used_at INTEGER);
+CREATE TABLE IF NOT EXISTS profiles(
+  user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
+  id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  content TEXT NOT NULL,
+  created_time INTEGER NOT NULL,
+  updated_time INTEGER NOT NULL,
+  deleted INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(user_id, id));
+CREATE INDEX IF NOT EXISTS idx_profiles_user_updated ON profiles(user_id, updated_time);
+CREATE TABLE IF NOT EXISTS web_handoffs(
+  token_hash TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
+  expires_at INTEGER NOT NULL,
+  used INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS web_sessions(
+  token_hash TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
+  expires_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS meta(
+  key TEXT PRIMARY KEY,
+  value BLOB NOT NULL);
+";
+
+/// Locks the connection, recovering from poison: a panic in one request must
+/// not turn every later request into a 500. SQLite itself stays consistent
+/// (an interrupted transaction is rolled back when its guard drops).
+pub fn lock(db: &Db) -> MutexGuard<'_, Connection> {
+    db.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub fn open(path: &Path) -> anyhow::Result<Db> {
+    // Create the file with 0600 before SQLite touches it.
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    init(&conn)?;
+    Ok(Arc::new(Mutex::new(conn)))
+}
+
+pub fn open_in_memory() -> Db {
+    let conn = Connection::open_in_memory().expect("open in-memory sqlite");
+    init(&conn).expect("init schema");
+    Arc::new(Mutex::new(conn))
+}
+
+fn init(conn: &Connection) -> anyhow::Result<()> {
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    // Temp tables/indices in memory: the container root filesystem is read-only.
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.execute_batch(SCHEMA)?;
+    migrate(conn)?;
+    Ok(())
+}
+
+fn has_column(conn: &Connection, table: &str, col: &str) -> rusqlite::Result<bool> {
+    let mut st = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut names = st.query_map([], |r| r.get::<_, String>(1))?;
+    names.try_fold(false, |found, n| Ok(found || n? == col))
+}
+
+/// Brings any database up to `SCHEMA_VERSION`. It inspects what is actually
+/// there and never trusts the stored version number, so it is safe to run on
+/// every start and on files that were restamped or only partly upgraded.
+fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    if !has_column(&tx, "users", "role")? {
+        tx.execute_batch(
+            "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user' \
+             CHECK(role IN ('admin','user'))",
+        )?;
+    }
+    if !has_column(&tx, "web_sessions", "elevated_until")? {
+        tx.execute_batch(
+            "ALTER TABLE web_sessions ADD COLUMN elevated_until INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS user_totp(
+           user_id TEXT PRIMARY KEY REFERENCES users ON DELETE CASCADE,
+           secret_enc BLOB NOT NULL,
+           confirmed INTEGER NOT NULL DEFAULT 0,
+           last_step INTEGER NOT NULL DEFAULT 0,
+           failures INTEGER NOT NULL DEFAULT 0,
+           locked_until INTEGER NOT NULL DEFAULT 0,
+           created_at INTEGER NOT NULL,
+           enabled_at INTEGER);",
+    )?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// The schema as shipped at version 1.
+    const V1_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS users(
   id TEXT PRIMARY KEY,
   username TEXT UNIQUE NOT NULL,
@@ -54,45 +183,150 @@ CREATE TABLE IF NOT EXISTS meta(
 PRAGMA user_version = 1;
 ";
 
-/// Locks the connection, recovering from poison: a panic in one request must
-/// not turn every later request into a 500. SQLite itself stays consistent
-/// (an interrupted transaction is rolled back when its guard drops).
-pub fn lock(db: &Db) -> MutexGuard<'_, Connection> {
-    db.lock().unwrap_or_else(PoisonError::into_inner)
-}
+    /// A version 1 file from before the web pane tables existed.
+    const OLD_V1_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS users(
+  id TEXT PRIMARY KEY,
+  username TEXT UNIQUE NOT NULL,
+  display_name TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS auth_codes(
+  code_hash TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
+  code_challenge TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  used INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS sessions(
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
+  created_at INTEGER NOT NULL,
+  revoked INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS refresh_tokens(
+  token_hash TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES sessions ON DELETE CASCADE,
+  issued_at INTEGER NOT NULL,
+  used_at INTEGER);
+CREATE TABLE IF NOT EXISTS profiles(
+  user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
+  id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  content TEXT NOT NULL,
+  created_time INTEGER NOT NULL,
+  updated_time INTEGER NOT NULL,
+  deleted INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(user_id, id));
+CREATE INDEX IF NOT EXISTS idx_profiles_user_updated ON profiles(user_id, updated_time);
+CREATE TABLE IF NOT EXISTS meta(
+  key TEXT PRIMARY KEY,
+  value BLOB NOT NULL);
+PRAGMA user_version = 1;
+";
 
-pub fn open(path: &Path) -> anyhow::Result<Db> {
-    // Create the file with 0600 before SQLite touches it.
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(path)
-        .with_context(|| format!("creating {}", path.display()))?;
-    let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-    conn.pragma_update(None, "journal_mode", "WAL")?;
-    init(&conn)?;
-    Ok(Arc::new(Mutex::new(conn)))
-}
+    fn has(conn: &Connection, table: &str, col: &str) -> bool {
+        let mut st = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .unwrap();
+        let names: Vec<String> = st
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        names.iter().any(|n| n == col)
+    }
 
-pub fn open_in_memory() -> Db {
-    let conn = Connection::open_in_memory().expect("open in-memory sqlite");
-    init(&conn).expect("init schema");
-    Arc::new(Mutex::new(conn))
-}
+    fn version(conn: &Connection) -> i64 {
+        conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap()
+    }
 
-fn init(conn: &Connection) -> anyhow::Result<()> {
-    conn.pragma_update(None, "foreign_keys", "ON")?;
-    // Temp tables/indices in memory: the container root filesystem is read-only.
-    conn.pragma_update(None, "temp_store", "MEMORY")?;
-    conn.execute_batch(SCHEMA)?;
-    Ok(())
-}
+    fn make_v1_file(path: &Path, schema: &str) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(schema).unwrap();
+        conn.execute(
+            "INSERT INTO users(id,username,display_name,password_hash,created_at) VALUES('u1','duck','Duck','h',1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO profiles(user_id,id,name,content,created_time,updated_time) VALUES('u1','p1','pla','{}',1,1)",
+            [],
+        )
+        .unwrap();
+    }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn fresh_db_is_version_2() {
+        let db = open_in_memory();
+        let c = db.lock().unwrap();
+        assert_eq!(version(&c), SCHEMA_VERSION);
+        assert_eq!(SCHEMA_VERSION, 2);
+        assert!(has(&c, "users", "role"));
+        assert!(has(&c, "web_sessions", "elevated_until"));
+        assert!(has(&c, "user_totp", "secret_enc"));
+    }
+
+    #[test]
+    fn v1_file_upgrades_and_keeps_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("loc.db");
+        make_v1_file(&p, V1_SCHEMA);
+        let db = open(&p).unwrap();
+        let c = db.lock().unwrap();
+        let role: String = c
+            .query_row("SELECT role FROM users WHERE username='duck'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(role, "user");
+        let n: i64 = c
+            .query_row("SELECT count(*) FROM profiles", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(version(&c), 2);
+    }
+
+    #[test]
+    fn old_v1_file_without_web_sessions_upgrades() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("loc.db");
+        make_v1_file(&p, OLD_V1_SCHEMA);
+        let db = open(&p).unwrap();
+        let c = db.lock().unwrap();
+        assert!(has(&c, "web_sessions", "elevated_until"));
+        assert_eq!(version(&c), 2);
+    }
+
+    #[test]
+    fn restamped_to_1_upgrades_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("loc.db");
+        let db = open(&p).unwrap();
+        db.lock()
+            .unwrap()
+            .execute_batch("PRAGMA user_version = 1;")
+            .unwrap();
+        drop(db);
+        let db = open(&p).unwrap();
+        assert_eq!(version(&db.lock().unwrap()), 2);
+    }
+
+    #[test]
+    fn role_check_rejects_other_values() {
+        let db = open_in_memory();
+        let c = db.lock().unwrap();
+        c.execute(
+            "INSERT INTO users(id,username,display_name,password_hash,created_at) VALUES('u','n','N','h',1)",
+            [],
+        )
+        .unwrap();
+        assert!(
+            c.execute("UPDATE users SET role='root' WHERE id='u'", [])
+                .is_err()
+        );
+        c.execute("UPDATE users SET role='admin' WHERE id='u'", [])
+            .unwrap();
+    }
 
     #[test]
     fn open_creates_schema_and_0600_file() {
@@ -104,7 +338,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 1);
+        assert_eq!(v, 2);
         // temp files must not land on a read-only root filesystem
         let ts: i64 = db
             .lock()
@@ -124,8 +358,11 @@ mod tests {
     fn in_memory_has_tables_and_fk_cascade() {
         let db = open_in_memory();
         let c = db.lock().unwrap();
-        c.execute("INSERT INTO users VALUES('u','n','N','h',1)", [])
-            .unwrap();
+        c.execute(
+            "INSERT INTO users(id,username,display_name,password_hash,created_at) VALUES('u','n','N','h',1)",
+            [],
+        )
+        .unwrap();
         c.execute(
             "INSERT INTO sessions(id,user_id,created_at) VALUES('s','u',1)",
             [],
