@@ -250,10 +250,11 @@ sudo security delete-certificate -c "LocalOrcaCloud Local CA (OLD-ID)" /Library/
 **Linux** — nothing to do on Ubuntu / Debian / Mint: step 2 overwrote the old
 file.
 
-## Automatic image builds (optional)
+## Automatic image builds
 
-`contrib/github-actions/image.yml` builds and publishes multi-arch images to
-GitHub Packages. To turn it on, move it to `.github/workflows/image.yml`.
+`.github/workflows/image.yml` runs the tests and then builds and publishes
+multi-arch images (amd64 and arm64) to GitHub Packages, on every push to `main`
+and on `v*` tags. In a fork it publishes to your own account.
 
 All iam asking is give it a star if you like it so other people can see the repo <3
 
