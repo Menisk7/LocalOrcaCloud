@@ -184,6 +184,8 @@ contain things like your printer's API key.
 `contrib/github-actions/image.yml` builds and publishes multi-arch images to
 GitHub Packages. To turn it on, move it to `.github/workflows/image.yml`.
 
+All iam asking is give it a star if you like it so other people can see the repo <3
+
 ## License
 
 [Apache-2.0](LICENSE) — free to use, change and share. Keep the
