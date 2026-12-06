@@ -120,10 +120,18 @@ fn server_cert_current(dir: &Path, sans: &[String]) -> bool {
     let Ok((_, x)) = x509_parser::parse_x509_certificate(&der) else {
         return false;
     };
-    !needs_renewal(
-        x.validity().not_after.timestamp(),
-        OffsetDateTime::now_utc().unix_timestamp(),
-    )
+    // Certificates issued before the AKID fix are re-issued (same CA).
+    let has_akid = x.extensions().iter().any(|e| {
+        matches!(
+            e.parsed_extension(),
+            x509_parser::extensions::ParsedExtension::AuthorityKeyIdentifier(_)
+        )
+    });
+    has_akid
+        && !needs_renewal(
+            x.validity().not_after.timestamp(),
+            OffsetDateTime::now_utc().unix_timestamp(),
+        )
 }
 
 /// True when a certificate expiring at `not_after` (Unix s) is due for
@@ -144,6 +152,9 @@ fn issue_server(dir: &Path, sans: &[String], ca_pem: &str, ca_key: KeyPair) -> a
     params.is_ca = IsCa::NoCa;
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    // OpenSSL in strict mode (OrcaSlicer's libcurl) rejects a leaf without an
+    // Authority Key Identifier ("Missing Authority Key Identifier").
+    params.use_authority_key_identifier_extension = true;
     let now = OffsetDateTime::now_utc();
     params.not_before = now - Duration::hours(1);
     params.not_after = now + Duration::days(SERVER_DAYS);
@@ -264,6 +275,36 @@ mod tests {
             .next()
             .unwrap()
             .unwrap()
+    }
+
+    #[test]
+    fn server_cert_akid_matches_ca_skid() {
+        use x509_parser::extensions::ParsedExtension;
+        let t = tempfile::tempdir().unwrap();
+        let a = ensure_certs(t.path(), &["orca.lan".into()]).unwrap();
+        let ca = der(&a.ca_cert);
+        let srv = der(&a.server_cert);
+        let (_, ca) = x509_parser::parse_x509_certificate(&ca).unwrap();
+        let (_, srv) = x509_parser::parse_x509_certificate(&srv).unwrap();
+        let skid = ca
+            .extensions()
+            .iter()
+            .find_map(|e| match e.parsed_extension() {
+                ParsedExtension::SubjectKeyIdentifier(k) => Some(k.0.to_vec()),
+                _ => None,
+            })
+            .expect("CA has SKID");
+        let akid = srv
+            .extensions()
+            .iter()
+            .find_map(|e| match e.parsed_extension() {
+                ParsedExtension::AuthorityKeyIdentifier(a) => {
+                    a.key_identifier.as_ref().map(|k| k.0.to_vec())
+                }
+                _ => None,
+            })
+            .expect("server cert has AKID");
+        assert_eq!(akid, skid);
     }
 
     #[test]
