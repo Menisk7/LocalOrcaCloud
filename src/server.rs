@@ -14,7 +14,8 @@ use axum::{
 };
 use axum_server::{
     Handle,
-    tls_rustls::{RustlsConfig, from_tcp_rustls},
+    accept::Accept,
+    tls_rustls::{RustlsAcceptor, RustlsConfig},
 };
 use std::{
     net::{SocketAddr, TcpListener},
@@ -28,6 +29,37 @@ use tower_http::trace::{DefaultOnResponse, TraceLayer};
 use tracing::{Level, info, info_span, warn};
 
 const GRACE: Duration = Duration::from_secs(10);
+
+/// Wraps the TLS acceptor so a failed handshake is logged with its reason
+/// (an untrusted CA or a protocol mismatch otherwise leaves no trace).
+#[derive(Clone)]
+struct LoggingTls(RustlsAcceptor);
+
+impl<S> Accept<tokio::net::TcpStream, S> for LoggingTls
+where
+    RustlsAcceptor: Accept<tokio::net::TcpStream, S>,
+    <RustlsAcceptor as Accept<tokio::net::TcpStream, S>>::Future: Send + 'static,
+{
+    type Stream = <RustlsAcceptor as Accept<tokio::net::TcpStream, S>>::Stream;
+    type Service = <RustlsAcceptor as Accept<tokio::net::TcpStream, S>>::Service;
+    type Future = std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = std::io::Result<(Self::Stream, Self::Service)>> + Send,
+        >,
+    >;
+
+    fn accept(&self, stream: tokio::net::TcpStream, service: S) -> Self::Future {
+        let peer = stream
+            .peer_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_default();
+        let fut = self.0.accept(stream, service);
+        Box::pin(async move {
+            fut.await
+                .inspect_err(|e| warn!(peer = %peer, "TLS handshake failed: {e}"))
+        })
+    }
+}
 const RENEW_CHECK: Duration = Duration::from_secs(24 * 3600);
 
 fn private_dir(p: &Path) -> anyhow::Result<()> {
@@ -177,7 +209,8 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
                 cfg.hostnames.clone(),
                 rustls.clone(),
             ));
-            let srv = from_tcp_rustls(main_l, rustls)?
+            let srv = axum_server::from_tcp(main_l)?
+                .acceptor(LoggingTls(RustlsAcceptor::new(rustls)))
                 .handle(Handle::with_control(ctl.clone()))
                 .serve(app.into_make_service_with_connect_info::<SocketAddr>());
             tasks.spawn(srv);
