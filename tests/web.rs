@@ -252,3 +252,28 @@ async fn signout_cookie_is_secure_behind_an_https_proxy() {
     let set = h[header::SET_COOKIE].to_str().unwrap();
     assert!(set.split(';').any(|a| a.trim() == "Secure"), "{set}");
 }
+
+#[tokio::test]
+async fn pane_page_has_two_step_and_admin_ui() {
+    let (app, _, _) = test_app();
+    let resp = tower::ServiceExt::oneshot(
+        app.clone(),
+        Request::get("/app/settings").body(Body::empty()).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = String::from_utf8(
+        http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("TWO-STEP VERIFICATION"));
+    assert!(body.contains("/web/api/2fa/setup"));
+    // The page loads nothing from elsewhere; the only URL-like text allowed is the SVG namespace.
+    let rest = body.replace("http://www.w3.org/2000/svg", "");
+    assert!(!rest.contains("http://") && !rest.contains("https://"));
+}

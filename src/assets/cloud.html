@@ -53,6 +53,9 @@
   .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
   .btn.danger { color: var(--danger); }
   .btn.danger:hover { border-color: var(--danger); background: var(--danger-soft); }
+  .btn:disabled { opacity: .5; cursor: not-allowed; }
+  .btn:disabled:hover { border-color: var(--line); background: var(--card); }
+  .btn:focus-visible, .form input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .badge { font-size: 10.5px; letter-spacing: .06em; font-weight: 700; padding: 3px 9px; border-radius: 999px;
            text-transform: uppercase; white-space: nowrap; }
   .t-printer { color: var(--t-printer); background: var(--t-printer-bg); }
@@ -124,6 +127,18 @@
                 border-radius: 10px; padding: 9px 12px; }
   .form input:focus { outline: 0; border-color: var(--accent); }
   .msg { font-size: 13px; } .msg.bad { color: var(--danger); } .msg.ok { color: var(--accent); }
+  .backdrop { position: fixed; inset: 0; z-index: 20; display: grid; place-items: center; padding: 16px;
+              background: rgba(10,14,18,.55); overflow: auto; }
+  .dlg { width: 100%; max-width: 420px; padding: 24px; }
+  .dlg h2 { margin: 0 0 6px; font-size: 19px; }
+  .dlg p { margin: 0 0 4px; color: var(--muted); }
+  .dlg .form label { display: grid; gap: 4px; font-size: 12.5px; color: var(--muted); }
+  .dlg .acts { display: flex; justify-content: flex-end; gap: 10px; margin-top: 4px; }
+  .dlg .msg { min-height: 18px; }
+  .qr { display: block; width: 180px; height: 180px; margin: 12px auto 4px; background: #fff; padding: 8px; border-radius: 10px; }
+  .keyrow { display: flex; gap: 8px; align-items: center; margin-top: 6px; }
+  .keyline { flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; color: var(--text);
+             font: 13px/1.4 ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace; word-break: break-all; user-select: all; }
   .danger-zone { border-color: #f3c7c7; background: var(--danger-soft); }
   .center { min-height: 100vh; display: grid; place-items: center; text-align: center; padding: 24px; }
   .center .card { padding: 32px 36px; max-width: 420px; }
@@ -366,6 +381,147 @@
     });
   }
 
+  // ---- dialog: a modal built from the page's own cards and forms ----
+  // Resolves with onSubmit's result, or null when cancelled. onSubmit(values, setError) returns a
+  // truthy value to close, or calls setError(text) and returns falsy to stay open.
+  function dialog({title, text, html, fields = [], submit = "OK", danger = false, onSubmit}) {
+    return new Promise(resolve => {
+      const opener = document.activeElement, openerId = opener && opener.id;
+      const back = document.createElement("div");
+      back.className = "backdrop";
+      back.innerHTML = `<form class="card dlg" role="dialog" aria-modal="true" aria-labelledby="dlg-title" novalidate>
+        <h2 id="dlg-title">${esc(title)}</h2>${text ? `<p>${esc(text)}</p>` : ""}${html || ""}
+        <div class="form">${fields.map(f => `<label>${esc(f.label)}<input id="dlg-${esc(f.id)}" type="${esc(f.type || "text")}"
+          placeholder="${esc(f.placeholder || "")}" autocomplete="${esc(f.autocomplete || "off")}"
+          ${f.inputmode ? `inputmode="${esc(f.inputmode)}"` : ""} aria-label="${esc(f.label)}"></label>`).join("")}</div>
+        <div class="msg bad" role="alert"></div>
+        <div class="acts"><button type="button" class="btn" data-cancel>Cancel</button>
+          <button type="submit" class="btn ${danger ? "danger" : "primary"}">${esc(submit)}</button></div></form>`;
+      const form = back.firstElementChild, msg = form.querySelector(".msg"), ok = form.querySelector("[type=submit]");
+      const setError = t => { msg.textContent = t || ""; };
+      let busy = false;
+      let closed = false;
+      const close = result => {
+        if (closed) return;
+        closed = true;
+        document.removeEventListener("keydown", onKey, true);
+        back.remove();
+        const t = opener && opener.isConnected ? opener : (openerId && document.getElementById(openerId));
+        if (t) t.focus();
+        resolve(result);
+      };
+      const onKey = e => {
+        if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(null); }
+        else if (e.key === "Tab") {
+          const els = [...form.querySelectorAll("input, button")].filter(x => !x.disabled);
+          if (!els.length) return;
+          const first = els[0], last = els[els.length - 1];
+          if (!form.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
+          else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+          else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+        }
+      };
+      form.querySelector("[data-cancel]").onclick = () => close(null);
+      form.onsubmit = async e => {
+        e.preventDefault();
+        if (busy) return;
+        busy = true; ok.disabled = true; setError("");
+        const values = {};
+        fields.forEach(f => { values[f.id] = form.querySelector("#dlg-" + f.id).value; });
+        let result;
+        try { result = await onSubmit(values, setError); } catch { setError("Something went wrong. Try again."); }
+        busy = false; ok.disabled = false;
+        if (result) close(result);
+      };
+      document.addEventListener("keydown", onKey, true);
+      document.body.append(back);
+      (form.querySelector("input") || ok).focus();
+    });
+  }
+
+  async function refreshMe() {
+    const r = await api("/web/api/me");
+    if (r.status === 401) { toHandoff(); return me; }
+    if (r.ok) me = await r.json();
+    return me;
+  }
+
+  // ---- two-step verification ----
+  const errOf = async r => (await r.json().catch(() => ({}))).error || "";
+  const TWO_STEP_ERRORS = {
+    wrong_password: "The password is wrong.",
+    wrong_code: "That code is not right.",
+    totp_locked: "Too many wrong codes. Try again in 15 minutes.",
+    too_many_attempts: "Too many attempts. Wait a minute and try again.",
+    no_setup: "Setup timed out. Start again.",
+    admin_needs_two_step: "Admins need two-step verification.",
+    already_enabled: "Two-step verification is already on.",
+    not_enabled: "Two-step verification is already off.",
+  };
+  const twoStepError = why => TWO_STEP_ERRORS[why] || "Something went wrong. Try again.";
+  const codeField = {id: "code", label: "6-digit code", type: "text", placeholder: "123456", autocomplete: "one-time-code", inputmode: "numeric"};
+  const passwordField = {id: "password", label: "Current password", type: "password", placeholder: "Current password", autocomplete: "current-password"};
+
+  async function copyText(t) {
+    try { await navigator.clipboard.writeText(t); }
+    catch { const e = document.createElement("textarea"); e.value = t; document.body.append(e); e.select(); document.execCommand("copy"); e.remove(); }
+  }
+
+  async function setUpTwoStep() {
+    let setup = null;
+    const first = await dialog({title: "Set up two-step verification",
+      text: "Enter your password to start.", fields: [passwordField], submit: "Continue",
+      onSubmit: async (v, setError) => {
+        const r = await api("/web/api/2fa/setup", {method: "POST", body: JSON.stringify({password: v.password})});
+        if (!r.ok) {
+          const why = await errOf(r);
+          if (why === "already_enabled") { await refreshMe(); renderSettings(); }
+          setError(twoStepError(why)); return false;
+        }
+        setup = await r.json(); return true;
+      }});
+    if (!first || !setup) { setup = null; return; }
+    const qr = typeof setup.qr === "string" && setup.qr.startsWith("data:image/") ? setup.qr : "";
+    const key = String(setup.secret || "");
+    const done = await dialog({title: "Scan the code",
+      html: `${qr ? `<img class="qr" alt="QR code for your authenticator app" width="180" height="180" src="${esc(qr)}">` : ""}
+        <p style="margin-top:10px">Or type this key:</p>
+        <div class="keyrow"><div class="keyline" id="twostep-key">${esc(key)}</div>
+          <button type="button" class="btn" id="twostep-copy">Copy</button></div>`,
+      fields: [codeField], submit: "Turn on",
+      onSubmit: async (v, setError) => {
+        const r = await api("/web/api/2fa/enable", {method: "POST", body: JSON.stringify({code: v.code.trim()})});
+        if (r.ok) return true;
+        setError(twoStepError(await errOf(r))); return false;
+      }});
+    setup = null;
+    if (!done) return;
+    await refreshMe(); renderSettings(); toast("Two-step verification is on.");
+  }
+
+  async function turnOffTwoStep() {
+    const done = await dialog({title: "Turn off two-step verification",
+      text: "Enter your password and a current code.", fields: [passwordField, codeField], submit: "Turn off", danger: true,
+      onSubmit: async (v, setError) => {
+        const r = await api("/web/api/2fa/disable", {method: "POST", body: JSON.stringify({password: v.password, code: v.code.trim()})});
+        if (r.ok) return true;
+        setError(twoStepError(await errOf(r))); return false;
+      }});
+    if (!done) return;
+    await refreshMe(); renderSettings(); toast("Two-step verification is off.");
+  }
+
+  function twoStepCard() {
+    const on = !!me.totp_enabled, admin = me.role === "admin";
+    const since = me.totp_since ? new Date(me.totp_since).toLocaleDateString() : "";
+    const text = on ? `On since ${since}${admin ? ". Admins need two-step verification." : ""}`
+      : "Add a 6-digit code from an authenticator app when you sign in.";
+    return `<div class="card sect" id="twostep-card"><div class="label">TWO-STEP VERIFICATION</div>
+      <div class="srow"><div class="tx"><div>${on ? "On" : "Off"}</div><div>${esc(text)}</div></div>
+        ${on ? `<button class="btn danger" id="twostep-btn" ${admin ? "disabled" : ""}>Turn off</button>`
+             : `<button class="btn primary" id="twostep-btn">Set up</button>`}</div></div>`;
+  }
+
   function renderSettings() {
     const theme = store.get("loc_theme") || "system";
     shell("settings", `<div class="top"><div class="titles"><h1 style="font-size:24px">User settings</h1>
@@ -386,12 +542,14 @@
             <input type="password" id="new1" placeholder="New password (10+ characters)" autocomplete="new-password" required>
             <input type="password" id="new2" placeholder="Repeat new password" autocomplete="new-password" required>
             <div><button class="btn primary" type="submit">Change password</button></div><div class="msg" id="pwmsg"></div></form></div>
+        ${twoStepCard()}
         <div class="card sect"><div class="label">SESSION</div>
           <div class="srow"><div class="tx"><div>Sign out</div><div>End this panel's session. To sign OrcaSlicer out, use its account menu.</div></div>
             <button class="btn" id="so2">Sign out</button></div></div>
       </div></div>`);
     root.querySelectorAll("[data-theme]").forEach(b => b.onclick = () => { store.set("loc_theme", b.dataset.theme); applyTheme(); renderSettings(); });
     document.getElementById("so2").onclick = signOut;
+    document.getElementById("twostep-btn").onclick = me.totp_enabled ? turnOffTwoStep : setUpTwoStep;
     document.getElementById("pw").onsubmit = async e => {
       e.preventDefault();
       const m = document.getElementById("pwmsg"), n1 = document.getElementById("new1").value;
@@ -419,6 +577,11 @@
   }
 
   document.addEventListener("click", () => document.getElementById("fmenu")?.classList.remove("open"));
+  document.addEventListener("click", async e => {
+    if (!e.target.closest || !e.target.closest("#twostep-copy")) return;
+    const k = document.getElementById("twostep-key");
+    if (k) { await copyText(k.textContent); toast("Copied"); }
+  });
 
   async function app() {
     const r = await api("/web/api/me");
