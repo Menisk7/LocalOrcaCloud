@@ -134,18 +134,36 @@ OrcaSlicer starts** or you sign in again.
 | Variable | Default | What it does |
 |---|---|---|
 | `LOC_HOSTNAMES` | container name, `localhost` | Names/IPs in the certificate — must include what your PCs use |
-| `LOC_REGISTRATION` | `open` | `closed` stops new sign-ups (existing accounts keep working) |
+| `LOC_REGISTRATION` | `open` | Starting value for sign-ups; the `close-signup` / `open-signup` commands below override it |
 | `LOC_TLS` | `internal` | `off` = plain HTTP, only if a reverse proxy in front does HTTPS |
 | `LOC_PORT` | `8443` (`8080` with `LOC_TLS=off`) | Main port |
 | `LOC_CA_PORT` | `8080` | Port that serves `ca.crt` |
 
 ## Admin commands
 
+Run these in the folder with `compose.yaml`.
+
+**Sign-ups** — once everyone in your household has an account, close them:
+
+```sh
+docker compose exec localorcacloud /localorcacloud admin close-signup
+docker compose exec localorcacloud /localorcacloud admin open-signup
+docker compose exec localorcacloud /localorcacloud admin signup-status
+```
+
+This takes effect immediately (no restart) and stays that way after restarts.
+Existing accounts keep working; the "Create account" tab just disappears.
+
+**Accounts:**
+
 ```sh
 docker compose exec localorcacloud /localorcacloud admin list-users
 docker compose exec localorcacloud /localorcacloud admin reset-password <username>
 docker compose exec localorcacloud /localorcacloud admin delete-user <username> --yes
 ```
+
+`reset-password` prints a new random password. `delete-user` removes the
+account and all its presets.
 
 ## Backup
 

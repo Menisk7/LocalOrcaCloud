@@ -1,6 +1,6 @@
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
-use localorcacloud::{accounts, config::Config, db};
+use localorcacloud::{accounts, config::Config, db, settings};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -42,6 +42,12 @@ enum Admin {
     },
     /// Sign the user out everywhere
     RevokeSessions { username: String },
+    /// Stop new accounts from being created (existing accounts keep working)
+    CloseSignup,
+    /// Allow new accounts to be created again
+    OpenSignup,
+    /// Show whether sign-ups are open
+    SignupStatus,
 }
 
 fn init_logging() {
@@ -80,6 +86,18 @@ fn admin(cfg: Config, action: Admin) -> anyhow::Result<()> {
         Admin::RevokeSessions { username } => {
             let n = accounts::revoke_sessions(&db, &username).map_err(admin_err)?;
             println!("Revoked {n} session(s) for {username}");
+        }
+        Admin::CloseSignup => {
+            settings::set_registration(&db, false)?;
+            println!("Sign-ups are now closed. Existing accounts keep working.");
+        }
+        Admin::OpenSignup => {
+            settings::set_registration(&db, true)?;
+            println!("Sign-ups are now open.");
+        }
+        Admin::SignupStatus => {
+            let open = settings::registration_open(&db, cfg.registration_open);
+            println!("Sign-ups are {}.", if open { "open" } else { "closed" });
         }
     }
     Ok(())

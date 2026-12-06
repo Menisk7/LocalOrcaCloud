@@ -5,6 +5,7 @@ pub mod config;
 pub mod db;
 pub mod routes;
 pub mod server;
+pub mod settings;
 pub mod sync;
 pub mod tls;
 pub mod tokens;
