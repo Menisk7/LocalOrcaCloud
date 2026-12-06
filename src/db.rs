@@ -74,6 +74,8 @@ pub fn open_in_memory() -> Db {
 
 fn init(conn: &Connection) -> anyhow::Result<()> {
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    // Temp tables/indices in memory: the container root filesystem is read-only.
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.execute_batch(SCHEMA)?;
     Ok(())
 }
@@ -94,6 +96,13 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, 1);
+        // temp files must not land on a read-only root filesystem
+        let ts: i64 = db
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA temp_store", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ts, 2);
         assert_eq!(
             std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
             0o600
