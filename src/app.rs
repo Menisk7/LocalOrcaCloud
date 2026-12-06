@@ -1,6 +1,6 @@
 //! Shared HTTP state, router assembly and the bearer-token extractor.
 
-use crate::{clock::Clock, db::Db, routes, tokens};
+use crate::{clock::Clock, db::Db, routes, tokens, totp};
 use axum::{
     Json, Router,
     extract::FromRequestParts,
@@ -19,6 +19,8 @@ pub struct AppState {
     /// The listener itself terminates TLS (`LOC_TLS=internal`).
     pub https: bool,
     pub login_limiter: Arc<routes::login::Limiter>,
+    /// Seals the two-step secrets stored in the database.
+    pub mfa_key: Arc<totp::MfaKey>,
 }
 
 pub fn build_router(state: AppState) -> Router {

@@ -4,7 +4,7 @@ use crate::{
     app::{AppState, build_router},
     clock,
     config::{Config, TlsMode},
-    db, tls, tokens,
+    db, tls, tokens, totp,
 };
 use axum::{
     Router,
@@ -158,6 +158,7 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
         tokens::load_or_create_secret(&db)
             .map_err(|_| anyhow::anyhow!("cannot load or create the token signing secret"))?,
     );
+    let mfa_key = Arc::new(totp::load_or_create_key(&cfg.data_dir)?);
     let state = AppState {
         db,
         secret,
@@ -165,6 +166,7 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
         registration_open: cfg.registration_open,
         https: cfg.tls == TlsMode::Internal,
         login_limiter: Default::default(),
+        mfa_key,
     };
     let app = build_router(state).layer(
         TraceLayer::new_for_http()

@@ -55,23 +55,37 @@ pub fn redeem_handoff(db: &Db, now_ms: i64, token: &str) -> rusqlite::Result<Opt
     Ok(Some(session))
 }
 
-/// The user behind a web session cookie, if it is live.
-pub fn session_user(db: &Db, now_ms: i64, session: &str) -> rusqlite::Result<Option<User>> {
+/// A live pane session: who it belongs to and until when it is unlocked for admin work.
+#[derive(Debug, Clone)]
+pub struct PaneSession {
+    pub user: User,
+    pub token_hash: String,
+    pub elevated_until: i64,
+}
+
+/// The pane session behind a cookie value, if it is live.
+pub fn session(db: &Db, now_ms: i64, session: &str) -> rusqlite::Result<Option<PaneSession>> {
+    let token_hash = sha256_hex(session);
     lock(db)
         .query_row(
-            "SELECT u.id, u.username, u.display_name FROM web_sessions s
-             JOIN users u ON u.id = s.user_id
+            "SELECT u.id, u.username, u.display_name, u.role, s.elevated_until
+             FROM web_sessions s JOIN users u ON u.id = s.user_id
              WHERE s.token_hash=? AND s.expires_at >= ?",
-            params![sha256_hex(session), now_ms],
+            params![token_hash, now_ms],
             |r| {
-                Ok(User {
-                    id: r.get(0)?,
-                    username: r.get(1)?,
-                    display_name: r.get(2)?,
+                Ok(PaneSession {
+                    user: User::from_row(r)?,
+                    token_hash: token_hash.clone(),
+                    elevated_until: r.get(4)?,
                 })
             },
         )
         .optional()
+}
+
+/// The user behind a web session cookie, if it is live.
+pub fn session_user(db: &Db, now_ms: i64, session_cookie: &str) -> rusqlite::Result<Option<User>> {
+    Ok(session(db, now_ms, session_cookie)?.map(|s| s.user))
 }
 
 /// Ends a web session (sign-out of the pane).
@@ -141,4 +155,34 @@ pub fn get_profile(
             },
         )
         .optional()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accounts::{Role, create_user};
+    use crate::db::open_in_memory;
+
+    #[test]
+    fn session_reports_role_and_unlock() {
+        let db = open_in_memory();
+        let u = create_user(&db, 0, "duck", "Duck", "correct horse").unwrap();
+        let handoff = issue_handoff(&db, 1_000, &u.id).unwrap();
+        let cookie = redeem_handoff(&db, 1_000, &handoff).unwrap().unwrap();
+        let s = session(&db, 2_000, &cookie).unwrap().unwrap();
+        assert_eq!(s.user.id, u.id);
+        assert_eq!(s.user.role, Role::User);
+        assert_eq!(s.elevated_until, 0);
+        assert_eq!(s.token_hash, sha256_hex(&cookie));
+        lock(&db)
+            .execute("UPDATE users SET role='admin'", [])
+            .unwrap();
+        let s = session(&db, 2_000, &cookie).unwrap().unwrap();
+        assert_eq!(s.user.role, Role::Admin);
+        assert_eq!(
+            session_user(&db, 2_000, &cookie).unwrap().unwrap().role,
+            Role::Admin
+        );
+        assert!(session(&db, 2_000, "bogus").unwrap().is_none());
+    }
 }

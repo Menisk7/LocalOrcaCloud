@@ -262,15 +262,9 @@ pub fn refresh(
     }
     let user = tx
         .query_row(
-            "SELECT id, username, display_name FROM users WHERE id=?",
+            "SELECT id, username, display_name, role FROM users WHERE id=?",
             params![user_id],
-            |r| {
-                Ok(User {
-                    id: r.get(0)?,
-                    username: r.get(1)?,
-                    display_name: r.get(2)?,
-                })
-            },
+            User::from_row,
         )
         .map_err(|_| TokenError::Internal)?;
     let new_token = mint_refresh(&tx, &session_id, now_ms)?;

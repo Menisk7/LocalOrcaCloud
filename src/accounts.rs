@@ -1,4 +1,5 @@
 use crate::db::{Db, lock};
+use crate::twostep;
 use argon2::Argon2;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use rand::Rng;
@@ -7,11 +8,49 @@ use rand::rngs::OsRng;
 use rusqlite::{OptionalExtension, params};
 use std::sync::OnceLock;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Admin,
+    User,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Admin => "admin",
+            Role::User => "user",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Role> {
+        match s {
+            "admin" => Some(Role::Admin),
+            "user" => Some(Role::User),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct User {
     pub id: String,
     pub username: String,
     pub display_name: String,
+    pub role: Role,
+}
+
+impl User {
+    /// Reads `id, username, display_name, role` (in that order) from a row.
+    /// An unknown role reads as a normal user.
+    pub(crate) fn from_row(r: &rusqlite::Row) -> rusqlite::Result<User> {
+        let role: String = r.get(3)?;
+        Ok(User {
+            id: r.get(0)?,
+            username: r.get(1)?,
+            display_name: r.get(2)?,
+            role: Role::parse(&role).unwrap_or(Role::User),
+        })
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -26,6 +65,8 @@ pub enum AccountError {
     BadCredentials,
     #[error("not found")]
     NotFound,
+    #[error("two-step verification is not turned on for this account")]
+    NeedsTwoStep,
     #[error("internal error: {0}")]
     Internal(anyhow::Error),
 }
@@ -91,7 +132,12 @@ pub fn create_user(
         "INSERT INTO users(id, username, display_name, password_hash, created_at) VALUES(?,?,?,?,?)",
         params![id, username, display_name, hash, now_ms],
     ) {
-        Ok(_) => Ok(User { id, username, display_name }),
+        Ok(_) => Ok(User {
+            id,
+            username,
+            display_name,
+            role: Role::User,
+        }),
         Err(rusqlite::Error::SqliteFailure(e, _))
             if e.code == rusqlite::ErrorCode::ConstraintViolation =>
         {
@@ -106,24 +152,14 @@ pub fn verify_login(db: &Db, username: &str, password: &str) -> Result<User, Acc
     let row = {
         let conn = lock(db);
         conn.query_row(
-            "SELECT id, display_name, password_hash FROM users WHERE username=?",
+            "SELECT id, username, display_name, role, password_hash FROM users WHERE username=?",
             [&username],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            },
+            |r| Ok((User::from_row(r)?, r.get::<_, String>(4)?)),
         )
         .optional()?
     };
     match row {
-        Some((id, display_name, hash)) if verify_hash(&hash, password) => Ok(User {
-            id,
-            username,
-            display_name,
-        }),
+        Some((user, hash)) if verify_hash(&hash, password) => Ok(user),
         Some(_) => Err(AccountError::BadCredentials),
         None => {
             verify_hash(dummy_hash(), password);
@@ -135,30 +171,22 @@ pub fn verify_login(db: &Db, username: &str, password: &str) -> Result<User, Acc
 pub fn find_by_id(db: &Db, id: &str) -> Result<User, AccountError> {
     let conn = lock(db);
     conn.query_row(
-        "SELECT id, username, display_name FROM users WHERE id=?",
+        "SELECT id, username, display_name, role FROM users WHERE id=?",
         [id],
-        row_to_user,
+        User::from_row,
     )
     .optional()?
     .ok_or(AccountError::NotFound)
 }
 
-fn row_to_user(r: &rusqlite::Row) -> rusqlite::Result<User> {
-    Ok(User {
-        id: r.get(0)?,
-        username: r.get(1)?,
-        display_name: r.get(2)?,
-    })
-}
-
 pub fn list_users(db: &Db) -> Vec<User> {
     let conn = lock(db);
     let Ok(mut stmt) =
-        conn.prepare("SELECT id, username, display_name FROM users ORDER BY username")
+        conn.prepare("SELECT id, username, display_name, role FROM users ORDER BY username")
     else {
         return Vec::new();
     };
-    stmt.query_map([], row_to_user)
+    stmt.query_map([], User::from_row)
         .map(|rows| rows.filter_map(Result::ok).collect())
         .unwrap_or_default()
 }
@@ -236,6 +264,91 @@ fn sign_out_everywhere(conn: &rusqlite::Connection, user_id: &str) -> rusqlite::
     let pane = conn.execute("DELETE FROM web_sessions WHERE user_id=?", [user_id])?;
     conn.execute("DELETE FROM web_handoffs WHERE user_id=?", [user_id])?;
     Ok(desktop + pane)
+}
+
+/// An account as the admin views show it. Never touches presets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountRow {
+    pub user: User,
+    pub two_step: bool,
+    pub created_at: i64,
+}
+
+pub fn list_accounts(db: &Db) -> rusqlite::Result<Vec<AccountRow>> {
+    let conn = lock(db);
+    let mut stmt = conn.prepare(
+        "SELECT u.id, u.username, u.display_name, u.role, u.created_at,
+                EXISTS(SELECT 1 FROM user_totp t WHERE t.user_id = u.id AND t.confirmed = 1)
+         FROM users u ORDER BY u.username",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(AccountRow {
+            user: User::from_row(r)?,
+            created_at: r.get(4)?,
+            two_step: r.get(5)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// Changes an account's role. An admin needs two-step verification turned on;
+/// going back to a normal user also ends the admin unlock of its pane sessions.
+pub fn set_role(db: &Db, username: &str, role: Role) -> Result<(), AccountError> {
+    let mut conn = lock(db);
+    let id = user_id(&conn, username)?;
+    let tx = conn.transaction()?;
+    if role == Role::Admin {
+        let enabled = tx
+            .query_row(
+                "SELECT 1 FROM user_totp WHERE user_id=? AND confirmed=1",
+                [&id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !enabled {
+            return Err(AccountError::NeedsTwoStep);
+        }
+    }
+    tx.execute(
+        "UPDATE users SET role=? WHERE id=?",
+        params![role.as_str(), id],
+    )?;
+    if role == Role::User {
+        tx.execute(
+            "UPDATE web_sessions SET elevated_until=0 WHERE user_id=?",
+            [&id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Turns two-step verification off for an account (an admin becomes a normal user).
+pub fn disable_two_step(db: &Db, username: &str) -> Result<twostep::Removed, AccountError> {
+    let mut conn = lock(db);
+    let id = user_id(&conn, username)?;
+    let tx = conn.transaction()?;
+    let removed = twostep::remove(&tx, &id)?;
+    tx.commit()?;
+    Ok(removed)
+}
+
+/// Checks `password` against the account `user_id`.
+pub fn check_password(db: &Db, user_id: &str, password: &str) -> Result<(), AccountError> {
+    let hash: String = lock(db)
+        .query_row(
+            "SELECT password_hash FROM users WHERE id=?",
+            [user_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(AccountError::NotFound)?;
+    if verify_hash(&hash, password) {
+        Ok(())
+    } else {
+        Err(AccountError::BadCredentials)
+    }
 }
 
 pub fn revoke_sessions(db: &Db, username: &str) -> Result<usize, AccountError> {
@@ -404,5 +517,141 @@ mod tests {
             delete_user(&db, "duck"),
             Err(AccountError::NotFound)
         ));
+    }
+
+    fn enable_two_step(db: &Db, user: &User) {
+        let key = [7u8; 32];
+        let setup =
+            twostep::begin_setup(db, &key, 1_700_000_000_000, &user.id, &user.username).unwrap();
+        let secret = data_encoding::BASE32_NOPAD
+            .decode(setup.secret.as_bytes())
+            .unwrap();
+        let code = crate::totp::code_at(&secret, crate::totp::step_at(1_700_000_000_000));
+        twostep::confirm_setup(db, &key, 1_700_000_000_000, &user.id, &code).unwrap();
+    }
+
+    #[test]
+    fn new_accounts_are_users() {
+        let db = open_in_memory();
+        let u = create_user(&db, 0, "duck", "Duck", PW).unwrap();
+        assert_eq!(u.role, Role::User);
+        assert_eq!(verify_login(&db, "duck", PW).unwrap().role, Role::User);
+        assert_eq!(find_by_id(&db, &u.id).unwrap().role, Role::User);
+        assert_eq!(list_users(&db)[0].role, Role::User);
+    }
+
+    #[test]
+    fn admin_needs_two_step() {
+        let db = open_in_memory();
+        let u = create_user(&db, 0, "duck", "Duck", PW).unwrap();
+        assert!(matches!(
+            set_role(&db, "duck", Role::Admin),
+            Err(AccountError::NeedsTwoStep)
+        ));
+        assert_eq!(find_by_id(&db, &u.id).unwrap().role, Role::User);
+        enable_two_step(&db, &u);
+        set_role(&db, "duck", Role::Admin).unwrap();
+        assert_eq!(find_by_id(&db, &u.id).unwrap().role, Role::Admin);
+    }
+
+    #[test]
+    fn set_role_unknown_user() {
+        let db = open_in_memory();
+        assert!(matches!(
+            set_role(&db, "ghost", Role::User),
+            Err(AccountError::NotFound)
+        ));
+        let u = create_user(&db, 0, "duck", "Duck", PW).unwrap();
+        enable_two_step(&db, &u);
+        set_role(&db, "Duck", Role::Admin).unwrap();
+        assert_eq!(find_by_id(&db, &u.id).unwrap().role, Role::Admin);
+    }
+
+    #[test]
+    fn demotion_ends_the_unlock() {
+        let db = open_in_memory();
+        let u = create_user(&db, 0, "duck", "Duck", PW).unwrap();
+        enable_two_step(&db, &u);
+        set_role(&db, "duck", Role::Admin).unwrap();
+        db.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO web_sessions(token_hash,user_id,expires_at,elevated_until) VALUES('h',?,10,99)",
+                [&u.id],
+            )
+            .unwrap();
+        set_role(&db, "duck", Role::User).unwrap();
+        let until: i64 = db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT elevated_until FROM web_sessions WHERE token_hash='h'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(until, 0);
+    }
+
+    #[test]
+    fn disable_two_step_demotes_admin() {
+        let db = open_in_memory();
+        let u = create_user(&db, 0, "duck", "Duck", PW).unwrap();
+        assert_eq!(
+            disable_two_step(&db, "duck").unwrap(),
+            twostep::Removed {
+                had_two_step: false,
+                demoted: false
+            }
+        );
+        enable_two_step(&db, &u);
+        set_role(&db, "duck", Role::Admin).unwrap();
+        assert_eq!(
+            disable_two_step(&db, "duck").unwrap(),
+            twostep::Removed {
+                had_two_step: true,
+                demoted: true
+            }
+        );
+        assert_eq!(find_by_id(&db, &u.id).unwrap().role, Role::User);
+        assert!(!twostep::is_enabled(&db, &u.id).unwrap());
+        assert!(matches!(
+            disable_two_step(&db, "ghost"),
+            Err(AccountError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn check_password_works() {
+        let db = open_in_memory();
+        let u = create_user(&db, 0, "duck", "Duck", PW).unwrap();
+        assert!(check_password(&db, &u.id, PW).is_ok());
+        assert!(matches!(
+            check_password(&db, &u.id, "wrong pass!!"),
+            Err(AccountError::BadCredentials)
+        ));
+        assert!(matches!(
+            check_password(&db, "nope", PW),
+            Err(AccountError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn list_accounts_reports_role_and_two_step() {
+        let db = open_in_memory();
+        let a = create_user(&db, 5, "duck", "Duck", PW).unwrap();
+        let b = create_user(&db, 7, "teal", "Teal", PW).unwrap();
+        enable_two_step(&db, &a);
+        set_role(&db, "duck", Role::Admin).unwrap();
+        let rows = list_accounts(&db).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].user.id, a.id);
+        assert_eq!(rows[0].user.role, Role::Admin);
+        assert!(rows[0].two_step);
+        assert_eq!(rows[0].created_at, 5);
+        assert_eq!(rows[1].user.id, b.id);
+        assert_eq!(rows[1].user.role, Role::User);
+        assert!(!rows[1].two_step);
+        assert_eq!(rows[1].created_at, 7);
     }
 }

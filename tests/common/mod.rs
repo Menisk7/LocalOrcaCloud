@@ -10,9 +10,13 @@ use localorcacloud::{
     app::{AppState, build_router},
     clock, db, tokens,
 };
-use std::sync::{Arc, atomic::AtomicI64};
+use std::sync::{
+    Arc,
+    atomic::{AtomicI64, Ordering},
+};
 use tower::ServiceExt;
 
+pub const TEST_KEY: [u8; 32] = [7; 32];
 pub const NOW_MS: i64 = 1_700_000_000_000;
 pub const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 pub const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
@@ -28,6 +32,7 @@ pub fn test_app() -> (Router, AppState, Arc<AtomicI64>) {
         registration_open: true,
         https: false,
         login_limiter: Default::default(),
+        mfa_key: Arc::new(TEST_KEY),
     };
     (build_router(state.clone()), state, t)
 }
@@ -93,4 +98,34 @@ pub async fn sign_in(app: &Router, state: &AppState, username: &str) -> serde_js
     .await;
     assert_eq!(status, StatusCode::OK, "{v}");
     v
+}
+
+/// Moves the test clock forward.
+pub fn advance(t: &Arc<AtomicI64>, ms: i64) {
+    t.fetch_add(ms, Ordering::SeqCst);
+}
+
+/// The code an authenticator holding `secret` shows right now.
+pub fn code_now(state: &AppState, secret: &[u8]) -> String {
+    localorcacloud::totp::code_at(secret, localorcacloud::totp::step_at((state.clock)()))
+}
+
+/// Turns two-step verification on for `username`, then advances the clock 30 s
+/// so the code used to confirm cannot be replayed. Returns the raw secret.
+pub fn enable_two_step(state: &AppState, t: &Arc<AtomicI64>, username: &str) -> Vec<u8> {
+    use localorcacloud::twostep;
+    let user = accounts::list_users(&state.db)
+        .into_iter()
+        .find(|u| u.username == username)
+        .expect("user exists");
+    let now = (state.clock)();
+    let setup =
+        twostep::begin_setup(&state.db, &state.mfa_key, now, &user.id, &user.username).unwrap();
+    let secret = data_encoding::BASE32_NOPAD
+        .decode(setup.secret.as_bytes())
+        .unwrap();
+    let code = code_now(state, &secret);
+    twostep::confirm_setup(&state.db, &state.mfa_key, now, &user.id, &code).unwrap();
+    advance(t, 30_000);
+    secret
 }
