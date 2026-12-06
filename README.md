@@ -1,273 +1,152 @@
 # LocalOrcaCloud
 
-A self-hosted replacement for the cloud sync backend of
-[OrcaSlicer](https://github.com/SoftFever/OrcaSlicer). Run one small container
-on your own network, point OrcaSlicer at it, and your printer, filament and
-process presets sync between your PCs without anything leaving your LAN.
+A self-hosted replacement for **Orca Cloud**. Run one small Docker container
+on your own server and every OrcaSlicer signed in to it syncs its printer,
+filament and process presets — nothing leaves your network.
 
-Not affiliated with, endorsed by, or part of OrcaSlicer or Orca Cloud.
+- Separate accounts for everyone in your household
+- Same sign-in window and preset sync as Orca Cloud, inside OrcaSlicer itself
+- An OrcaCloud tab that lists, shows, downloads and deletes your synced profiles
+- One container, one small database file, HTTPS with its own certificate
 
-## What it is / is not
+Works with OrcaSlicer 2.5 and newer. Not affiliated with OrcaSlicer or Orca Cloud.
 
-- **Is:** one static Rust binary, one SQLite
-  file on one volume. Separate accounts, each account's presets private to it.
-  Sign in from OrcaSlicer's own Login dialog; after that, pull on start, push
-  on save, delete and conflict prompts work as with Orca Cloud.
-- **Is not:** a website, a mail server or an OAuth provider. The only HTML it
-  serves is the sign-in / create-account page shown inside Orca's Login dialog.
-  There is no password reset by e-mail (use `admin reset-password`). Bundles,
-  plugins and cloud printers are answered as "nothing subscribed / published /
-  bound" and are not stored. It makes no outbound network calls.
+| | Light | Dark |
+|---|---|---|
+| **OrcaCloud tab** in OrcaSlicer | ![Profiles, light](docs/images/cloud-profiles-light.png) | ![Profiles, dark](docs/images/cloud-profiles-dark.png) |
+| **Sign-in window** in OrcaSlicer | ![Sign in, light](docs/images/sign-in-light.png) | ![Sign in, dark](docs/images/sign-in-dark.png) |
 
-**OrcaSlicer versions:** the target is OrcaSlicer 2.5.x. The cloud client code
-is identical in 2.5.2, 2.5.3 and `main` (as of December 2026). Unknown API
-calls from future versions are answered with `404` and logged, so they are
-visible in `docker logs`.
+---
 
-## Quick start
+## 1. Run the server
 
-1. Edit `LOC_HOSTNAMES` in `compose.yaml`: every DNS name or IP your PCs will
-   use to reach the server, comma separated (for example `orca.lan,192.168.1.50`).
-   The server certificate is issued for exactly these names.
-2. Start it:
-
-   ```sh
-   docker compose up -d
-   docker compose logs localorcacloud
-   ```
-
-3. In the log, note the line `CA SHA-256 fingerprint: ...`.
-
-**Build it yourself instead** (if you prefer not to pull the published image,
-or it is not available to you): clone this repository and either build and
-tag the image, then use `image: localorcacloud` in `compose.yaml`:
+You need a machine with Docker (a NAS, a mini PC, a Raspberry Pi 4/5 …).
 
 ```sh
-docker build -t localorcacloud .
+git clone https://github.com/Menisk7/LocalOrcaCloud.git
+cd LocalOrcaCloud
 ```
 
-or replace the `image:` line in `compose.yaml` with `build: .` and run
-`docker compose up -d --build`.
+Open `compose.yaml` and set `LOC_HOSTNAMES` to the IP address (and/or name)
+your PCs will use to reach this server, e.g. `"192.168.1.50"`. Then:
 
-Ports: `8443` is the HTTPS API; `8080` is plain HTTP and serves only the CA
-certificate and a short help page. Data lives in the `loc_data` volume
-(`/data` in the container).
-
-## Install the CA certificate on each PC
-
-On first start the server creates a private certificate authority. OrcaSlicer
-only trusts certificates that the operating system trusts, so every PC must
-trust this CA once. (It stays the same across restarts and when you change
-`LOC_HOSTNAMES`.)
-
-1. Download `http://<server>:8080/ca.crt`.
-2. **Compare its SHA-256 fingerprint with the one in the server log before
-   trusting it** (for example `openssl x509 -in ca.crt -noout -fingerprint -sha256`).
-   Only install it if they match.
-3. Install it:
-   - **Windows:** double-click the `.crt` file, Install Certificate, Local
-     Machine, "Place all certificates in the following store", Browse, choose
-     "Trusted Root Certification Authorities", Finish. Do **not** leave
-     "Automatically select the certificate store" on: it files the CA under
-     Intermediate, Edge lets you click past the warning, but OrcaSlicer's
-     login window stays blank and the server logs `CertificateUnknown`.
-     Simplest is an Administrator PowerShell (change the host):
-     ```powershell
-     Invoke-WebRequest http://orca.lan:8080/ca.crt -OutFile "$env:TEMP\loc-ca.crt"
-     Import-Certificate -FilePath "$env:TEMP\loc-ca.crt" -CertStoreLocation Cert:\LocalMachine\Root
-     ```
-     Then fully quit OrcaSlicer (including `msedgewebview2` processes) before
-     trying again.
-   - **Linux (Debian/Ubuntu):** copy it to `/usr/local/share/ca-certificates/LocalOrcaCloud-CA.crt`
-     (the extension must be `.crt`) and run `sudo update-ca-certificates`.
-   - **Linux (Fedora/RHEL):** `sudo trust anchor --store ca.crt`.
-   - **macOS:** open it in Keychain Access, add it to the **System** keychain,
-     then open the certificate, Trust, "Always Trust".
-
-   > macOS note: if OrcaSlicer still reports a certificate error, its build may
-   > read a fixed CA bundle instead of the Keychain. Setting `SSL_CERT_FILE`
-   > to a PEM file that contains the CA before launching Orca may help. This
-   > has not been verified yet.
-
-## Point OrcaSlicer at the server
-
-These three settings are not in Orca's Preferences UI. Close OrcaSlicer, then
-edit its config file:
-
-| OS | File |
-|---|---|
-| Windows | `%APPDATA%\OrcaSlicer\OrcaSlicer.conf` |
-| macOS | `~/Library/Application Support/OrcaSlicer/OrcaSlicer.conf` |
-| Linux | `~/.config/OrcaSlicer/OrcaSlicer.conf` |
-
-Close OrcaSlicer completely first (it rewrites the file on exit). Add these
-**inside the `"app": { ... }` section** — not at the top level, where Orca
-ignores them — using one of the names from `LOC_HOSTNAMES`:
-
-```json
-"app": {
-    "orca_api_url": "https://orca.lan:8443",
-    "orca_auth_url": "https://orca.lan:8443",
-    "orca_cloud_url": "https://orca.lan:8443",
-    "orca_pub_key": "local",
-    ...existing entries...
+```sh
+docker compose up -d --build
+docker compose logs localorcacloud
 ```
 
-If the edit leaves invalid JSON, Orca silently restores `OrcaSlicer.conf.bak`
-and your change disappears. On Windows you can let PowerShell do the edit
-(Orca closed; change the URL):
+The log prints three things you need below: the **CA fingerprint**, the
+certificate download link, and the three lines for `OrcaSlicer.conf`.
 
+In the steps below, replace `SERVER` with your server's IP or name.
+
+## 2. Trust the server's certificate (once per PC)
+
+The server makes its own certificate authority (CA). Each PC has to trust it
+once, otherwise OrcaSlicer's login window stays blank.
+
+Download it from `http://SERVER:8080/ca.crt` and check its fingerprint matches
+the one in the server log before installing.
+
+**Windows** — PowerShell **as Administrator**:
 ```powershell
-$p="$env:APPDATA\OrcaSlicer\OrcaSlicer.conf"; Copy-Item $p "$p.before-local.bak"
-$u='https://orca.lan:8443'
-$add="`"app`": {`n`t`"orca_api_url`": `"$u`",`n`t`"orca_auth_url`": `"$u`",`n`t`"orca_cloud_url`": `"$u`",`n`t`"orca_pub_key`": `"local`","
-(Get-Content $p -Raw -Encoding UTF8) -replace '"app"\s*:\s*\{', $add | Set-Content $p -NoNewline -Encoding UTF8
+Invoke-WebRequest http://SERVER:8080/ca.crt -OutFile "$env:TEMP\loc-ca.crt"
+Import-Certificate -FilePath "$env:TEMP\loc-ca.crt" -CertStoreLocation Cert:\LocalMachine\Root
+```
+> Don't double-click-install with "Automatically select the store": Windows puts
+> it in the wrong place and OrcaSlicer won't trust it.
+
+**macOS** — Terminal:
+```sh
+curl -o /tmp/loc-ca.crt http://SERVER:8080/ca.crt
+sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain /tmp/loc-ca.crt
 ```
 
-The URLs must have **no trailing slash**: with one, Orca requests
-`//api/v1/...` and every call fails with 404. `orca_pub_key` is optional;
-the server ignores its value, but setting it silences Orca's
-"apikey header MISSING" warning in its log.
+**Linux** — Terminal:
+```sh
+curl -o /tmp/LocalOrcaCloud-CA.crt http://SERVER:8080/ca.crt
+# Ubuntu / Debian / Mint:
+sudo cp /tmp/LocalOrcaCloud-CA.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates
+# Fedora / Arch / openSUSE:
+sudo trust anchor --store /tmp/LocalOrcaCloud-CA.crt
+```
 
-Start OrcaSlicer, open the Login dialog and create an account (or sign in).
+## 3. Point OrcaSlicer at your server (once per PC)
+
+**Close OrcaSlicer completely first** — it rewrites its settings when it exits.
+These commands add the server address to the `"app"` section of `OrcaSlicer.conf`.
+
+**Windows** — PowerShell:
+```powershell
+$p="$env:APPDATA\OrcaSlicer\OrcaSlicer.conf"; $u='https://SERVER:8443'
+$t=(Get-Content $p -Raw -Encoding UTF8) -replace '(?m)^\s*"orca_(api|auth|cloud)_url": "[^"]*",\r?\n','' -replace '(?m)^\s*"orca_pub_key": "[^"]*",\r?\n',''
+$add="`"app`": {`n`t`"orca_api_url`": `"$u`",`n`t`"orca_auth_url`": `"$u`",`n`t`"orca_cloud_url`": `"$u`",`n`t`"orca_pub_key`": `"local`","
+$t -replace '"app"\s*:\s*\{', $add | Set-Content $p -NoNewline -Encoding UTF8
+```
+
+**macOS and Linux** — Terminal:
+```sh
+export U=https://SERVER:8443
+for C in "$HOME/Library/Application Support/OrcaSlicer/OrcaSlicer.conf" "$HOME/.config/OrcaSlicer/OrcaSlicer.conf" "$HOME"/.var/app/*/config/OrcaSlicer/OrcaSlicer.conf; do
+  [ -f "$C" ] || continue; echo "Editing $C"
+  perl -0pi -e 's/^\s*"orca_(api|auth|cloud)_url": "[^"]*",\n//mg; s/^\s*"orca_pub_key": "[^"]*",\n//mg; s/"app"\s*:\s*\{/"app": {\n\t"orca_api_url": "$ENV{U}",\n\t"orca_auth_url": "$ENV{U}",\n\t"orca_cloud_url": "$ENV{U}",\n\t"orca_pub_key": "local",/' "$C"
+done
+```
+
+**Linux with the Flathub version** — the sandbox doesn't see the system
+certificates, so also run this once:
+```sh
+APP=$(flatpak list --app --columns=application | grep -i orca | head -1); D=~/.var/app/$APP/config
+cat $(ls /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt 2>/dev/null | head -1) /tmp/LocalOrcaCloud-CA.crt > "$D/localorcacloud-bundle.pem"
+flatpak override --user --env=SSL_CERT_FILE="$D/localorcacloud-bundle.pem" "$APP"
+```
+
+> Start OrcaSlicer once before step 3 if it has never run, so the file exists.
+
+## 4. Sign in
+
+Start OrcaSlicer, click **Login**, then **Create account** (or **Sign in**).
 Use the same account on every PC that should share presets.
 
-## Behind your own reverse proxy
+How syncing behaves (this is OrcaSlicer's own schedule, same as Orca Cloud):
+changes are **uploaded within a minute**, and other PCs **download them when
+OrcaSlicer starts** or you sign in again.
 
-If you already have a domain and a real certificate, let the proxy do TLS and
-run the container with `LOC_TLS=off`. It then serves plain HTTP on `LOC_PORT`
-(default 8080) and no CA is needed.
+---
 
-```yaml
-services:
-  localorcacloud:
-    image: ghcr.io/menisk7/localorcacloud:latest
-    environment:
-      LOC_TLS: "off"
-    volumes:
-      - loc_data:/data
-    read_only: true
-    restart: unless-stopped
-volumes:
-  loc_data:
-```
+## Settings
 
-Caddy:
-
-```
-orca.example.com {
-    reverse_proxy localorcacloud:8080
-}
-```
-
-The proxy must reach the container: either run it on the same Docker network
-as `localorcacloud` (as the Caddy snippet assumes), or publish the port to
-the host's loopback only and proxy to `127.0.0.1:8080`:
-
-```yaml
-    ports:
-      - "127.0.0.1:8080:8080"
-```
-
-Use `https://orca.example.com` (no trailing slash) for the three
-`orca_*_url` settings. Do not publish port 8080 beyond the proxy: with
-`LOC_TLS=off` tokens and presets cross the network unencrypted, and the
-server logs a warning saying so.
-
-## Configuration
-
-| Variable | Default | Meaning |
+| Variable | Default | What it does |
 |---|---|---|
-| `LOC_HOSTNAMES` | container hostname, `localhost` | Names/IPs for the server certificate, comma separated |
-| `LOC_TLS` | `internal` | `internal` (built-in HTTPS with local CA) or `off` (plain HTTP, for use behind a proxy) |
-| `LOC_PORT` | `8443` (`8080` if `LOC_TLS=off`) | Main listener |
-| `LOC_CA_PORT` | `8080` | Plain-HTTP CA download (TLS mode only) |
-| `LOC_REGISTRATION` | `open` | `open` or `closed` |
-| `LOC_DATA` | `/data` | Data directory |
-| `RUST_LOG` | `info` | Log level |
+| `LOC_HOSTNAMES` | container name, `localhost` | Names/IPs in the certificate — must include what your PCs use |
+| `LOC_REGISTRATION` | `open` | `closed` stops new sign-ups (existing accounts keep working) |
+| `LOC_TLS` | `internal` | `off` = plain HTTP, only if a reverse proxy in front does HTTPS |
+| `LOC_PORT` | `8443` (`8080` with `LOC_TLS=off`) | Main port |
+| `LOC_CA_PORT` | `8080` | Port that serves `ca.crt` |
 
-### Closing registration
-
-While `LOC_REGISTRATION=open`, anyone who can reach the server can create an
-account. Create the accounts you need, then set `LOC_REGISTRATION=closed` and
-recreate the container (`docker compose up -d`). Existing accounts can still
-sign in. Sign-in failures are rate limited (10 per minute per IP and
-username, 30 per minute per IP across usernames) and account creation is
-limited to 10 attempts per IP per 10 minutes, but do not leave registration
-open on a network you do not trust: anyone who reaches the server can still
-create accounts slowly.
-
-## Administration
-
-Run inside the container:
+## Admin commands
 
 ```sh
 docker compose exec localorcacloud /localorcacloud admin list-users
 docker compose exec localorcacloud /localorcacloud admin reset-password <username>
-docker compose exec localorcacloud /localorcacloud admin revoke-sessions <username>
 docker compose exec localorcacloud /localorcacloud admin delete-user <username> --yes
 ```
 
-`reset-password` prints a new random password and signs the user out
-everywhere. `delete-user` removes the account and all its presets.
-
 ## Backup
 
-Everything is in the volume: the database (`localorcacloud.db`, which also
-holds the token signing secret) and the CA under `tls/`. Stop the container
-and copy the volume:
+Everything (accounts, presets, certificates) lives in the `loc_data` volume.
+Stop the container and copy the volume. Treat backups as private: presets can
+contain things like your printer's API key.
 
-```sh
-docker compose stop
-docker run --rm -v localorcacloud_loc_data:/data -v "$PWD":/backup alpine \
-  tar czf /backup/loc-backup.tgz -C /data .
-docker compose start
-```
+## Troubleshooting
 
-(The volume name is prefixed with your compose project name; check
-`docker volume ls`.) Restoring the whole volume, CA included, means PCs do
-not need to re-install the certificate. Alternatively, `sqlite3` can take a
-consistent copy of the database while the server runs (it does not include
-the CA). The image has no shell or `sqlite3`, so run it **on the host**
-against the volume's directory (`docker volume inspect` shows it), for
-example `sudo sqlite3 /var/lib/docker/volumes/localorcacloud_loc_data/_data/localorcacloud.db ".backup backup.db"`.
+- **Login window is blank** → the PC doesn't trust the certificate (step 2), or
+  OrcaSlicer was still running. `docker compose logs` shows
+  `TLS handshake failed: ... CertificateUnknown` in that case.
+- **Login shows the normal orcaslicer.com page** → step 3 didn't apply. Close
+  OrcaSlicer fully and run it again; the addresses must have no trailing `/`.
 
-If you use a bind mount instead of the named volume, the directory must be
-owned by the container user before the first start:
-`sudo chown 65532:65532 ./data`.
+## License
 
-## Security notes
-
-- Passwords are hashed with Argon2id. Refresh tokens and sign-in codes are
-  stored only as SHA-256 hashes, so a copy of the database does not let anyone
-  sign in.
-- The database, CA key and server key files are mode `0600`; the container
-  runs as a non-root user with a read-only root filesystem.
-- Keep the CA key (in the volume) private: anyone who has it can impersonate
-  your server to every PC that trusts the CA.
-- Plain HTTP (`LOC_TLS=off` without a TLS-terminating proxy) sends tokens and
-  presets in clear text. Use it only on a network you trust completely.
-- Do not expose this server to the internet unless you have thought about it:
-  rate limits are per client IP and in memory only (see above), so close
-  registration first.
-- At most four password hashes run at once, which bounds memory use under a
-  burst of sign-in or sign-up requests (extra requests wait their turn).
-
-## Building
-
-```sh
-cargo test
-docker build -t localorcacloud:dev .
-```
-
-Images for `linux/amd64` and `linux/arm64` are published to
-`ghcr.io/menisk7/localorcacloud` by the GitHub Actions workflow.
-
-**Maintainer note:** GHCR creates the package as private on the first CI
-push. After the first successful run, set the package's visibility to
-**Public** (GitHub, Packages, `localorcacloud`, Package settings, Change
-visibility), otherwise `docker compose pull` fails for everyone else.
-
-## Licence
-
-TBD.
+[Apache-2.0](LICENSE) — free to use, change and share. Keep the
+[NOTICE](NOTICE) file (credit to Menisk7) when you redistribute it.
