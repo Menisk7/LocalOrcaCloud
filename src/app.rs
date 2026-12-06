@@ -16,6 +16,8 @@ pub struct AppState {
     pub secret: Arc<Vec<u8>>,
     pub clock: Clock,
     pub registration_open: bool,
+    /// The listener itself terminates TLS (`LOC_TLS=internal`).
+    pub https: bool,
     pub login_limiter: Arc<routes::login::Limiter>,
 }
 

@@ -15,6 +15,9 @@ pub struct Config {
     pub port: u16,
     pub ca_port: u16,
     pub hostnames: Vec<String>,
+    /// `LOC_HOSTNAMES` was not set, so `hostnames` are this machine's own
+    /// name and `localhost`. In a container that name changes on re-creation.
+    pub hostnames_defaulted: bool,
     pub registration_open: bool,
 }
 
@@ -55,7 +58,8 @@ impl Config {
                     .collect()
             })
             .unwrap_or_default();
-        if hostnames.is_empty() {
+        let hostnames_defaulted = hostnames.is_empty();
+        if hostnames_defaulted {
             hostnames = vec![
                 gethostname::gethostname().to_string_lossy().into_owned(),
                 "localhost".to_string(),
@@ -71,6 +75,7 @@ impl Config {
             port,
             ca_port,
             hostnames,
+            hostnames_defaulted,
             registration_open,
         })
     }
@@ -108,6 +113,7 @@ mod tests {
         );
         assert_eq!(c.data_dir, PathBuf::from("/data"));
         assert_eq!(c.hostnames.last().unwrap(), "localhost");
+        assert!(c.hostnames_defaulted);
     }
     #[test]
     fn loc_data_sets_data_dir() {
@@ -123,6 +129,7 @@ mod tests {
     fn hostnames_split_and_trimmed() {
         let c = Config::from_map(&m(&[("LOC_HOSTNAMES", "orca.lan, 192.168.1.20")])).unwrap();
         assert_eq!(c.hostnames, vec!["orca.lan", "192.168.1.20"]);
+        assert!(!c.hostnames_defaulted);
     }
     #[test]
     fn blank_hostnames_fall_back_to_defaults() {

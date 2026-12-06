@@ -91,6 +91,27 @@ fn cookie_value(headers: &HeaderMap) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// Whether the pane reached this server over HTTPS: the listener terminates
+/// TLS itself, or the proxy in front of it says the client used HTTPS.
+fn over_https(st: &AppState, headers: &HeaderMap) -> bool {
+    st.https
+        || headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"))
+}
+
+/// The pane session cookie. `Secure` over HTTPS, so it is never sent to the
+/// plain-HTTP CA port on the same host (cookies are not scoped to a port).
+fn session_cookie(value: &str, max_age_s: i64, secure: bool) -> Option<HeaderValue> {
+    let secure = if secure { "; Secure" } else { "" };
+    HeaderValue::from_str(&format!(
+        "{COOKIE}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age_s}{secure}"
+    ))
+    .ok()
+}
+
 fn has_csrf_header(headers: &HeaderMap) -> bool {
     headers.get("x-loc-web").is_some_and(|v| v == "1")
 }
@@ -130,15 +151,12 @@ async fn open_session(State(st): State<AppState>, headers: HeaderMap, body: Byte
     let Ok(b) = serde_json::from_slice::<SessionBody>(&body) else {
         return err(StatusCode::BAD_REQUEST, "invalid_request");
     };
+    let secure = over_https(&st, &headers);
     let (db, now) = (st.db.clone(), (st.clock)());
     match blocking(move || web::redeem_handoff(&db, now, &b.token_hash)).await {
         Ok(Ok(Some(session))) => {
-            let cookie = format!(
-                "{COOKIE}={session}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
-                web::SESSION_TTL_MS / 1000
-            );
             let mut r = StatusCode::NO_CONTENT.into_response();
-            if let Ok(v) = HeaderValue::from_str(&cookie) {
+            if let Some(v) = session_cookie(&session, web::SESSION_TTL_MS / 1000, secure) {
                 r.headers_mut().insert(header::SET_COOKIE, v);
             }
             r
@@ -159,10 +177,9 @@ async fn signout(State(st): State<AppState>, headers: HeaderMap) -> Response {
         let _ = blocking(move || web::end_session(&db, &session)).await;
     }
     let mut r = StatusCode::NO_CONTENT.into_response();
-    r.headers_mut().insert(
-        header::SET_COOKIE,
-        HeaderValue::from_static("loc_web=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"),
-    );
+    if let Some(v) = session_cookie("", 0, over_https(&st, &headers)) {
+        r.headers_mut().insert(header::SET_COOKIE, v);
+    }
     r
 }
 

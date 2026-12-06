@@ -3,15 +3,25 @@
 //! The CA is created once and never regenerated (PCs install it once); the
 //! server certificate is re-issued from it when the SAN list changes or it is
 //! close to expiry.
+//!
+//! PCs install the CA as a trusted root, so a copy of `ca.key` would otherwise
+//! let its holder impersonate any site to them. The CA is therefore limited to
+//! TLS server certificates for private-network names and addresses, plus the
+//! names it was created for.
 
 use anyhow::{Context, anyhow, bail};
 use axum_server::tls_rustls::RustlsConfig;
 use rcgen::{
-    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    Issuer, KeyPair, KeyUsagePurpose,
+    BasicConstraints, CertificateParams, CidrSubnet, DistinguishedName, DnType,
+    ExtendedKeyUsagePurpose, GeneralSubtree, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+    NameConstraints,
 };
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::ServerCertVerifier;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use sha2::{Digest, Sha256};
 use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,6 +32,67 @@ const CA_DAYS: i64 = 3650;
 /// backdate included); renewed automatically, see `renew`.
 const SERVER_DAYS: i64 = 397;
 const RENEW_BEFORE_SECS: i64 = 30 * 86400;
+/// Subject CN of the server certificate. With no DNS SAN (an IP-only
+/// `LOC_HOSTNAMES`) clients check the CN against the CA's DNS name
+/// constraints: Windows always, OpenSSL when it looks like a host name. So
+/// `CN=192.168.1.50` is refused by OpenSSL and a free-text CN by Windows; this
+/// one is a DNS name under `internal`, which every CA made here permits.
+const SERVER_CN: &str = "localorcacloud.internal";
+/// Name suffixes that only resolve inside a private network.
+const PRIVATE_DNS: [&str; 8] = [
+    "localhost",
+    "local",
+    "lan",
+    "home",
+    "home.arpa",
+    "internal",
+    "intranet",
+    "localdomain",
+];
+
+/// Loopback, private, link-local and carrier-grade NAT (VPN overlay) ranges.
+fn private_nets() -> [(IpAddr, u8); 9] {
+    let v4 = |a, b, prefix| (IpAddr::V4(Ipv4Addr::new(a, b, 0, 0)), prefix);
+    let v6 = |first, prefix| {
+        (
+            IpAddr::V6(Ipv6Addr::new(first, 0, 0, 0, 0, 0, 0, 0)),
+            prefix,
+        )
+    };
+    [
+        v4(127, 0, 8),
+        v4(10, 0, 8),
+        v4(172, 16, 12),
+        v4(192, 168, 16),
+        v4(169, 254, 16),
+        v4(100, 64, 10),
+        (IpAddr::V6(Ipv6Addr::LOCALHOST), 128),
+        v6(0xfc00, 7),
+        v6(0xfe80, 10),
+    ]
+}
+
+/// What the CA may sign: private-network names and addresses, and `sans`.
+fn name_constraints(sans: &[String]) -> NameConstraints {
+    let mut permitted: Vec<GeneralSubtree> = PRIVATE_DNS
+        .iter()
+        .map(|d| GeneralSubtree::DnsName(d.to_string()))
+        .collect();
+    permitted.extend(private_nets().into_iter().map(|(addr, prefix)| {
+        GeneralSubtree::IpAddress(CidrSubnet::from_addr_prefix(addr, prefix))
+    }));
+    permitted.extend(sans.iter().map(|san| match san.parse::<IpAddr>() {
+        Ok(ip) => {
+            let host = if ip.is_ipv4() { 32 } else { 128 };
+            GeneralSubtree::IpAddress(CidrSubnet::from_addr_prefix(ip, host))
+        }
+        Err(_) => GeneralSubtree::DnsName(san.clone()),
+    }));
+    NameConstraints {
+        permitted_subtrees: permitted,
+        excluded_subtrees: Vec::new(),
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CertPaths {
@@ -69,7 +140,7 @@ fn load_ca(dir: &Path) -> anyhow::Result<(String, KeyPair)> {
     Ok((cert, key))
 }
 
-fn create_ca(dir: &Path) -> anyhow::Result<(String, KeyPair)> {
+fn create_ca(dir: &Path, sans: &[String]) -> anyhow::Result<(String, KeyPair)> {
     let key = KeyPair::generate()?;
     let suffix = hex::encode(rand_bytes::<4>());
     let mut params = CertificateParams::default();
@@ -81,6 +152,10 @@ fn create_ca(dir: &Path) -> anyhow::Result<(String, KeyPair)> {
     params.distinguished_name = dn;
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    // Limits on what this CA (or a stolen copy of its key) can vouch for:
+    // only TLS servers, and only the names in `name_constraints`.
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    params.name_constraints = Some(name_constraints(sans));
     let now = OffsetDateTime::now_utc();
     params.not_before = now - Duration::hours(1);
     params.not_after = now + Duration::days(CA_DAYS);
@@ -140,14 +215,17 @@ fn needs_renewal(not_after: i64, now: i64) -> bool {
     not_after - now <= RENEW_BEFORE_SECS
 }
 
-fn issue_server(dir: &Path, sans: &[String], ca_pem: &str, ca_key: KeyPair) -> anyhow::Result<()> {
-    let issuer = Issuer::from_ca_cert_pem(ca_pem, ca_key).context("loading CA for signing")?;
+/// A server certificate for `sans`, signed by the CA, with its key.
+fn sign_server(
+    sans: &[String],
+    issuer: &Issuer<'_, KeyPair>,
+) -> anyhow::Result<(rcgen::Certificate, KeyPair)> {
     let key = KeyPair::generate()?;
     // `new` turns IP literals into IP SANs and everything else into DNS SANs.
     let mut params =
         CertificateParams::new(sans.to_vec()).context("invalid hostname for certificate")?;
     let mut dn = DistinguishedName::new();
-    dn.push(DnType::CommonName, sans[0].clone());
+    dn.push(DnType::CommonName, SERVER_CN);
     params.distinguished_name = dn;
     params.is_ca = IsCa::NoCa;
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
@@ -158,7 +236,12 @@ fn issue_server(dir: &Path, sans: &[String], ca_pem: &str, ca_key: KeyPair) -> a
     let now = OffsetDateTime::now_utc();
     params.not_before = now - Duration::hours(1);
     params.not_after = now + Duration::days(SERVER_DAYS);
-    let cert = params.signed_by(&key, &issuer)?;
+    let cert = params.signed_by(&key, issuer)?;
+    Ok((cert, key))
+}
+
+fn issue_server(dir: &Path, sans: &[String], issuer: &Issuer<'_, KeyPair>) -> anyhow::Result<()> {
+    let (cert, key) = sign_server(sans, issuer)?;
     // Key first: a crash between writes then just triggers a re-issue.
     write_file(
         &dir.join("server.key"),
@@ -174,6 +257,53 @@ fn issue_server(dir: &Path, sans: &[String], ca_pem: &str, ca_key: KeyPair) -> a
     Ok(())
 }
 
+/// Why a client that trusts the CA would refuse its certificate for `name`,
+/// or `None` when it would accept it. Asked of a real verifier with a
+/// throwaway certificate, so the answer follows the CA's name constraints
+/// exactly. A name the verifier cannot be asked about is left to the clients.
+fn refusal(issuer: &Issuer<'_, KeyPair>, ca_pem: &str, name: &str) -> Option<String> {
+    let server_name = ServerName::try_from(name.to_string()).ok()?;
+    let (cert, _) = sign_server(&[name.to_string()], issuer).ok()?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(pem_to_der(ca_pem).ok()?))
+        .ok()?;
+    let verifier =
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::new(ring_provider()))
+            .build()
+            .ok()?;
+    verifier
+        .verify_server_cert(cert.der(), &[], &server_name, &[], UnixTime::now())
+        .err()
+        .map(|e| e.to_string())
+}
+
+/// Whether the CA carries name constraints (CAs made by older versions do not).
+pub fn ca_is_constrained(ca_pem: &str) -> bool {
+    let Ok(der) = pem_to_der(ca_pem) else {
+        return false;
+    };
+    x509_parser::parse_x509_certificate(&der)
+        .is_ok_and(|(_, x)| x.name_constraints().ok().flatten().is_some())
+}
+
+/// The `hostnames` the CA in `dir` may sign; all of them when there is no CA
+/// yet (it will be created for them) or it cannot be loaded (`ensure_certs`
+/// reports that).
+pub fn signable(dir: &Path, hostnames: &[String]) -> Vec<String> {
+    let Ok((ca_pem, ca_key)) = load_ca(dir) else {
+        return hostnames.to_vec();
+    };
+    let Ok(issuer) = Issuer::from_ca_cert_pem(&ca_pem, ca_key) else {
+        return hostnames.to_vec();
+    };
+    hostnames
+        .iter()
+        .filter(|h| !ca_is_constrained(&ca_pem) || refusal(&issuer, &ca_pem, h).is_none())
+        .cloned()
+        .collect()
+}
+
 /// Creates (once) the CA and (re)issues the server certificate as needed.
 pub fn ensure_certs(dir: &Path, hostnames: &[String]) -> anyhow::Result<CertPaths> {
     let sans: Vec<String> = hostnames
@@ -184,20 +314,40 @@ pub fn ensure_certs(dir: &Path, hostnames: &[String]) -> anyhow::Result<CertPath
     if sans.is_empty() {
         bail!("at least one hostname is required for the server certificate");
     }
+    // A malformed name must fail before a CA is created around it.
+    CertificateParams::new(sans.clone()).context("invalid hostname for certificate")?;
     std::fs::create_dir_all(dir)?;
     // A new CA only when there is no usable trust anchor to lose: neither
     // file exists, or only ca.key (create_ca writes the key first, so that is
     // a crash mid-creation). Anything else must not silently re-key.
     let crt_exists = dir.join("ca.crt").exists();
     let (ca_pem, ca_key, ca_new) = if !crt_exists {
-        let (p, k) = create_ca(dir)?;
+        let (p, k) = create_ca(dir, &sans)?;
         (p, k, true)
     } else {
         let (p, k) = load_ca(dir)?;
         (p, k, false)
     };
+    let issuer = Issuer::from_ca_cert_pem(&ca_pem, ca_key).context("loading CA for signing")?;
+    if !ca_new && ca_is_constrained(&ca_pem) {
+        let refused: Vec<String> = sans
+            .iter()
+            .filter_map(|san| refusal(&issuer, &ca_pem, san).map(|why| format!("{san} ({why})")))
+            .collect();
+        if !refused.is_empty() {
+            bail!(
+                "this server's CA may not sign a certificate for: {}. It signs private-network \
+                 names and addresses (such as nas.lan, nas.local or 192.168.x.x) and the names \
+                 it was created for. Use a name it covers, or delete both {} and {} to make a \
+                 new CA that includes it (every PC must then install the new CA)",
+                refused.join("; "),
+                dir.join("ca.crt").display(),
+                dir.join("ca.key").display()
+            );
+        }
+    }
     if ca_new || !server_cert_current(dir, &sans) {
-        issue_server(dir, &sans, &ca_pem, ca_key)?;
+        issue_server(dir, &sans, &issuer)?;
     }
     Ok(CertPaths {
         ca_cert: dir.join("ca.crt"),
@@ -262,9 +412,6 @@ fn server_config(paths: &CertPaths) -> anyhow::Result<Arc<rustls::ServerConfig>>
 mod tests {
     use super::*;
     use rustls::RootCertStore;
-    use rustls::client::WebPkiServerVerifier;
-    use rustls::client::danger::ServerCertVerifier;
-    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
@@ -426,6 +573,200 @@ mod tests {
         fs::remove_file(&a.ca_cert).unwrap();
         ensure_certs(d, &["orca.lan".into()]).unwrap();
         verify(&a, "orca.lan");
+    }
+
+    /// What someone holding a copy of `ca.key` can do: sign a server
+    /// certificate for any name they like.
+    fn rogue_cert(dir: &Path, name: &str) -> CertificateDer<'static> {
+        let ca_pem = fs::read_to_string(dir.join("ca.crt")).unwrap();
+        let ca_key = KeyPair::from_pem(&fs::read_to_string(dir.join("ca.key")).unwrap()).unwrap();
+        let issuer = Issuer::from_ca_cert_pem(&ca_pem, ca_key).unwrap();
+        let mut params = CertificateParams::new(vec![name.to_string()]).unwrap();
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.use_authority_key_identifier_extension = true;
+        let cert = params
+            .signed_by(&KeyPair::generate().unwrap(), &issuer)
+            .unwrap();
+        cert.der().clone()
+    }
+
+    /// Whether a client that trusts the CA in `dir` accepts `cert` for `name`.
+    fn client_accepts(dir: &Path, cert: &CertificateDer<'static>, name: &str) -> bool {
+        install_crypto_provider();
+        let mut roots = RootCertStore::empty();
+        roots.add(der(&dir.join("ca.crt"))).unwrap();
+        let v = WebPkiServerVerifier::builder(Arc::new(roots))
+            .build()
+            .unwrap();
+        v.verify_server_cert(
+            cert,
+            &[],
+            &ServerName::try_from(name.to_string()).unwrap(),
+            &[],
+            UnixTime::now(),
+        )
+        .is_ok()
+    }
+
+    #[test]
+    fn stolen_ca_key_cannot_sign_public_names() {
+        let t = tempfile::tempdir().unwrap();
+        ensure_certs(t.path(), &["orca.lan".into()]).unwrap();
+        for name in [
+            "example.com",
+            "accounts.google.com",
+            "8.8.8.8",
+            "2606:4700::1",
+        ] {
+            let cert = rogue_cert(t.path(), name);
+            assert!(!client_accepts(t.path(), &cert, name), "{name}");
+        }
+    }
+
+    #[test]
+    fn ca_signs_private_network_names() {
+        let t = tempfile::tempdir().unwrap();
+        ensure_certs(t.path(), &["orca.lan".into()]).unwrap();
+        for name in [
+            "localhost",
+            "nas.local",
+            "printer.home.arpa",
+            "orca.internal",
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.20.0.5",
+            "192.168.7.7",
+            "169.254.3.4",
+            "100.101.102.103",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+        ] {
+            let cert = rogue_cert(t.path(), name);
+            assert!(client_accepts(t.path(), &cert, name), "{name}");
+        }
+    }
+
+    #[test]
+    fn names_given_when_the_ca_is_made_stay_signable() {
+        let t = tempfile::tempdir().unwrap();
+        let names = ["orca.example.org", "203.0.113.7", "nas"];
+        let a = ensure_certs(t.path(), &names.map(String::from)).unwrap();
+        for name in names {
+            assert!(
+                client_accepts(t.path(), &der(&a.server_cert), name),
+                "{name}"
+            );
+        }
+        let cert = rogue_cert(t.path(), "other.example.org");
+        assert!(!client_accepts(t.path(), &cert, "other.example.org"));
+    }
+
+    #[test]
+    fn ca_is_for_tls_servers_only() {
+        let t = tempfile::tempdir().unwrap();
+        let a = ensure_certs(t.path(), &["orca.lan".into()]).unwrap();
+        let c = der(&a.ca_cert);
+        let (_, x) = x509_parser::parse_x509_certificate(&c).unwrap();
+        let eku = x
+            .extended_key_usage()
+            .unwrap()
+            .expect("CA has an extended key usage")
+            .value;
+        assert!(eku.server_auth);
+        assert!(
+            !(eku.any
+                || eku.client_auth
+                || eku.code_signing
+                || eku.email_protection
+                || eku.time_stamping
+                || eku.ocsp_signing)
+                && eku.other.is_empty()
+        );
+    }
+
+    #[test]
+    fn hostname_outside_the_ca_is_refused_by_name() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        let a = ensure_certs(d, &["orca.lan".into()]).unwrap();
+        let srv1 = fs::read(&a.server_cert).unwrap();
+        let e = ensure_certs(d, &["orca.lan".into(), "public.example.com".into()]).unwrap_err();
+        let msg = format!("{e:#}");
+        assert!(msg.contains("public.example.com"), "{msg}");
+        assert!(!msg.contains("orca.lan,"), "{msg}");
+        assert_eq!(fs::read(&a.server_cert).unwrap(), srv1);
+    }
+
+    /// With no DNS SAN (an IP-only `LOC_HOSTNAMES`), clients check the subject
+    /// CN against the CA's DNS constraints: Windows always, OpenSSL when the CN
+    /// looks like a host name. `CN=192.168.1.50` fails OpenSSL and a free-text
+    /// CN fails Windows, so the CN must be a DNS name the CA permits.
+    #[test]
+    fn ip_only_server_cert_has_a_subject_the_ca_permits() {
+        let t = tempfile::tempdir().unwrap();
+        let a = ensure_certs(t.path(), &["192.168.1.50".into()]).unwrap();
+        let c = der(&a.server_cert);
+        let (_, x) = x509_parser::parse_x509_certificate(&c).unwrap();
+        let cn = x
+            .subject()
+            .iter_common_name()
+            .next()
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert!(cn.contains('.') && cn.parse::<IpAddr>().is_err(), "{cn}");
+        let as_dns_name = rogue_cert(t.path(), cn);
+        assert!(client_accepts(t.path(), &as_dns_name, cn), "{cn}");
+    }
+
+    #[test]
+    fn signable_drops_names_the_ca_cannot_sign() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        let names: Vec<String> = vec!["a1b2c3d4e5f6".into(), "localhost".into()];
+        // no CA yet: nothing to check against
+        assert_eq!(signable(d, &names), names);
+        ensure_certs(d, &["orca.lan".into()]).unwrap();
+        assert_eq!(signable(d, &names), vec!["localhost".to_string()]);
+    }
+
+    /// A CA made by a version before name constraints: no limits, as before.
+    fn write_legacy_ca(dir: &Path) {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::default();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, "LocalOrcaCloud Local CA (legacy)");
+        params.distinguished_name = dn;
+        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let cert = params.self_signed(&key).unwrap();
+        fs::write(dir.join("ca.key"), key.serialize_pem()).unwrap();
+        fs::write(dir.join("ca.crt"), cert.pem()).unwrap();
+    }
+
+    #[test]
+    fn unconstrained_ca_from_an_older_version_keeps_working() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        write_legacy_ca(d);
+        let ca1 = fs::read(d.join("ca.crt")).unwrap();
+        let a = ensure_certs(d, &["public.example.com".into(), "8.8.8.8".into()]).unwrap();
+        assert_eq!(fs::read(&a.ca_cert).unwrap(), ca1);
+        verify(&a, "public.example.com");
+        verify(&a, "8.8.8.8");
+    }
+
+    #[test]
+    fn only_new_cas_report_as_constrained() {
+        let old = tempfile::tempdir().unwrap();
+        write_legacy_ca(old.path());
+        assert!(!ca_is_constrained(
+            &fs::read_to_string(old.path().join("ca.crt")).unwrap()
+        ));
+        let new = tempfile::tempdir().unwrap();
+        let a = ensure_certs(new.path(), &["orca.lan".into()]).unwrap();
+        assert!(ca_is_constrained(&fs::read_to_string(&a.ca_cert).unwrap()));
     }
 
     #[test]

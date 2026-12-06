@@ -163,6 +163,7 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
         secret,
         clock: clock::system(),
         registration_open: cfg.registration_open,
+        https: cfg.tls == TlsMode::Internal,
         login_limiter: Default::default(),
     };
     let app = build_router(state).layer(
@@ -179,7 +180,21 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
     } else {
         "http"
     };
-    let first = cfg.hostnames[0].clone();
+    // Default names include the machine's own, which changes when a container
+    // is re-created: keep the ones the CA can still sign (`localhost` always).
+    let hostnames = if cfg.tls == TlsMode::Internal && cfg.hostnames_defaulted {
+        let usable = tls::signable(&tls_dir, &cfg.hostnames);
+        for dropped in cfg.hostnames.iter().filter(|h| !usable.contains(h)) {
+            info!(
+                "not using the default name {dropped}: this server's CA cannot sign it \
+                 (set LOC_HOSTNAMES to the names your PCs use)"
+            );
+        }
+        usable
+    } else {
+        cfg.hostnames.clone()
+    };
+    let first = hostnames.first().cloned().unwrap_or_default();
     let (main_l, port) = bind(cfg.port)?;
     let handle = Handle::<SocketAddr>::new();
     let ctl = handle.control();
@@ -195,9 +210,17 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
     let mut tasks = tokio::task::JoinSet::new();
     match cfg.tls {
         TlsMode::Internal => {
-            let paths = tls::ensure_certs(&tls_dir, &cfg.hostnames)?;
+            let paths = tls::ensure_certs(&tls_dir, &hostnames)?;
             let ca_pem = std::fs::read_to_string(&paths.ca_cert)?;
             let fp = tls::fingerprint_sha256(&ca_pem);
+            if !tls::ca_is_constrained(&ca_pem) {
+                warn!(
+                    "this CA was made by an older version and can sign a certificate for any \
+                     site: keep {} private. To replace it with a CA limited to your own \
+                     network, delete it and ca.crt, restart, and install the new CA on every PC",
+                    tls_dir.join("ca.key").display()
+                );
+            }
             let (ca_l, p) = bind(cfg.ca_port)?;
             ca_port = p;
             let rustls = tls::rustls_config(&paths)?;
@@ -206,7 +229,7 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
             info!("CA SHA-256 fingerprint: {fp}");
             tokio::spawn(renew_daily(
                 tls_dir.clone(),
-                cfg.hostnames.clone(),
+                hostnames.clone(),
                 rustls.clone(),
             ));
             let srv = axum_server::from_tcp(main_l)?
