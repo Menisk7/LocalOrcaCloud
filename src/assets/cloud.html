@@ -279,11 +279,11 @@
   function jsonLines(obj) {
     return JSON.stringify(obj, null, 2).split("\n").map(line => {
       const m = line.match(/^(\s*)("(?:[^"\\]|\\.)*")(: )?(.*)$/);
-      if (!m) return `<div>${esc(line)}</div>`;
+      if (!m) return `<div><span>${esc(line)}</span></div>`;
       const [, ind, a, colon, rest] = m;
       return colon
-        ? `<div>${esc(ind)}<span class="k">${esc(a)}</span>: <span class="s">${esc(rest)}</span></div>`
-        : `<div>${esc(ind)}<span class="s">${esc(a + rest)}</span></div>`;
+        ? `<div><span>${esc(ind)}<span class="k">${esc(a)}</span>: <span class="s">${esc(rest)}</span></span></div>`
+        : `<div><span>${esc(ind)}<span class="s">${esc(a + rest)}</span></span></div>`;
     }).join("");
   }
 
