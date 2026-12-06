@@ -9,6 +9,7 @@ pub mod settings;
 pub mod sync;
 pub mod tls;
 pub mod tokens;
+pub mod totp;
 pub mod web;
 
 pub use server::serve;
