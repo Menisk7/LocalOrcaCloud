@@ -2,7 +2,7 @@
 use axum::{
     Router,
     body::Body,
-    http::{HeaderMap, Request, StatusCode},
+    http::{HeaderMap, Request, StatusCode, header},
 };
 use http_body_util::BodyExt;
 use localorcacloud::{
@@ -128,4 +128,62 @@ pub fn enable_two_step(state: &AppState, t: &Arc<AtomicI64>, username: &str) -> 
     twostep::confirm_setup(&state.db, &state.mfa_key, now, &user.id, &code).unwrap();
     advance(t, 30_000);
     secret
+}
+
+/// Desktop mints a one-time handoff token for the pane.
+pub async fn mint_handoff(app: &Router, token: &str) -> String {
+    let (st, _, v) = call(
+        app,
+        authed("POST", "/api/v1/account/web-session-handoff", token, None),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    v["token_hash"].as_str().unwrap().to_string()
+}
+
+/// The pane's request trading a handoff token for a cookie session.
+pub fn redeem_req(th: &str) -> Request<Body> {
+    Request::post("/web/api/session")
+        .header("x-loc-web", "1")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"token_hash": th}).to_string(),
+        ))
+        .unwrap()
+}
+
+/// Creates `username`, signs in like the slicer, then trades a handoff for a
+/// pane cookie. Returns (access_token, cookie).
+pub async fn pane_session(app: &Router, state: &AppState, username: &str) -> (String, String) {
+    let s = sign_in(app, state, username).await;
+    let token = s["access_token"].as_str().unwrap().to_string();
+    let th = mint_handoff(app, &token).await;
+    let (st, h, _) = call(app, redeem_req(&th)).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let set = h[header::SET_COOKIE].to_str().unwrap();
+    assert!(set.contains("HttpOnly") && set.contains("SameSite=Lax"));
+    // single use
+    assert_eq!(call(app, redeem_req(&th)).await.0, StatusCode::UNAUTHORIZED);
+    (token, set.split(';').next().unwrap().to_string())
+}
+
+/// A pane request with the session cookie and the `x-loc-web` header.
+pub fn web_req(
+    method: &str,
+    uri: &str,
+    cookie: &str,
+    body: Option<serde_json::Value>,
+) -> Request<Body> {
+    let b = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::COOKIE, cookie)
+        .header("x-loc-web", "1");
+    match body {
+        Some(v) => b
+            .header("content-type", "application/json")
+            .body(Body::from(v.to_string()))
+            .unwrap(),
+        None => b.body(Body::empty()).unwrap(),
+    }
 }

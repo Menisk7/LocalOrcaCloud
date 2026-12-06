@@ -6,7 +6,8 @@
 use crate::accounts::{self, AccountError, User};
 use crate::app::{AppState, AuthUser, blocking, internal_error};
 use crate::routes::login::{HASH_PERMITS, hash_blocking};
-use crate::{sync, web};
+use crate::twostep::{self, CodeError};
+use crate::{db, sync, web};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -39,13 +40,16 @@ pub fn router() -> Router<AppState> {
             get(profile).delete(delete_profile),
         )
         .route("/web/api/password", post(password))
+        .route("/web/api/2fa/setup", post(two_step_setup))
+        .route("/web/api/2fa/enable", post(two_step_enable))
+        .route("/web/api/2fa/disable", post(two_step_disable))
         .route(
             "/web/api/{*rest}",
             delete(not_found).get(not_found).post(not_found),
         )
 }
 
-fn err(status: StatusCode, code: &str) -> Response {
+pub(crate) fn err(status: StatusCode, code: &str) -> Response {
     (status, Json(json!({"error": code}))).into_response()
 }
 
@@ -116,10 +120,10 @@ fn has_csrf_header(headers: &HeaderMap) -> bool {
     headers.get("x-loc-web").is_some_and(|v| v == "1")
 }
 
-/// Signed-in pane user (cookie). State-changing methods also need `x-loc-web: 1`.
-pub struct WebUser(pub User);
+/// Signed-in pane session (cookie). State-changing methods also need `x-loc-web: 1`.
+pub struct WebSession(pub web::PaneSession);
 
-impl FromRequestParts<AppState> for WebUser {
+impl FromRequestParts<AppState> for WebSession {
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, st: &AppState) -> Result<Self, Response> {
@@ -130,11 +134,23 @@ impl FromRequestParts<AppState> for WebUser {
             return Err(err(StatusCode::UNAUTHORIZED, "signed_out"));
         };
         let (db, now) = (st.db.clone(), (st.clock)());
-        match blocking(move || web::session_user(&db, now, &session)).await? {
-            Ok(Some(u)) => Ok(WebUser(u)),
+        match blocking(move || web::session(&db, now, &session)).await? {
+            Ok(Some(s)) => Ok(WebSession(s)),
             Ok(None) => Err(err(StatusCode::UNAUTHORIZED, "signed_out")),
             Err(_) => Err(internal_error()),
         }
+    }
+}
+
+/// Signed-in pane user (cookie). State-changing methods also need `x-loc-web: 1`.
+pub struct WebUser(pub User);
+
+impl FromRequestParts<AppState> for WebUser {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, st: &AppState) -> Result<Self, Response> {
+        let WebSession(s) = WebSession::from_request_parts(parts, st).await?;
+        Ok(WebUser(s.user))
     }
 }
 
@@ -183,9 +199,30 @@ async fn signout(State(st): State<AppState>, headers: HeaderMap) -> Response {
     r
 }
 
-async fn me(WebUser(u): WebUser) -> Response {
-    Json(json!({"id": u.id, "username": u.username, "display_name": u.display_name}))
-        .into_response()
+async fn me(State(st): State<AppState>, WebSession(s): WebSession) -> Response {
+    let (db, now) = (st.db.clone(), (st.clock)());
+    let uid = s.user.id.clone();
+    let since = match blocking(move || twostep::enabled_at(&db, &uid)).await {
+        Ok(Ok(at)) => at,
+        Ok(Err(_)) => return internal_error(),
+        Err(r) => return r,
+    };
+    let admin = s.user.role == accounts::Role::Admin;
+    let elevated = if admin && s.elevated_until > now {
+        s.elevated_until
+    } else {
+        0
+    };
+    Json(json!({
+        "id": s.user.id,
+        "username": s.user.username,
+        "display_name": s.user.display_name,
+        "role": s.user.role.as_str(),
+        "totp_enabled": since.is_some(),
+        "totp_since": since,
+        "elevated_until": elevated,
+    }))
+    .into_response()
 }
 
 async fn profiles(State(st): State<AppState>, WebUser(u): WebUser) -> Response {
@@ -237,15 +274,182 @@ async fn password(State(st): State<AppState>, WebUser(u): WebUser, body: Bytes) 
     let Ok(b) = serde_json::from_slice::<PasswordBody>(&body) else {
         return err(StatusCode::BAD_REQUEST, "invalid_request");
     };
-    let db = st.db.clone();
+    let now = (st.clock)();
+    if st.login_limiter.pane_blocked(&u.id, now) {
+        return too_many_attempts();
+    }
+    let (db, limiter) = (st.db.clone(), st.login_limiter.clone());
     match hash_blocking(&HASH_PERMITS, move || {
-        accounts::change_password(&db, &u.id, &b.current, &b.new)
+        let r = accounts::change_password(&db, &u.id, &b.current, &b.new);
+        if matches!(r, Err(AccountError::BadCredentials)) {
+            limiter.pane_failed(&u.id, now);
+        }
+        r
     })
     .await
     {
         Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
         Ok(Err(AccountError::WeakPassword)) => err(StatusCode::BAD_REQUEST, "weak_password"),
         Ok(Err(AccountError::BadCredentials)) => err(StatusCode::FORBIDDEN, "wrong_password"),
+        Ok(Err(_)) => internal_error(),
+        Err(r) => r,
+    }
+}
+
+fn too_many_attempts() -> Response {
+    err(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts")
+}
+
+/// Checks `password` against the account, counting a wrong one toward the
+/// per-account pane limit. `Ok(true)` right, `Ok(false)` wrong, `Err` is the
+/// response to send (429 when the account is over its limit, or 500).
+pub(crate) async fn pane_password_ok(
+    st: &AppState,
+    user_id: &str,
+    password: String,
+) -> Result<bool, Response> {
+    let now = (st.clock)();
+    if st.login_limiter.pane_blocked(user_id, now) {
+        return Err(too_many_attempts());
+    }
+    let (db, limiter, uid) = (st.db.clone(), st.login_limiter.clone(), user_id.to_string());
+    let r = hash_blocking(&HASH_PERMITS, move || {
+        let r = accounts::check_password(&db, &uid, &password);
+        if matches!(r, Err(AccountError::BadCredentials)) {
+            limiter.pane_failed(&uid, now);
+        }
+        r
+    })
+    .await?;
+    match r {
+        Ok(()) => Ok(true),
+        Err(AccountError::BadCredentials) => Ok(false),
+        Err(_) => Err(internal_error()),
+    }
+}
+
+#[derive(Deserialize)]
+struct SetupBody {
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct EnableBody {
+    code: String,
+}
+
+#[derive(Deserialize)]
+struct DisableBody {
+    password: String,
+    code: String,
+}
+
+/// Maps a failed code check to its response.
+fn code_error(e: CodeError) -> Response {
+    match e {
+        CodeError::Wrong => err(StatusCode::FORBIDDEN, "wrong_code"),
+        CodeError::Locked => err(StatusCode::TOO_MANY_REQUESTS, "totp_locked"),
+        CodeError::NotSetUp => err(StatusCode::CONFLICT, "not_enabled"),
+        CodeError::AlreadyEnabled => err(StatusCode::CONFLICT, "already_enabled"),
+        CodeError::Internal => internal_error(),
+    }
+}
+
+/// `POST /web/api/2fa/setup {password}` → starts enrolment, returns the secret and QR.
+async fn two_step_setup(State(st): State<AppState>, WebUser(u): WebUser, body: Bytes) -> Response {
+    let Ok(b) = serde_json::from_slice::<SetupBody>(&body) else {
+        return err(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    match pane_password_ok(&st, &u.id, b.password).await {
+        Ok(true) => {}
+        Ok(false) => return err(StatusCode::FORBIDDEN, "wrong_password"),
+        Err(r) => return r,
+    }
+    let (db, key, now) = (st.db.clone(), st.mfa_key.clone(), (st.clock)());
+    match blocking(move || twostep::begin_setup(&db, &key, now, &u.id, &u.username)).await {
+        Ok(Ok(s)) => {
+            let mut r = Json(json!({
+                "secret": s.secret,
+                "otpauth_uri": s.otpauth_uri,
+                "qr": s.qr,
+            }))
+            .into_response();
+            r.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            r
+        }
+        Ok(Err(CodeError::AlreadyEnabled)) => err(StatusCode::CONFLICT, "already_enabled"),
+        Ok(Err(_)) => internal_error(),
+        Err(r) => r,
+    }
+}
+
+/// `POST /web/api/2fa/enable {code}` → confirms the pending setup.
+async fn two_step_enable(State(st): State<AppState>, WebUser(u): WebUser, body: Bytes) -> Response {
+    let Ok(b) = serde_json::from_slice::<EnableBody>(&body) else {
+        return err(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let (db, key, now) = (st.db.clone(), st.mfa_key.clone(), (st.clock)());
+    let username = u.username.clone();
+    match blocking(move || twostep::confirm_setup(&db, &key, now, &u.id, &b.code)).await {
+        Ok(Ok(())) => {
+            tracing::info!(username = %username, "two-step verification turned on");
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(Err(CodeError::NotSetUp)) => err(StatusCode::BAD_REQUEST, "no_setup"),
+        Ok(Err(e)) => code_error(e),
+        Err(r) => r,
+    }
+}
+
+/// `POST /web/api/2fa/disable {password, code}`. Admins cannot turn it off.
+async fn two_step_disable(
+    State(st): State<AppState>,
+    WebUser(u): WebUser,
+    body: Bytes,
+) -> Response {
+    let Ok(b) = serde_json::from_slice::<DisableBody>(&body) else {
+        return err(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    if u.role == accounts::Role::Admin {
+        return err(StatusCode::CONFLICT, "admin_needs_two_step");
+    }
+    let (d, uid) = (st.db.clone(), u.id.clone());
+    match blocking(move || twostep::is_enabled(&d, &uid)).await {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => return err(StatusCode::CONFLICT, "not_enabled"),
+        Ok(Err(_)) => return internal_error(),
+        Err(r) => return r,
+    }
+    match pane_password_ok(&st, &u.id, b.password).await {
+        Ok(true) => {}
+        Ok(false) => return err(StatusCode::FORBIDDEN, "wrong_password"),
+        Err(r) => return r,
+    }
+    let (d, key, now, uid) = (
+        st.db.clone(),
+        st.mfa_key.clone(),
+        (st.clock)(),
+        u.id.clone(),
+    );
+    match blocking(move || twostep::check_code(&d, &key, now, &uid, &b.code)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return code_error(e),
+        Err(r) => return r,
+    }
+    let (d, uid) = (st.db.clone(), u.id.clone());
+    let removed = blocking(move || -> rusqlite::Result<()> {
+        let mut conn = db::lock(&d);
+        let tx = conn.transaction()?;
+        twostep::remove(&tx, &uid)?;
+        tx.commit()
+    })
+    .await;
+    match removed {
+        Ok(Ok(())) => {
+            tracing::info!(username = %u.username, "two-step verification turned off");
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(Err(_)) => internal_error(),
         Err(r) => r,
     }

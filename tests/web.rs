@@ -1,7 +1,6 @@
 mod common;
 
 use axum::{
-    Router,
     body::Body,
     http::{Request, StatusCode, header},
 };
@@ -9,40 +8,6 @@ use common::*;
 use serde_json::json;
 
 const PID: &str = "6f0c1d2e-3a4b-4c5d-8e9f-0a1b2c3d4e5f";
-
-/// Desktop mints a one-time handoff token for the pane.
-async fn mint_handoff(app: &Router, token: &str) -> String {
-    let (st, _, v) = call(
-        app,
-        authed("POST", "/api/v1/account/web-session-handoff", token, None),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    v["token_hash"].as_str().unwrap().to_string()
-}
-
-/// The pane's request trading a handoff token for a cookie session.
-fn redeem_req(th: &str) -> Request<Body> {
-    Request::post("/web/api/session")
-        .header("x-loc-web", "1")
-        .header("content-type", "application/json")
-        .body(Body::from(json!({"token_hash": th}).to_string()))
-        .unwrap()
-}
-
-/// Desktop mints a handoff, the pane trades it for a cookie. Returns (access_token, cookie).
-async fn pane_session(app: &Router, state: &localorcacloud::app::AppState) -> (String, String) {
-    let s = sign_in(app, state, "duck").await;
-    let token = s["access_token"].as_str().unwrap().to_string();
-    let th = mint_handoff(app, &token).await;
-    let (st, h, _) = call(app, redeem_req(&th)).await;
-    assert_eq!(st, StatusCode::NO_CONTENT);
-    let set = h[header::SET_COOKIE].to_str().unwrap();
-    assert!(set.contains("HttpOnly") && set.contains("SameSite=Lax"));
-    // single use
-    assert_eq!(call(app, redeem_req(&th)).await.0, StatusCode::UNAUTHORIZED);
-    (token, set.split(';').next().unwrap().to_string())
-}
 
 fn web(method: &str, uri: &str, cookie: &str, csrf: bool) -> Request<Body> {
     let mut b = Request::builder()
@@ -67,7 +32,7 @@ async fn handoff_requires_desktop_token() {
 #[tokio::test]
 async fn pane_lists_views_and_deletes_profiles() {
     let (app, state, _) = test_app();
-    let (token, cookie) = pane_session(&app, &state).await;
+    let (token, cookie) = pane_session(&app, &state, "duck").await;
     let push = json!({"id": PID, "name": "PETG fast",
         "content": {"name": "PETG fast", "type": "filament", "inherits": "Generic PETG", "nozzle_temperature": ["245"]}});
     assert_eq!(
@@ -134,7 +99,7 @@ async fn pane_lists_views_and_deletes_profiles() {
 #[tokio::test]
 async fn pane_api_needs_cookie_and_signout_ends_it() {
     let (app, state, _) = test_app();
-    let (_, cookie) = pane_session(&app, &state).await;
+    let (_, cookie) = pane_session(&app, &state, "duck").await;
     let req = Request::get("/web/api/profiles")
         .body(Body::empty())
         .unwrap();
@@ -156,7 +121,7 @@ async fn pane_api_needs_cookie_and_signout_ends_it() {
 #[tokio::test]
 async fn password_change_checks_current() {
     let (app, state, _) = test_app();
-    let (_, cookie) = pane_session(&app, &state).await;
+    let (_, cookie) = pane_session(&app, &state, "duck").await;
     let pw = |cur: &str, new: &str| {
         Request::post("/web/api/password")
             .header(header::COOKIE, cookie.as_str())
@@ -209,7 +174,7 @@ async fn expired_handoff_is_rejected() {
 #[tokio::test]
 async fn revoke_sessions_ends_the_pane_session() {
     let (app, state, _) = test_app();
-    let (_, cookie) = pane_session(&app, &state).await;
+    let (_, cookie) = pane_session(&app, &state, "duck").await;
     localorcacloud::accounts::revoke_sessions(&state.db, "duck").unwrap();
     assert_eq!(
         call(&app, web("GET", "/web/api/me", &cookie, false))
@@ -222,7 +187,7 @@ async fn revoke_sessions_ends_the_pane_session() {
 #[tokio::test]
 async fn reset_password_ends_the_pane_session() {
     let (app, state, _) = test_app();
-    let (_, cookie) = pane_session(&app, &state).await;
+    let (_, cookie) = pane_session(&app, &state, "duck").await;
     localorcacloud::accounts::reset_password(&state.db, "duck").unwrap();
     assert_eq!(
         call(&app, web("GET", "/web/api/me", &cookie, false))
@@ -247,7 +212,7 @@ async fn revoke_sessions_voids_a_pending_handoff() {
 #[tokio::test]
 async fn revoke_sessions_leaves_other_users_signed_in() {
     let (app, state, _) = test_app();
-    let (_, cookie) = pane_session(&app, &state).await;
+    let (_, cookie) = pane_session(&app, &state, "duck").await;
     sign_in(&app, &state, "goose").await;
     localorcacloud::accounts::revoke_sessions(&state.db, "goose").unwrap();
     assert_eq!(

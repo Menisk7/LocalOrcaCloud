@@ -186,6 +186,17 @@ impl Limiter {
         self.signups.record(ip, now_ms);
         true
     }
+
+    /// Whether `user_id` has used up its wrong-password allowance for the pane
+    /// (shared by every pane call that asks for the account password).
+    pub fn pane_blocked(&self, user_id: &str, now_ms: i64) -> bool {
+        self.failures.count(&format!("pane|{user_id}"), now_ms) >= MAX_FAILURES
+    }
+
+    /// Records a wrong password given in the pane for `user_id`.
+    pub fn pane_failed(&self, user_id: &str, now_ms: i64) {
+        self.failures.record(&format!("pane|{user_id}"), now_ms);
+    }
 }
 
 pub fn router() -> Router<AppState> {
