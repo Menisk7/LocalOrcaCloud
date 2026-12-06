@@ -1,5 +1,6 @@
 use crate::{
     app::{AppState, AuthUser, blocking, internal_error},
+    routes::stubs::unhandled,
     sync::{self, Pull, PushError, PushRequest},
 };
 use axum::{
@@ -17,13 +18,19 @@ const PUSH_BODY_LIMIT: usize = 1_048_576;
 
 pub fn router() -> Router<AppState> {
     let push_routes = Router::new()
-        .route("/api/v1/sync/push", post(push))
-        .route("/api/v1/sync/force-push", post(force_push))
+        .route("/api/v1/sync/push", post(push).fallback(unhandled))
+        .route(
+            "/api/v1/sync/force-push",
+            post(force_push).fallback(unhandled),
+        )
         .layer(DefaultBodyLimit::max(PUSH_BODY_LIMIT));
     Router::new()
-        .route("/api/v1/health", get(health))
-        .route("/api/v1/sync/pull", get(pull))
-        .route("/api/v1/sync/delete", delete(delete_profile))
+        .route("/api/v1/health", get(health).fallback(unhandled))
+        .route("/api/v1/sync/pull", get(pull).fallback(unhandled))
+        .route(
+            "/api/v1/sync/delete",
+            delete(delete_profile).fallback(unhandled),
+        )
         .merge(push_routes)
 }
 

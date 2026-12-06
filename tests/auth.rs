@@ -301,3 +301,56 @@ async fn logout_with_refresh_token_body_only() {
     assert_eq!(st, 401);
     assert_eq!(v, json!({"status": "failed", "message": "unauthorized"}));
 }
+
+#[tokio::test]
+async fn expired_or_foreign_jwt_on_api_is_401_failed() {
+    let (app, state, t) = test_app();
+    let s = sign_in(&app, &state, "duck").await;
+    let tok = s["access_token"].as_str().unwrap();
+    let unauthorized = json!({"status": "failed", "message": "unauthorized"});
+    // wrong secret: same claims, signed with another key
+    let (other, other_state, _) = test_app();
+    let foreign = sign_in(&other, &other_state, "duck").await;
+    let (st, _, v) = call(
+        &app,
+        authed(
+            "GET",
+            "/api/v1/sync/pull",
+            foreign["access_token"].as_str().unwrap(),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(st, 401);
+    assert_eq!(v, unauthorized);
+    t.fetch_add(3600 * 1000 + 1000, Ordering::SeqCst);
+    let (st, _, v) = call(&app, authed("GET", "/api/v1/sync/pull", tok, None)).await;
+    assert_eq!(st, 401);
+    assert_eq!(v, unauthorized);
+}
+
+#[tokio::test]
+async fn wrong_method_on_known_paths_is_logged_404() {
+    let (app, _, _) = test_app();
+    for (m, uri) in [
+        ("GET", "/api/v1/sync/push"),
+        ("GET", "/api/v1/sync/force-push"),
+        ("POST", "/api/v1/sync/pull"),
+        ("GET", "/api/v1/sync/delete"),
+        ("POST", "/api/v1/health"),
+        ("GET", "/auth/v1/token"),
+        ("GET", "/auth/v1/logout"),
+    ] {
+        let (st, _, v) = call(
+            &app,
+            Request::builder()
+                .method(m)
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, 404, "{m} {uri}");
+        assert_eq!(v, json!({"status": "failed"}), "{m} {uri}");
+    }
+}
