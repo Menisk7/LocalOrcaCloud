@@ -146,6 +146,11 @@ contain things like your printer's API key.
 - **Login shows the normal orcaslicer.com page** → step 3 didn't apply. Close
   OrcaSlicer fully and run it again; the addresses must have no trailing `/`.
 
+## Automatic image builds (optional)
+
+`contrib/github-actions/image.yml` builds and publishes multi-arch images to
+GitHub Packages. To turn it on, move it to `.github/workflows/image.yml`.
+
 ## License
 
 [Apache-2.0](LICENSE) — free to use, change and share. Keep the
