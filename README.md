@@ -67,7 +67,17 @@ trust this CA once. (It stays the same across restarts and when you change
 3. Install it:
    - **Windows:** double-click the `.crt` file, Install Certificate, Local
      Machine, "Place all certificates in the following store", Browse, choose
-     "Trusted Root Certification Authorities", Finish.
+     "Trusted Root Certification Authorities", Finish. Do **not** leave
+     "Automatically select the certificate store" on: it files the CA under
+     Intermediate, Edge lets you click past the warning, but OrcaSlicer's
+     login window stays blank and the server logs `CertificateUnknown`.
+     Simplest is an Administrator PowerShell (change the host):
+     ```powershell
+     Invoke-WebRequest http://orca.lan:8080/ca.crt -OutFile "$env:TEMP\loc-ca.crt"
+     Import-Certificate -FilePath "$env:TEMP\loc-ca.crt" -CertStoreLocation Cert:\LocalMachine\Root
+     ```
+     Then fully quit OrcaSlicer (including `msedgewebview2` processes) before
+     trying again.
    - **Linux (Debian/Ubuntu):** copy it to `/usr/local/share/ca-certificates/LocalOrcaCloud-CA.crt`
      (the extension must be `.crt`) and run `sudo update-ca-certificates`.
    - **Linux (Fedora/RHEL):** `sudo trust anchor --store ca.crt`.
