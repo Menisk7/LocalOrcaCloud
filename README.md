@@ -65,11 +65,14 @@ addresses like `192.168.x.x`) and for the names in `LOC_HOSTNAMES` on the
 server's first start. It can never vouch for other websites.
 
 Download it from `http://SERVER:8080/ca.crt` and check its fingerprint matches
-the one in the server log before installing.
+the one in the server log before installing. The commands below print it on
+their second line (Windows shows it without the colons); only run the rest if
+it matches.
 
 **Windows** — PowerShell **as Administrator**:
 ```powershell
 Invoke-WebRequest http://SERVER:8080/ca.crt -OutFile "$env:TEMP\loc-ca.crt"
+certutil -dump "$env:TEMP\loc-ca.crt" | Select-String "Cert Hash\(sha256\)"
 Import-Certificate -FilePath "$env:TEMP\loc-ca.crt" -CertStoreLocation Cert:\LocalMachine\Root
 ```
 > Don't double-click-install with "Automatically select the store": Windows puts
@@ -78,18 +81,21 @@ Import-Certificate -FilePath "$env:TEMP\loc-ca.crt" -CertStoreLocation Cert:\Loc
 **macOS** — Terminal:
 ```sh
 curl -o /tmp/loc-ca.crt http://SERVER:8080/ca.crt
+openssl x509 -in /tmp/loc-ca.crt -noout -fingerprint -sha256
 sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain /tmp/loc-ca.crt
-sudo cp /etc/ssl/cert.pem /etc/ssl/cert.pem.bak
+sudo cp -n /etc/ssl/cert.pem /etc/ssl/cert.pem.bak
 (echo; cat /tmp/loc-ca.crt) | sudo tee -a /etc/ssl/cert.pem > /dev/null
 ```
-> macOS needs both. The login window uses the keychain (line 2). The rest of
-> OrcaSlicer only reads `/etc/ssl/cert.pem` (lines 3–4), then quit OrcaSlicer
-> with Cmd+Q and start it again. A macOS update can replace that file: if the
-> login window works but you are not signed in afterwards, run lines 3–4 again.
+> macOS needs both places. The login window uses the keychain (the `security`
+> line). The rest of OrcaSlicer only reads `/etc/ssl/cert.pem` (the last two
+> lines). Afterwards quit OrcaSlicer with Cmd+Q and start it again. A macOS
+> update can replace that file: if the login window works but you are not
+> signed in afterwards, run the last two lines again.
 
 **Linux** — Terminal:
 ```sh
 curl -o /tmp/LocalOrcaCloud-CA.crt http://SERVER:8080/ca.crt
+openssl x509 -in /tmp/LocalOrcaCloud-CA.crt -noout -fingerprint -sha256
 # Ubuntu / Debian / Mint:
 sudo cp /tmp/LocalOrcaCloud-CA.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates
 # Fedora / Arch / openSUSE:
@@ -186,7 +192,17 @@ the CA your PCs trust.
 
 - **Login window is blank** → the PC doesn't trust the certificate (step 2), or
   OrcaSlicer was still running. `docker compose logs` shows
-  `TLS handshake failed: ... CertificateUnknown` in that case.
+  `TLS handshake failed: ... UnknownCA` or `CertificateUnknown` with that PC's
+  address in that case.
+- **macOS: the login window works, but you are not signed in afterwards** → the
+  last two lines of the macOS commands in step 2 are missing (or a macOS update
+  undid them). Run them again, quit OrcaSlicer with Cmd+Q and start it.
+- **The log shows `TLS handshake failed: tls handshake eof peer=127.0.0.1` every
+  30 seconds** → that is the container's own health check, not a problem. Only
+  lines with one of your PCs' addresses matter.
+- **OrcaSlicer on Windows closes right after you sign out and sign in again** →
+  a bug in OrcaSlicer itself (seen in 2.5.2), not in the server. Start it again
+  and it works. To avoid it, open the OrcaCloud tab once before signing out.
 - **Login shows the normal orcaslicer.com page** → step 3 didn't apply. Close
   OrcaSlicer fully and run it again; the addresses must have no trailing `/`.
 - **Server won't start: "CA may not sign a certificate for …"** → you added a
@@ -209,6 +225,30 @@ docker compose up -d
 ```
 
 `docker volume ls` shows the volume name if yours is different.
+
+Then on every PC: repeat step 2 (with the Flathub version also the three
+Flathub lines in step 3), start OrcaSlicer and check it syncs. On macOS, run
+this before step 2 so the old CA leaves `/etc/ssl/cert.pem`:
+
+```sh
+sudo cp /etc/ssl/cert.pem.bak /etc/ssl/cert.pem
+```
+
+Once a PC syncs with the new CA, remove the old one from it.
+
+**Windows** — PowerShell **as Administrator** (keeps only the newest):
+```powershell
+$c = Get-ChildItem Cert:\ -Recurse | Where-Object Subject -like '*LocalOrcaCloud Local CA*' | Sort-Object NotBefore
+$c | Where-Object Thumbprint -ne $c[-1].Thumbprint | Remove-Item
+```
+
+**macOS** — the name in brackets is in the old CA's line of `security find-certificate -a -c "LocalOrcaCloud" /Library/Keychains/System.keychain | grep labl`:
+```sh
+sudo security delete-certificate -c "LocalOrcaCloud Local CA (OLD-ID)" /Library/Keychains/System.keychain
+```
+
+**Linux** — nothing to do on Ubuntu / Debian / Mint: step 2 overwrote the old
+file.
 
 ## Automatic image builds (optional)
 
