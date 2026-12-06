@@ -169,7 +169,7 @@ async fn signin(State(state): State<AppState>, req: Request) -> Response {
         return r;
     }
     let now = (state.clock)();
-    let key = format!("{ip}|{}", body.username.to_lowercase());
+    let key = format!("{ip}|{}", body.username.to_ascii_lowercase());
     if state.login_limiter.is_blocked(&key, now) {
         return error(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts");
     }
