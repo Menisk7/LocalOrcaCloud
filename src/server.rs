@@ -12,11 +12,14 @@ use axum::{
     response::IntoResponse,
     routing::get,
 };
-use axum_server::{Handle, tls_rustls::from_tcp_rustls};
+use axum_server::{
+    Handle,
+    tls_rustls::{RustlsConfig, from_tcp_rustls},
+};
 use std::{
     net::{SocketAddr, TcpListener},
     os::unix::fs::DirBuilderExt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -25,6 +28,7 @@ use tower_http::trace::{DefaultOnResponse, TraceLayer};
 use tracing::{Level, info, info_span, warn};
 
 const GRACE: Duration = Duration::from_secs(10);
+const RENEW_CHECK: Duration = Duration::from_secs(24 * 3600);
 
 fn private_dir(p: &Path) -> anyhow::Result<()> {
     std::fs::DirBuilder::new()
@@ -82,6 +86,23 @@ fn ca_router(ca_pem: String, fingerprint: String) -> Router {
                 async move { ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], help) }
             }),
         )
+}
+
+/// Checks the server certificate once a day; a re-issued one (30 days or
+/// less left) is hot-swapped into the listener without a restart.
+async fn renew_daily(dir: PathBuf, hostnames: Vec<String>, cfg: RustlsConfig) {
+    let mut every = tokio::time::interval(RENEW_CHECK);
+    every.tick().await; // the first tick is immediate; startup already ran ensure_certs
+    loop {
+        every.tick().await;
+        let (d, h, c) = (dir.clone(), hostnames.clone(), cfg.clone());
+        match tokio::task::spawn_blocking(move || tls::renew(&d, &h, &c)).await {
+            Ok(Ok(true)) => info!("server certificate renewed and reloaded"),
+            Ok(Ok(false)) => {}
+            Ok(Err(e)) => warn!("server certificate renewal failed: {e:#}"),
+            Err(e) => warn!("server certificate renewal task failed: {e}"),
+        }
+    }
 }
 
 async fn shutdown_signal() {
@@ -151,6 +172,11 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
             info!("HTTPS listening on 0.0.0.0:{port}");
             info!("CA download (plain HTTP) on http://{first}:{ca_port}/ca.crt");
             info!("CA SHA-256 fingerprint: {fp}");
+            tokio::spawn(renew_daily(
+                tls_dir.clone(),
+                cfg.hostnames.clone(),
+                rustls.clone(),
+            ));
             let srv = from_tcp_rustls(main_l, rustls)?
                 .handle(Handle::with_control(ctl.clone()))
                 .serve(app.into_make_service_with_connect_info::<SocketAddr>());
