@@ -6,140 +6,208 @@
 <title>LocalOrcaCloud</title>
 <style>
   :root {
-    --accent: #009688; --accent-soft: #e0f2f1; --bg: #f3f5f4; --card: #ffffff;
-    --text: #1f2a2a; --muted: #66706f; --line: #e2e7e6; --danger: #c62828;
-    --danger-soft: #fdecea; --shadow: 0 1px 3px rgba(0,0,0,.08);
+    --accent: #14a89b; --accent-soft: #e6f6f4; --accent-line: #9fdcd5;
+    --bg: #f5f7f8; --rail: #f9fafb; --card: #ffffff; --text: #16202a; --muted: #6b7682;
+    --line: #e5e9ed; --code: #1f4fd1; --danger: #d64545; --danger-soft: #fdeeee;
+    --t-printer: #14a89b; --t-printer-bg: #e6f6f4; --t-process: #5b6673; --t-process-bg: #eef1f4;
+    --t-filament: #d9822b; --t-filament-bg: #fdf1e5; --shadow: 0 1px 2px rgba(16,24,40,.04);
   }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --accent: #26a69a; --accent-soft: #163633; --bg: #1e1f22; --card: #2a2b2f;
-      --text: #e6e8e8; --muted: #9aa3a2; --line: #3a3c41; --danger: #ef5350;
-      --danger-soft: #3b2224; --shadow: none;
-    }
+  :root[data-theme=dark] {
+    --accent: #2cc3b4; --accent-soft: #143a37; --accent-line: #22766e;
+    --bg: #15181c; --rail: #1a1e23; --card: #1f2429; --text: #e7ebef; --muted: #98a3ae;
+    --line: #2d343c; --code: #8fb3ff; --danger: #ef6b6b; --danger-soft: #3a2224;
+    --t-printer: #2cc3b4; --t-printer-bg: #143a37; --t-process: #b5c0cb; --t-process-bg: #2a3139;
+    --t-filament: #f0a35a; --t-filament-bg: #3b2a1a; --shadow: none;
   }
   * { box-sizing: border-box; }
+  html, body { height: 100%; }
   body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
          background: var(--bg); color: var(--text); }
-  header { display: flex; align-items: center; gap: 16px; padding: 0 24px; height: 56px;
-           background: var(--card); border-bottom: 1px solid var(--line); }
-  .brand { font-weight: 700; font-size: 17px; color: var(--accent); white-space: nowrap; }
-  nav { display: flex; gap: 4px; flex: 1; overflow-x: auto; }
-  nav a { padding: 8px 14px; border-radius: 6px; color: var(--muted); text-decoration: none;
-          font-weight: 500; white-space: nowrap; }
-  nav a:hover { background: var(--bg); color: var(--text); }
-  nav a.on { background: var(--accent-soft); color: var(--accent); }
-  .who { display: flex; align-items: center; gap: 10px; white-space: nowrap; }
-  .avatar { width: 30px; height: 30px; border-radius: 50%; background: var(--accent); color: #fff;
-            display: grid; place-items: center; font-weight: 700; text-transform: uppercase; }
-  main { max-width: 1100px; margin: 0 auto; padding: 24px; }
-  h1 { font-size: 20px; margin: 0 0 4px; }
-  .sub { color: var(--muted); margin: 0 0 20px; }
-  .toolbar { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin-bottom: 16px; }
-  .seg { display: inline-flex; background: var(--card); border: 1px solid var(--line);
-         border-radius: 8px; padding: 3px; }
-  .seg button { border: 0; background: none; color: var(--muted); padding: 6px 12px;
-                border-radius: 6px; cursor: pointer; font: inherit; }
-  .seg button.on { background: var(--accent); color: #fff; }
-  .count { opacity: .75; margin-left: 4px; }
-  input[type=search], input[type=password] { font: inherit; color: var(--text); background: var(--card);
-         border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; min-width: 220px; }
-  input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
-  .list { background: var(--card); border: 1px solid var(--line); border-radius: 10px;
-          box-shadow: var(--shadow); overflow: hidden; }
-  .row { display: grid; grid-template-columns: 1fr 110px 140px; gap: 12px; align-items: center;
-         padding: 12px 16px; border-top: 1px solid var(--line); cursor: pointer; }
-  .row:first-child { border-top: 0; }
-  .row:hover { background: var(--bg); }
-  .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .inh { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .badge { justify-self: start; font-size: 12px; padding: 2px 8px; border-radius: 999px;
-           background: var(--accent-soft); color: var(--accent); font-weight: 600; }
-  .time { color: var(--muted); font-size: 12px; text-align: right; }
-  .empty { background: var(--card); border: 1px dashed var(--line); border-radius: 10px;
-           padding: 48px 24px; text-align: center; color: var(--muted); }
-  .empty b { display: block; color: var(--text); font-size: 16px; margin-bottom: 6px; }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px;
-          padding: 20px; box-shadow: var(--shadow); margin-bottom: 16px; max-width: 560px; }
-  .card h2 { font-size: 15px; margin: 0 0 12px; }
-  .kv { display: grid; grid-template-columns: 140px 1fr; gap: 6px 12px; }
-  .kv div:nth-child(odd) { color: var(--muted); }
-  .btn { font: inherit; border: 1px solid var(--line); background: var(--card); color: var(--text);
-         padding: 8px 14px; border-radius: 8px; cursor: pointer; }
+  button { font: inherit; color: inherit; }
+  .layout { display: flex; min-height: 100vh; }
+  .rail { width: 72px; flex: none; background: var(--rail); border-right: 1px solid var(--line);
+          display: flex; flex-direction: column; align-items: center; padding: 20px 0; gap: 8px;
+          position: sticky; top: 0; height: 100vh; }
+  .avatar { width: 38px; height: 38px; border-radius: 50%; background: var(--accent); color: #fff;
+            display: grid; place-items: center; font-weight: 700; text-transform: uppercase; margin-bottom: 22px; }
+  .ri { width: 46px; height: 46px; border-radius: 12px; display: grid; place-items: center;
+        color: var(--muted); border: 0; background: none; cursor: pointer; text-decoration: none; }
+  .ri:hover { background: var(--bg); color: var(--text); }
+  .ri.on { background: var(--accent-soft); color: var(--accent); }
+  .ri.out { border: 1px solid var(--line); background: var(--card); }
+  .rail .spacer { flex: 1; }
+  svg.i { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8;
+          stroke-linecap: round; stroke-linejoin: round; }
+  .content { flex: 1; min-width: 0; padding: 36px 40px 28px; display: flex; flex-direction: column; }
+  .top { display: flex; align-items: flex-start; gap: 16px; }
+  .top .titles { flex: 1; }
+  h1 { font-size: 30px; line-height: 1.2; margin: 0 0 6px; letter-spacing: -.01em; font-weight: 700; }
+  .sub { color: var(--muted); margin: 0 0 22px; }
+  .iconbtn { width: 36px; height: 36px; border-radius: 10px; border: 0; background: none;
+             color: var(--muted); display: grid; place-items: center; cursor: pointer; }
+  .iconbtn:hover { background: var(--card); color: var(--text); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 16px; box-shadow: var(--shadow); }
+  .btn { border: 1px solid var(--line); background: var(--card); padding: 8px 14px; border-radius: 10px;
+         cursor: pointer; display: inline-flex; align-items: center; gap: 8px; font-weight: 600; font-size: 13px; }
+  .btn:hover { border-color: var(--accent-line); }
   .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .btn.danger { color: var(--danger); border-color: var(--danger); }
-  .btn:disabled { opacity: .5; cursor: default; }
-  .msg { margin-top: 10px; font-size: 13px; }
-  .msg.bad { color: var(--danger); } .msg.ok { color: var(--accent); }
-  .form { display: grid; gap: 10px; }
-  .drawer-bg { position: fixed; inset: 0; background: rgba(0,0,0,.35); display: none; }
-  .drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(560px, 100%);
-            background: var(--card); border-left: 1px solid var(--line); display: flex;
-            flex-direction: column; transform: translateX(100%); transition: transform .18s; }
-  .drawer.open { transform: none; } .drawer-bg.open { display: block; }
-  .drawer-head { padding: 16px 20px; border-bottom: 1px solid var(--line); display: flex;
-                 gap: 12px; align-items: flex-start; }
-  .drawer-head .t { flex: 1; min-width: 0; }
-  .drawer-head .t div:first-child { font-weight: 700; font-size: 16px; word-break: break-word; }
-  .drawer-body { overflow: auto; padding: 8px 20px 20px; flex: 1; }
-  .drawer-foot { padding: 12px 20px; border-top: 1px solid var(--line); display: flex; gap: 8px;
-                 justify-content: flex-end; }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  td { padding: 6px 4px; border-bottom: 1px solid var(--line); vertical-align: top; word-break: break-word; }
-  td:first-child { color: var(--muted); width: 45%; }
-  .x { border: 0; background: none; color: var(--muted); font-size: 20px; cursor: pointer; line-height: 1; }
-  .center { min-height: 70vh; display: grid; place-items: center; text-align: center; }
-  .center .card { margin: 0 auto; }
-  @media (max-width: 640px) {
-    header { padding: 0 12px; } main { padding: 16px; }
-    .row { grid-template-columns: 1fr auto; } .time { display: none; }
-    .who span { display: none; }
+  .btn.danger { color: var(--danger); }
+  .btn.danger:hover { border-color: var(--danger); background: var(--danger-soft); }
+  .badge { font-size: 10.5px; letter-spacing: .06em; font-weight: 700; padding: 3px 9px; border-radius: 999px;
+           text-transform: uppercase; white-space: nowrap; }
+  .t-printer { color: var(--t-printer); background: var(--t-printer-bg); }
+  .t-process { color: var(--t-process); background: var(--t-process-bg); }
+  .t-filament { color: var(--t-filament); background: var(--t-filament-bg); }
+  /* profiles */
+  .split { display: grid; grid-template-columns: minmax(300px, 500px) 1fr; gap: 26px; flex: 1; min-height: 0; }
+  .listcard { display: flex; flex-direction: column; min-height: 520px; }
+  .lhead { display: flex; gap: 8px; padding: 16px; border-bottom: 1px solid var(--line); position: relative; }
+  .search { flex: 1; display: flex; align-items: center; gap: 8px; border: 1px solid var(--line);
+            border-radius: 10px; padding: 0 12px; background: var(--card); }
+  .search input { flex: 1; border: 0; outline: 0; background: none; color: var(--text); font: inherit; padding: 9px 0; }
+  .search:focus-within { border-color: var(--accent); }
+  .sq { width: 40px; border: 1px solid var(--line); border-radius: 10px; background: var(--card);
+        display: grid; place-items: center; cursor: pointer; color: var(--muted); }
+  .sq.on { color: var(--accent); border-color: var(--accent-line); background: var(--accent-soft); }
+  .menu { position: absolute; top: 60px; right: 16px; z-index: 5; padding: 6px; min-width: 170px; display: none; }
+  .menu.open { display: block; }
+  .menu button { display: flex; justify-content: space-between; width: 100%; border: 0; background: none;
+                 padding: 8px 10px; border-radius: 8px; cursor: pointer; text-align: left; }
+  .menu button:hover { background: var(--bg); }
+  .menu button.on { color: var(--accent); font-weight: 600; }
+  .items { flex: 1; overflow: auto; padding: 12px 16px; display: flex; flex-direction: column; gap: 10px; }
+  .item { display: flex; align-items: center; gap: 14px; padding: 14px; border: 1px solid var(--line);
+          border-radius: 12px; cursor: pointer; background: var(--card); }
+  .item:hover { border-color: var(--accent-line); }
+  .item.on { border-color: var(--accent-line); background: var(--accent-soft); }
+  .tile { width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center; flex: none; }
+  .item .nm { flex: 1; min-width: 0; }
+  .item .nm div:first-child { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .item .nm div:last-child, .meta { color: var(--muted); font-size: 12.5px; }
+  .lfoot { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px;
+           border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; }
+  .detail { padding: 22px; display: flex; flex-direction: column; min-width: 0; min-height: 520px; }
+  .dhead { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .dhead h2 { margin: 0; font-size: 19px; }
+  .dhead .grow { flex: 1; }
+  .meta { display: flex; gap: 18px; flex-wrap: wrap; margin: 12px 0 18px; padding-bottom: 16px; border-bottom: 1px solid var(--line); }
+  .label { font-size: 11px; letter-spacing: .12em; font-weight: 700; color: var(--muted); margin-bottom: 8px; }
+  .code { flex: 1; overflow: auto; border: 1px solid var(--line); border-radius: 10px; padding: 8px 0;
+          font: 12.5px/1.45 ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace; counter-reset: ln; }
+  .code div { display: flex; white-space: pre-wrap; word-break: break-word; padding-right: 12px; }
+  .code div::before { counter-increment: ln; content: counter(ln); flex: none; width: 46px; padding-right: 14px;
+                      text-align: right; color: var(--muted); user-select: none; }
+  .code .k { color: var(--text); } .code .s { color: var(--code); }
+  .placeholder { flex: 1; display: grid; place-items: center; color: var(--muted); text-align: center; padding: 40px; }
+  /* tabs + empty */
+  .tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--line); margin: -6px 0 18px; }
+  .tab { padding: 10px 2px; margin-right: 26px; color: var(--muted); border: 0; background: none;
+         border-bottom: 2px solid transparent; cursor: pointer; display: flex; gap: 8px; align-items: center; }
+  .tab.on { color: var(--text); border-bottom-color: var(--accent); }
+  .pill { font-size: 11.5px; padding: 1px 8px; border-radius: 999px; background: var(--t-process-bg); color: var(--muted); }
+  .tab.on .pill { background: var(--accent-soft); color: var(--accent); }
+  .toolbar { padding: 14px; display: flex; gap: 10px; margin-bottom: 22px; }
+  .toolbar .search { background: var(--bg); border-color: transparent; }
+  .empty { padding: 56px 24px; text-align: center; color: var(--muted); border-style: dashed; }
+  .empty b { display: block; color: var(--text); font-size: 16px; margin-bottom: 6px; }
+  /* settings */
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; align-items: start; }
+  .sect { padding: 22px; margin-bottom: 20px; }
+  .srow { display: flex; align-items: center; gap: 16px; padding: 14px 0; border-top: 1px solid var(--line); }
+  .srow:first-of-type { border-top: 0; padding-top: 4px; }
+  .srow .tx { flex: 1; } .srow .tx div:first-child { font-weight: 600; } .srow .tx div:last-child { color: var(--muted); font-size: 13px; }
+  .segs { display: inline-flex; background: var(--bg); border-radius: 10px; padding: 3px; }
+  .segs button { border: 0; background: none; padding: 6px 12px; border-radius: 8px; cursor: pointer; color: var(--muted); }
+  .segs button.on { background: var(--card); color: var(--text); box-shadow: var(--shadow); }
+  .form { display: grid; gap: 10px; margin-top: 12px; }
+  .form input { font: inherit; color: var(--text); background: var(--card); border: 1px solid var(--line);
+                border-radius: 10px; padding: 9px 12px; }
+  .form input:focus { outline: 0; border-color: var(--accent); }
+  .msg { font-size: 13px; } .msg.bad { color: var(--danger); } .msg.ok { color: var(--accent); }
+  .danger-zone { border-color: #f3c7c7; background: var(--danger-soft); }
+  .center { min-height: 100vh; display: grid; place-items: center; text-align: center; padding: 24px; }
+  .center .card { padding: 32px 36px; max-width: 420px; }
+  .brand { color: var(--accent); font-weight: 700; font-size: 20px; margin-bottom: 8px; }
+  .toast { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); background: var(--text);
+           color: var(--card); padding: 9px 16px; border-radius: 10px; font-size: 13px; opacity: 0; transition: opacity .2s; }
+  .toast.show { opacity: 1; }
+  @media (max-width: 900px) {
+    .split, .grid2 { grid-template-columns: 1fr; } .content { padding: 24px 18px; }
+    .detail, .listcard { min-height: 0; } h1 { font-size: 24px; }
   }
 </style>
 </head>
 <body>
 <div id="root"></div>
+<div class="toast" id="toast"></div>
 <script>
 (() => {
   const root = document.getElementById("root");
   const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-  const H = {"x-loc-web": "1"};
   const api = (path, opts = {}) => fetch(path, {credentials: "same-origin", ...opts,
-    headers: {...H, ...(opts.body ? {"content-type": "application/json"} : {}), ...(opts.headers || {})}});
+    headers: {"x-loc-web": "1", ...(opts.body ? {"content-type": "application/json"} : {}), ...(opts.headers || {})}});
   const safeNext = n => (n && n.startsWith("/") && !n.startsWith("//") && !n.startsWith("/auth/")) ? n : "/app/profiles";
-  const TYPES = {filament: "Filament", print: "Process", printer: "Printer", machine: "Printer"};
-  const typeLabel = t => TYPES[t] || (t ? t[0].toUpperCase() + t.slice(1) : "Other");
-  const ago = s => {
-    const d = Math.max(0, Date.now() / 1000 - s);
-    if (d < 60) return "just now";
-    if (d < 3600) return Math.floor(d / 60) + " min ago";
-    if (d < 86400) return Math.floor(d / 3600) + " h ago";
-    if (d < 86400 * 30) return Math.floor(d / 86400) + " d ago";
-    return new Date(s * 1000).toLocaleDateString();
+  const store = {get: k => { try { return localStorage.getItem(k); } catch { return null; } },
+                 set: (k, v) => { try { localStorage.setItem(k, v); } catch {} }};
+
+  // ---- theme ----
+  function applyTheme() {
+    const t = store.get("loc_theme") || "system";
+    const dark = t === "dark" || (t === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+  }
+  applyTheme();
+  matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", applyTheme);
+
+  // ---- icons ----
+  const P = {
+    profiles: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h6"/>',
+    bundles: '<rect x="3" y="8" width="18" height="13" rx="2"/><path d="M12 8v13M3 12h18M7.5 8a2.5 2.5 0 1 1 4.5-1.5V8M16.5 8A2.5 2.5 0 1 0 12 6.5"/>',
+    plugins: '<path d="M10 3a2 2 0 0 1 4 0v2h3a2 2 0 0 1 2 2v3h-2a2 2 0 0 0 0 4h2v3a2 2 0 0 1-2 2h-3v-2a2 2 0 0 0-4 0v2H7a2 2 0 0 1-2-2v-3h2a2 2 0 0 0 0-4H5V7a2 2 0 0 1 2-2h3z"/>',
+    printers: '<path d="M7 9V3h10v6"/><rect x="3" y="9" width="18" height="8" rx="2"/><path d="M7 14h10v7H7z"/>',
+    settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
+    signout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/>',
+    refresh: '<path d="M21 12a9 9 0 0 1-15.5 6.2L3 16M3 12a9 9 0 0 1 15.5-6.2L21 8M21 3v5h-5M3 21v-5h5"/>',
+    search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
+    filter: '<path d="M4 6h16M7 12h10M10 18h4"/>',
+    sort: '<path d="M7 4v16M3 8l4-4 4 4M17 20V4M13 16l4 4 4-4"/>',
+    copy: '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>',
+    download: '<path d="M12 3v12M7 10l5 5 5-5M5 21h14"/>',
+    trash: '<path d="M3 6h18M8 6V4h8v2M6 6l1 15h10l1-15"/>',
+    printer_t: '<rect x="4" y="4" width="16" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>',
+    process_t: '<path d="M4 7h16M4 12h10M4 17h13"/>',
+    filament_t: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/>',
   };
+  const icon = n => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${P[n]}</svg>`;
+
+  // ---- profile helpers ----
+  const KIND = {printer: "printer", machine: "printer", filament: "filament", print: "process", process: "process"};
+  const kindOf = t => KIND[t] || "process";
+  const LABEL = {printer: "Printer", filament: "Filament", process: "Process"};
+  const fmt = s => new Date(s * 1000).toLocaleString();
+  const toast = t => { const e = document.getElementById("toast"); e.textContent = t; e.classList.add("show"); setTimeout(() => e.classList.remove("show"), 1800); };
 
   function center(title, text, buttons = "") {
-    root.innerHTML = `<div class="center"><div class="card" style="text-align:center">
-      <div class="brand" style="font-size:20px;margin-bottom:10px">LocalOrcaCloud</div>
-      ${title ? `<h2>${esc(title)}</h2>` : ""}<p class="sub" style="margin:0">${esc(text)}</p>
-      ${buttons ? `<div style="margin-top:16px">${buttons}</div>` : ""}</div></div>`;
+    root.innerHTML = `<div class="center"><div class="card"><div class="brand">LocalOrcaCloud</div>
+      ${title ? `<h2 style="margin:0 0 6px">${esc(title)}</h2>` : ""}<p class="sub" style="margin:0">${esc(text)}</p>
+      ${buttons ? `<div style="margin-top:18px">${buttons}</div>` : ""}</div></div>`;
   }
 
-  // ---- Handoff (guide: Start URL -> request_web_session -> Complete URL) ----
+  // ---- handoff: Start URL -> request_web_session -> Complete URL ----
   function requestSession() {
     const state = crypto.getRandomValues(new Uint8Array(16)).reduce((s, b) => s + b.toString(16).padStart(2, "0"), "");
     sessionStorage.setItem("loc_state", state);
-    if (!window.wx || !window.wx.postMessage) {
-      center("", "Open this page from OrcaSlicer's OrcaCloud tab.");
-      return;
-    }
+    if (!window.wx || !window.wx.postMessage) { center("", "Open this page from OrcaSlicer's OrcaCloud tab."); return; }
     center("", "Signing you in…", `<button class="btn" id="retry">Try again</button>`);
     document.getElementById("retry").onclick = requestSession;
     window.wx.postMessage(JSON.stringify({command: "request_web_session", data: {state}}));
   }
-
+  function expired() {
+    center("Sign-in link expired", "Please try again.", `<button class="btn primary" id="retry">Try again</button>`);
+    document.getElementById("retry").onclick = requestSession;
+  }
   async function handoff() {
-    const q = new URLSearchParams(location.search);
-    const h = new URLSearchParams(location.hash.slice(1));
+    const q = new URLSearchParams(location.search), h = new URLSearchParams(location.hash.slice(1));
     if (q.get("signout")) {
       await api("/web/api/signout", {method: "POST"}).catch(() => {});
       sessionStorage.clear();
@@ -149,17 +217,11 @@
     if (h.get("token_hash")) {
       const token = h.get("token_hash"), state = h.get("state");
       history.replaceState(null, "", "/auth/handoff");
-      if (!state || state !== sessionStorage.getItem("loc_state")) {
-        center("Sign-in link expired", "Please try again.", `<button class="btn primary" id="retry">Try again</button>`);
-        document.getElementById("retry").onclick = requestSession;
-        return;
-      }
+      if (!state || state !== sessionStorage.getItem("loc_state")) return expired();
       sessionStorage.removeItem("loc_state");
       const r = await api("/web/api/session", {method: "POST", body: JSON.stringify({token_hash: token})});
-      if (r.ok) { location.replace(safeNext(sessionStorage.getItem("loc_next"))); return; }
-      center("Sign-in link expired", "Please try again.", `<button class="btn primary" id="retry">Try again</button>`);
-      document.getElementById("retry").onclick = requestSession;
-      return;
+      if (r.ok) return location.replace(safeNext(sessionStorage.getItem("loc_next")));
+      return expired();
     }
     const next = safeNext(q.get("next"));
     sessionStorage.setItem("loc_next", next);
@@ -167,30 +229,38 @@
     const r = await api("/web/api/me");
     if (r.ok) {
       const me = await r.json();
-      if (!wanted || wanted === me.id) { location.replace(next); return; }
-      await api("/web/api/signout", {method: "POST"});   // desktop switched account
+      if (!wanted || wanted === me.id) return location.replace(next);
+      await api("/web/api/signout", {method: "POST"});
     }
     requestSession();
   }
 
-  // ---- App ----
-  let me = null, profiles = [], filter = "all", search = "";
+  // ---- app ----
+  let me = null, profiles = [], selected = null, detail = null;
+  let search = "", typeFilter = "all", sortBy = "updated";
 
   function shell(active, body) {
-    const tabs = [["profiles", "Profiles"], ["bundles", "Bundles"], ["plugins", "Plugins"],
-                  ["printers", "Printers"], ["account", "Account"]];
-    root.innerHTML = `<header><div class="brand">LocalOrcaCloud</div><nav>${
-      tabs.map(([k, l]) => `<a href="/app/${k}" data-nav class="${k === active ? "on" : ""}">${l}</a>`).join("")
-    }</nav><div class="who"><span>${esc(me.display_name)}</span><div class="avatar">${esc((me.display_name || "?")[0])}</div></div></header>
-    <main>${body}</main>
-    <div class="drawer-bg" id="dbg"></div><aside class="drawer" id="drawer"></aside>`;
+    const ri = (k, title) => `<a class="ri ${active === k ? "on" : ""}" href="/app/${k}" data-nav title="${title}">${icon(k)}</a>`;
+    root.innerHTML = `<div class="layout"><nav class="rail">
+        <div class="avatar" title="${esc(me.display_name)}">${esc((me.display_name || "?")[0])}</div>
+        ${ri("profiles", "Profiles")}${ri("bundles", "Bundles")}${ri("plugins", "Plugins")}${ri("printers", "Printers")}
+        <div class="spacer"></div>${ri("settings", "Settings")}
+        <button class="ri out" id="signout" title="Sign out of this panel">${icon("signout")}</button>
+      </nav><div class="content">${body}</div></div>`;
     root.querySelectorAll("[data-nav]").forEach(a => a.onclick = e => {
       e.preventDefault(); history.pushState(null, "", a.getAttribute("href")); route();
     });
-    document.getElementById("dbg").onclick = closeDrawer;
+    document.getElementById("signout").onclick = signOut;
+    root.querySelector("[data-refresh]")?.addEventListener("click", async () => { await loadProfiles(); route(); toast("Refreshed"); });
   }
+  const header = (title, sub) => `<div class="top"><div class="titles"><h1>${esc(title)}</h1><p class="sub">${esc(sub)}</p></div>
+    <button class="iconbtn" data-refresh title="Refresh">${icon("refresh")}</button></div>`;
 
-  function emptyState(title, text) { return `<div class="empty"><b>${esc(title)}</b>${esc(text)}</div>`; }
+  async function signOut() {
+    await api("/web/api/signout", {method: "POST"});
+    center("Signed out", "Open the OrcaCloud tab again to sign back in.");
+  }
+  function toHandoff() { location.replace("/auth/handoff?next=" + encodeURIComponent(location.pathname + location.search)); }
 
   async function loadProfiles() {
     const r = await api("/web/api/profiles");
@@ -198,76 +268,130 @@
     profiles = r.ok ? (await r.json()).data : [];
   }
 
+  function visible() {
+    const s = search.toLowerCase();
+    return profiles
+      .filter(p => (typeFilter === "all" || kindOf(p.type) === typeFilter) &&
+                   (!s || p.name.toLowerCase().includes(s) || (p.inherits || "").toLowerCase().includes(s)))
+      .sort((a, b) => sortBy === "name" ? a.name.localeCompare(b.name) : b.updated_time - a.updated_time);
+  }
+
+  function jsonLines(obj) {
+    return JSON.stringify(obj, null, 2).split("\n").map(line => {
+      const m = line.match(/^(\s*)("(?:[^"\\]|\\.)*")(: )?(.*)$/);
+      if (!m) return `<div>${esc(line)}</div>`;
+      const [, ind, a, colon, rest] = m;
+      return colon
+        ? `<div>${esc(ind)}<span class="k">${esc(a)}</span>: <span class="s">${esc(rest)}</span></div>`
+        : `<div>${esc(ind)}<span class="s">${esc(a + rest)}</span></div>`;
+    }).join("");
+  }
+
+  function detailHtml() {
+    if (!selected) return `<div class="placeholder">${profiles.length ? "Select a profile to see its settings." : "No profiles yet. Save a user preset in OrcaSlicer and it appears here."}</div>`;
+    if (!detail) return `<div class="placeholder">Loading…</div>`;
+    const c = detail.content || {}, k = kindOf(c.type);
+    return `<div class="dhead"><h2>${esc(detail.name)}</h2><span class="badge t-${k}">${LABEL[k]}</span><div class="grow"></div>
+        <button class="btn" id="copy">${icon("copy")}Copy raw JSON</button>
+        <button class="btn" id="dl">${icon("download")}Download</button>
+        <button class="btn danger" id="del">${icon("trash")}Delete</button></div>
+      <div class="meta"><span>Updated ${esc(fmt(detail.updated_time))}</span>${c.version ? `<span>Version ${esc(c.version)}</span>` : ""}${c.inherits ? `<span>Inherits ${esc(c.inherits)}</span>` : ""}</div>
+      <div class="label">PROFILE JSON</div><div class="code">${jsonLines(c)}</div>`;
+  }
+
   function renderProfiles() {
-    const counts = {all: profiles.length};
-    for (const p of profiles) { const k = typeLabel(p.type); counts[k] = (counts[k] || 0) + 1; }
-    const kinds = ["Filament", "Process", "Printer"].concat(Object.keys(counts).filter(k => !["all", "Filament", "Process", "Printer"].includes(k)));
-    const list = profiles.filter(p => (filter === "all" || typeLabel(p.type) === filter) &&
-      (!search || p.name.toLowerCase().includes(search) || (p.inherits || "").toLowerCase().includes(search)));
-    shell("profiles", `<h1>My profiles</h1><p class="sub">Presets synced from OrcaSlicer. Changes here reach your PCs the next time OrcaSlicer syncs.</p>
-      <div class="toolbar"><div class="seg">${
-        [["all", "All"]].concat(kinds.map(k => [k, k])).map(([k, l]) =>
-          `<button data-f="${esc(k)}" class="${filter === k ? "on" : ""}">${esc(l)}<span class="count">${counts[k] || 0}</span></button>`).join("")
-      }</div><input type="search" id="q" placeholder="Search profiles" value="${esc(search)}"></div>
-      ${list.length ? `<div class="list">${list.map(p => `<div class="row" data-id="${esc(p.id)}">
-          <div style="min-width:0"><div class="name">${esc(p.name)}</div>${p.inherits ? `<div class="inh">Based on ${esc(p.inherits)}</div>` : ""}</div>
-          <span class="badge">${esc(typeLabel(p.type))}</span><div class="time">${esc(ago(p.updated_time))}</div></div>`).join("")}</div>`
-        : emptyState(profiles.length ? "No matching profiles" : "No profiles yet",
-                     profiles.length ? "Try another filter or search." : "Save a user preset in OrcaSlicer and it will appear here.")}`);
-    root.querySelectorAll("[data-f]").forEach(b => b.onclick = () => { filter = b.dataset.f; renderProfiles(); });
+    const list = visible();
+    const items = list.map(p => {
+      const k = kindOf(p.type);
+      return `<div class="item ${p.id === selected ? "on" : ""}" data-id="${esc(p.id)}">
+        <div class="tile t-${k}">${icon(k + "_t")}</div>
+        <div class="nm"><div>${esc(p.name)}</div><div>Updated ${esc(fmt(p.updated_time))}</div></div>
+        <span class="badge t-${k}">${LABEL[k]}</span></div>`;
+    }).join("");
+    const opt = (v, l) => `<button data-type="${v}" class="${typeFilter === v ? "on" : ""}">${l}<span>${v === "all" ? profiles.length : profiles.filter(p => kindOf(p.type) === v).length}</span></button>`;
+    shell("profiles", header("Your profiles", "Manage and refine your 3D printing profiles.") + `
+      <div class="split"><div class="card listcard">
+        <div class="lhead"><label class="search">${icon("search")}<input id="q" placeholder="Search profiles" value="${esc(search)}"></label>
+          <button class="sq ${typeFilter !== "all" ? "on" : ""}" id="fbtn" title="Filter">${icon("filter")}</button>
+          <button class="sq ${sortBy === "name" ? "on" : ""}" id="sbtn" title="${sortBy === "name" ? "Sorted by name" : "Sorted by last update"}">${icon("sort")}</button>
+          <div class="card menu" id="fmenu">${opt("all", "All")}${opt("printer", "Printer")}${opt("process", "Process")}${opt("filament", "Filament")}</div></div>
+        <div class="items">${items || `<div class="placeholder">${profiles.length ? "No matching profiles." : "No profiles yet."}</div>`}</div>
+        <div class="lfoot"><span>${sortBy === "name" ? "Sorted by name" : "Newest first"}</span><span>${list.length} profile${list.length === 1 ? "" : "s"}</span></div>
+      </div><div class="card detail" id="detail">${detailHtml()}</div></div>`);
     const q = document.getElementById("q");
-    q.oninput = () => { search = q.value.trim().toLowerCase(); renderProfiles(); const n = document.getElementById("q"); n.focus(); n.setSelectionRange(n.value.length, n.value.length); };
-    root.querySelectorAll(".row").forEach(r => r.onclick = () => openProfile(r.dataset.id));
+    q.oninput = () => { search = q.value; renderProfiles(); const n = document.getElementById("q"); n.focus(); n.setSelectionRange(n.value.length, n.value.length); };
+    document.getElementById("fbtn").onclick = e => { e.stopPropagation(); document.getElementById("fmenu").classList.toggle("open"); };
+    document.getElementById("sbtn").onclick = () => { sortBy = sortBy === "name" ? "updated" : "name"; renderProfiles(); };
+    root.querySelectorAll("[data-type]").forEach(b => b.onclick = () => { typeFilter = b.dataset.type; renderProfiles(); });
+    root.querySelectorAll(".item").forEach(el => el.onclick = () => select(el.dataset.id));
+    bindDetail();
   }
 
-  function closeDrawer() {
-    document.getElementById("drawer")?.classList.remove("open");
-    document.getElementById("dbg")?.classList.remove("open");
-  }
-
-  async function openProfile(id) {
-    const d = document.getElementById("drawer");
-    d.innerHTML = `<div class="drawer-body"><p class="sub">Loading…</p></div>`;
-    d.classList.add("open"); document.getElementById("dbg").classList.add("open");
+  async function select(id) {
+    selected = id; detail = null; renderProfiles();
     const r = await api("/web/api/profiles/" + encodeURIComponent(id));
     if (r.status === 401) return toHandoff();
-    if (!r.ok) { d.innerHTML = `<div class="drawer-body"><p class="sub">This profile no longer exists.</p></div>`; return; }
-    const p = await r.json();
-    const entries = Object.entries(p.content || {}).sort(([a], [b]) => a.localeCompare(b));
-    const show = v => typeof v === "string" ? v : JSON.stringify(v);
-    d.innerHTML = `<div class="drawer-head"><div class="t"><div>${esc(p.name)}</div>
-        <div class="inh">${esc(typeLabel(p.content?.type))} · updated ${esc(ago(p.updated_time))}${p.content?.inherits ? " · based on " + esc(p.content.inherits) : ""}</div></div>
-        <button class="x" id="close" aria-label="Close">×</button></div>
-      <div class="drawer-body"><table>${entries.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(show(v))}</td></tr>`).join("")}</table></div>
-      <div class="drawer-foot"><button class="btn" id="dl">Download JSON</button><button class="btn danger" id="del">Delete</button></div>`;
-    document.getElementById("close").onclick = closeDrawer;
+    if (!r.ok) { await loadProfiles(); selected = null; return renderProfiles(); }
+    detail = await r.json();
+    if (selected === id) { document.getElementById("detail").innerHTML = detailHtml(); bindDetail(); }
+  }
+
+  function bindDetail() {
+    if (!detail) return;
+    const raw = JSON.stringify(detail.content, null, 2);
+    document.getElementById("copy").onclick = async () => {
+      try { await navigator.clipboard.writeText(raw); toast("Copied"); }
+      catch { const t = document.createElement("textarea"); t.value = raw; document.body.append(t); t.select(); document.execCommand("copy"); t.remove(); toast("Copied"); }
+    };
     document.getElementById("dl").onclick = () => {
       const a = document.createElement("a");
-      a.href = URL.createObjectURL(new Blob([JSON.stringify(p.content, null, 2)], {type: "application/json"}));
-      a.download = p.name.replace(/[\\/:*?"<>|]/g, "_") + ".json"; a.click();
+      a.href = URL.createObjectURL(new Blob([raw], {type: "application/json"}));
+      a.download = detail.name.replace(/[\\/:*?"<>|]/g, "_") + ".json"; a.click();
     };
     document.getElementById("del").onclick = async () => {
-      if (!confirm(`Delete "${p.name}"? It will also be removed from every PC on its next sync.`)) return;
-      const r2 = await api("/web/api/profiles/" + encodeURIComponent(id), {method: "DELETE"});
-      if (r2.ok || r2.status === 404) { closeDrawer(); await loadProfiles(); renderProfiles(); }
-      else alert("Could not delete the profile.");
+      if (!confirm(`Delete "${detail.name}"? It is also removed from every PC on its next sync.`)) return;
+      const r = await api("/web/api/profiles/" + encodeURIComponent(detail.id), {method: "DELETE"});
+      if (!(r.ok || r.status === 404)) return toast("Could not delete the profile");
+      selected = null; detail = null; await loadProfiles(); renderProfiles(); toast("Profile deleted");
     };
   }
 
-  function renderAccount() {
-    shell("account", `<h1>Account</h1><p class="sub">Your LocalOrcaCloud account on this server.</p>
-      <div class="card"><h2>Profile</h2><div class="kv">
-        <div>Display name</div><div>${esc(me.display_name)}</div>
-        <div>Username</div><div>${esc(me.username)}</div>
-        <div>Synced profiles</div><div>${profiles.length}</div></div></div>
-      <div class="card"><h2>Change password</h2><form class="form" id="pw">
-        <input type="password" id="cur" placeholder="Current password" autocomplete="current-password" required>
-        <input type="password" id="new1" placeholder="New password (10+ characters)" autocomplete="new-password" required>
-        <input type="password" id="new2" placeholder="Repeat new password" autocomplete="new-password" required>
-        <div><button class="btn primary" type="submit">Change password</button></div>
-        <div class="msg" id="pwmsg"></div></form></div>
-      <div class="card"><h2>Sign out</h2><p class="sub" style="margin:0 0 12px">Signs this panel out. To sign OrcaSlicer itself out, use the account menu at the top left.</p>
-        <button class="btn" id="so">Sign out of this panel</button></div>`);
+  function tabsPage(active, title, sub, tabs, emptyTitle, emptyText) {
+    shell(active, header(title, sub) + `<div class="tabs">${tabs.map((t, i) =>
+        `<button class="tab ${i === tabs.length - 1 ? "on" : ""}">${t}<span class="pill">0</span></button>`).join("")}</div>
+      <div class="card toolbar"><label class="search">${icon("search")}<input placeholder="Search…" disabled></label></div>
+      <div class="card empty"><b>${esc(emptyTitle)}</b>${esc(emptyText)}</div>`);
+    root.querySelectorAll(".tab").forEach(b => b.onclick = () => {
+      root.querySelectorAll(".tab").forEach(x => x.classList.remove("on")); b.classList.add("on");
+    });
+  }
+
+  function renderSettings() {
+    const theme = store.get("loc_theme") || "system";
+    shell("settings", `<div class="top"><div class="titles"><h1 style="font-size:24px">User settings</h1>
+      <p class="sub">Update your profile, preferences, and security details.</p></div></div>
+      <div class="grid2"><div>
+        <div class="card sect"><div class="label">PROFILE</div>
+          <div class="srow"><div class="avatar" style="margin:0">${esc((me.display_name || "?")[0])}</div>
+            <div class="tx"><div>${esc(me.display_name)}</div><div>@${esc(me.username)}</div></div></div>
+          <div class="srow"><div class="tx"><div>Synced profiles</div><div>Presets stored on this LocalOrcaCloud server</div></div><b>${profiles.length}</b></div></div>
+        <div class="card sect"><div class="label">PREFERENCES</div>
+          <div class="srow"><div class="tx"><div>Appearance</div><div>Light, dark, or match your system.</div></div>
+            <div class="segs">${["light", "dark", "system"].map(t => `<button data-theme="${t}" class="${theme === t ? "on" : ""}">${t[0].toUpperCase() + t.slice(1)}</button>`).join("")}</div></div></div>
+      </div><div>
+        <div class="card sect"><div class="label">SECURITY</div>
+          <div class="srow"><div class="tx"><div>Password</div><div>Change the password you sign in with from OrcaSlicer.</div></div></div>
+          <form class="form" id="pw">
+            <input type="password" id="cur" placeholder="Current password" autocomplete="current-password" required>
+            <input type="password" id="new1" placeholder="New password (10+ characters)" autocomplete="new-password" required>
+            <input type="password" id="new2" placeholder="Repeat new password" autocomplete="new-password" required>
+            <div><button class="btn primary" type="submit">Change password</button></div><div class="msg" id="pwmsg"></div></form></div>
+        <div class="card sect"><div class="label">SESSION</div>
+          <div class="srow"><div class="tx"><div>Sign out</div><div>End this panel's session. To sign OrcaSlicer out, use its account menu.</div></div>
+            <button class="btn" id="so2">Sign out</button></div></div>
+      </div></div>`);
+    root.querySelectorAll("[data-theme]").forEach(b => b.onclick = () => { store.set("loc_theme", b.dataset.theme); applyTheme(); renderSettings(); });
+    document.getElementById("so2").onclick = signOut;
     document.getElementById("pw").onsubmit = async e => {
       e.preventDefault();
       const m = document.getElementById("pwmsg"), n1 = document.getElementById("new1").value;
@@ -279,29 +403,22 @@
         : why === "weak_password" ? "The new password needs at least 10 characters." : "Could not change the password.";
       if (r.ok) e.target.reset();
     };
-    document.getElementById("so").onclick = async () => {
-      await api("/web/api/signout", {method: "POST"});
-      center("Signed out", "Open the OrcaCloud tab again to sign back in.");
-    };
   }
 
-  function toHandoff() {
-    location.replace("/auth/handoff?next=" + encodeURIComponent(location.pathname + location.search));
-  }
-
-  async function route() {
-    closeDrawer();
+  function route() {
     const seg = location.pathname.split("/")[2] || "profiles";
     if (seg === "profiles") return renderProfiles();
-    if (seg === "account") return renderAccount();
-    if (seg === "bundles") return shell("bundles", `<h1>Bundles</h1><p class="sub">Preset bundles you subscribe to.</p>` +
-      emptyState("No bundles", "LocalOrcaCloud doesn't host shared preset bundles. Import bundles in OrcaSlicer with File → Import."));
-    if (seg === "plugins") return shell("plugins", `<h1>Plugins</h1><p class="sub">Plugins from the plugin hub.</p>` +
-      emptyState("No plugins", "LocalOrcaCloud doesn't host a plugin hub. Plugins installed locally in OrcaSlicer keep working."));
-    if (seg === "printers") return shell("printers", `<h1>Printers</h1><p class="sub">Printers linked to your account.</p>` +
-      emptyState("No cloud printers", "Connect printers in OrcaSlicer's Device tab; they work without the cloud."));
-    history.replaceState(null, "", "/app/profiles"); return renderProfiles();
+    if (seg === "settings" || seg === "account") return renderSettings();
+    if (seg === "bundles") return tabsPage("bundles", "Bundles", "Share, discover and subscribe to preset bundles.",
+      ["Shared", "Subscribed", "Explore"], "No bundles here", "LocalOrcaCloud doesn't host shared bundles. Import bundles in OrcaSlicer with File → Import.");
+    if (seg === "plugins") return tabsPage("plugins", "Plugins", "Share, discover and subscribe to plugins.",
+      ["Shared", "Subscribed", "Plugin Hub"], "No plugins here", "LocalOrcaCloud doesn't host a plugin hub. Plugins installed in OrcaSlicer keep working.");
+    if (seg === "printers") return tabsPage("printers", "Printers", "Printers linked to your account.",
+      ["My printers"], "No cloud printers", "Connect printers in OrcaSlicer's Device tab; they work without the cloud.");
+    history.replaceState(null, "", "/app/profiles"); renderProfiles();
   }
+
+  document.addEventListener("click", () => document.getElementById("fmenu")?.classList.remove("open"));
 
   async function app() {
     const r = await api("/web/api/me");
@@ -309,8 +426,10 @@
     if (!r.ok) return center("", "The server could not be reached. Please try again.");
     me = await r.json();
     await loadProfiles();
+    if (profiles.length && location.pathname.startsWith("/app/profiles")) { selected = profiles[0].id; }
     window.onpopstate = route;
     route();
+    if (selected) select(selected);
   }
 
   if (location.pathname === "/auth/handoff") handoff();
