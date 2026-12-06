@@ -42,10 +42,17 @@ fn internal(e: rusqlite::Error) -> CodeError {
     CodeError::Internal
 }
 
+/// Whether two-step verification is on for the account: its setup was
+/// confirmed. Everything that asks this question reads `confirmed`.
 pub fn is_enabled(db: &Db, user_id: &str) -> rusqlite::Result<bool> {
-    Ok(enabled_at(db, user_id)?.is_some())
+    lock(db).query_row(
+        "SELECT EXISTS(SELECT 1 FROM user_totp WHERE user_id = ?1 AND confirmed = 1)",
+        [user_id],
+        |r| r.get(0),
+    )
 }
 
+/// When two-step verification was turned on, if it is on.
 pub fn enabled_at(db: &Db, user_id: &str) -> rusqlite::Result<Option<i64>> {
     let conn = lock(db);
     let at: Option<Option<i64>> = conn
@@ -69,30 +76,34 @@ pub fn begin_setup(
 ) -> Result<Setup, CodeError> {
     let secret = totp::new_secret();
     let sealed = totp::seal(key, user_id, &secret);
-    let mut conn = lock(db);
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(internal)?;
-    let active: bool = tx
-        .query_row(
-            "SELECT 1 FROM user_totp WHERE user_id = ?1 AND confirmed = 1",
-            [user_id],
-            |_| Ok(true),
+    {
+        let mut conn = lock(db);
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(internal)?;
+        let active: bool = tx
+            .query_row(
+                "SELECT 1 FROM user_totp WHERE user_id = ?1 AND confirmed = 1",
+                [user_id],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(internal)?
+            .unwrap_or(false);
+        if active {
+            return Err(CodeError::AlreadyEnabled);
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO user_totp(user_id, secret_enc, confirmed, last_step, failures,
+                                              locked_until, created_at, enabled_at)
+             VALUES (?1, ?2, 0, 0, 0, 0, ?3, NULL)",
+            params![user_id, sealed, now_ms],
         )
-        .optional()
-        .map_err(internal)?
-        .unwrap_or(false);
-    if active {
-        return Err(CodeError::AlreadyEnabled);
+        .map_err(internal)?;
+        tx.commit().map_err(internal)?;
     }
-    tx.execute(
-        "INSERT OR REPLACE INTO user_totp(user_id, secret_enc, confirmed, last_step, failures,
-                                          locked_until, created_at, enabled_at)
-         VALUES (?1, ?2, 0, 0, 0, 0, ?3, NULL)",
-        params![user_id, sealed, now_ms],
-    )
-    .map_err(internal)?;
-    tx.commit().map_err(internal)?;
+    // The database is free again here: drawing the QR code takes a moment
+    // that other requests should not have to wait for.
     let uri = totp::otpauth_uri(username, &secret);
     Ok(Setup {
         secret: totp::base32(&secret),
@@ -188,9 +199,12 @@ fn verify(
     };
     match totp::matching_step(&secret, now_ms, code).filter(|s| *s > row.last_step) {
         Some(step) => {
+            // Only a confirmation turns two-step verification on: checking
+            // a code leaves `confirmed` and `enabled_at` as they are.
             tx.execute(
                 "UPDATE user_totp SET last_step = ?2, failures = 0, locked_until = 0,
-                        confirmed = 1, enabled_at = CASE WHEN ?3 THEN ?4 ELSE enabled_at END
+                        confirmed = CASE WHEN ?3 THEN 1 ELSE confirmed END,
+                        enabled_at = CASE WHEN ?3 THEN ?4 ELSE enabled_at END
                  WHERE user_id = ?1",
                 params![user_id, step, confirming, now_ms],
             )
@@ -457,6 +471,59 @@ mod tests {
             check_code(&db, &KEY, T0, &uid, "123456"),
             Err(CodeError::NotSetUp)
         );
+    }
+
+    #[test]
+    fn right_code_on_a_pending_row_does_not_enable_it() {
+        let db = open_in_memory();
+        let uid = user(&db);
+        let s = setup(&db, &KEY, T0, &uid);
+        let c = code(&s, T0);
+        assert_eq!(
+            check_code(&db, &KEY, T0, &uid, &c),
+            Err(CodeError::NotSetUp)
+        );
+        assert!(!is_enabled(&db, &uid).unwrap());
+        assert_eq!(enabled_at(&db, &uid).unwrap(), None);
+        // The code was not used up either: it still confirms the setup.
+        confirm_setup(&db, &KEY, T0, &uid, &c).unwrap();
+        assert!(is_enabled(&db, &uid).unwrap());
+    }
+
+    #[test]
+    fn enabled_means_confirmed() {
+        let db = open_in_memory();
+        let uid = user(&db);
+        enabled(&db, &uid);
+        // A confirmed row without the time it was turned on (never written
+        // by the server) counts like it does everywhere else the row is read.
+        lock(&db)
+            .execute("UPDATE user_totp SET enabled_at = NULL", [])
+            .unwrap();
+        assert!(is_enabled(&db, &uid).unwrap());
+    }
+
+    #[test]
+    fn wrong_key_during_confirm_is_internal() {
+        let db = open_in_memory();
+        let uid = user(&db);
+        let s = setup(&db, &KEY, T0, &uid);
+        let c = code(&s, T0);
+        for _ in 0..6 {
+            assert_eq!(
+                confirm_setup(&db, &[9u8; 32], T0, &uid, &c),
+                Err(CodeError::Internal)
+            );
+        }
+        assert!(!is_enabled(&db, &uid).unwrap());
+        // None of that counted as a wrong code.
+        let counted: (i64, i64) = lock(&db)
+            .query_row("SELECT failures, locked_until FROM user_totp", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(counted, (0, 0));
+        confirm_setup(&db, &KEY, T0, &uid, &c).unwrap();
     }
 
     #[test]

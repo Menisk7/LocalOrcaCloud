@@ -112,8 +112,9 @@ impl Recent {
 }
 
 /// In-memory limits: failed sign-ins per (IP, username) and per IP within
-/// 60 s, and sign-up attempts per IP within 10 min. Successful sign-ins are
-/// not recorded.
+/// 60 s, and sign-up attempts per IP within 10 min. A sign-in is not recorded
+/// when it succeeds, nor when its password was right and only the two-step
+/// code is still missing; a wrong code is a failed sign-in.
 pub struct Limiter {
     failures: Recent,
     signups: Recent,
@@ -147,7 +148,10 @@ where
 }
 
 /// Sign-in attempt: the failure is recorded before hashing so an aborted
-/// request still counts, and undone only when the credentials were accepted.
+/// request still counts, and undone when the sign-in went through or when the
+/// password was right and the request only lacks its two-step code
+/// (`TotpRequired`). A wrong code, or one given while codes are locked, stays
+/// recorded.
 async fn limited_signin<T, F>(
     limiter: &Limiter,
     sem: &'static Semaphore,
@@ -186,7 +190,8 @@ impl Limiter {
         self.failures.record(&ip_key(ip), now_ms);
     }
 
-    /// Undoes one `record_failure` made at `now_ms` (the attempt succeeded).
+    /// Undoes one `record_failure` made at `now_ms` (the attempt succeeded, or
+    /// its password was right and it still needs its two-step code).
     fn forgive(&self, ip: &str, username: &str, now_ms: i64) {
         self.failures.forget(&user_key(ip, username), now_ms);
         self.failures.forget(&ip_key(ip), now_ms);
@@ -201,19 +206,9 @@ impl Limiter {
         true
     }
 
-    /// Whether `user_id` has used up its wrong-password allowance for the pane
-    /// (shared by every pane call that asks for the account password).
-    pub fn pane_blocked(&self, user_id: &str, now_ms: i64) -> bool {
-        self.failures.count(&format!("pane|{user_id}"), now_ms) >= MAX_FAILURES
-    }
-
-    /// Records a wrong password given in the pane for `user_id`.
-    pub fn pane_failed(&self, user_id: &str, now_ms: i64) {
-        self.failures.record(&format!("pane|{user_id}"), now_ms);
-    }
-
     /// Counts a pane password attempt before it is checked; false when the
-    /// account is already over its limit (nothing is recorded then).
+    /// account is already over its limit (nothing is recorded then). The
+    /// limit is shared by every pane call that asks for the account password.
     pub fn pane_admit(&self, user_id: &str, now_ms: i64) -> bool {
         self.failures
             .admit(&format!("pane|{user_id}"), now_ms, MAX_FAILURES)
@@ -369,7 +364,12 @@ async fn signin(State(state): State<AppState>, req: Request) -> Response {
                         twostep::CodeError::Internal => {
                             AccountError::Internal(anyhow::anyhow!("checking two-step code failed"))
                         }
-                        _ => AccountError::BadTotp,
+                        // `NotSetUp`: two-step verification was turned off
+                        // since it was looked up a moment ago. `AlreadyEnabled`
+                        // is only an answer to confirming a setup.
+                        twostep::CodeError::Wrong
+                        | twostep::CodeError::NotSetUp
+                        | twostep::CodeError::AlreadyEnabled => AccountError::BadTotp,
                     },
                 )?;
             }

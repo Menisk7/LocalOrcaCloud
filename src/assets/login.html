@@ -148,12 +148,20 @@
         return;
       }
       if (res.j.error === "totp_required") {
+        $("submit").disabled = false;
+        // A late reply: the form moved on to another account or to "Create
+        // account" while the request was under way. Asking for a code now
+        // would ask for it in the wrong place.
+        if (mode !== "signin" || $("username").value.trim() !== body.username) { return; }
         $("totp-row").hidden = false;
         $("totp").focus();
         err.textContent = "Enter the 6-digit code from your authenticator app.";
-        $("submit").disabled = false;
         return;
       }
+      // A rejected code must not stay in the field: pressing the button again
+      // would send it again and use up another of the few tries.
+      if (res.j.error === "bad_totp" || res.j.error === "totp_locked") { $("totp").value = ""; }
+      if (res.j.error === "bad_totp") { $("totp").focus(); }
       err.textContent = MESSAGES[res.j.error] || "Something went wrong on the server. Try again.";
       $("submit").disabled = false;
     }).catch(function () {
