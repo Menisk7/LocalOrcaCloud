@@ -10,32 +10,37 @@ use serde_json::json;
 
 const PID: &str = "6f0c1d2e-3a4b-4c5d-8e9f-0a1b2c3d4e5f";
 
+/// Desktop mints a one-time handoff token for the pane.
+async fn mint_handoff(app: &Router, token: &str) -> String {
+    let (st, _, v) = call(
+        app,
+        authed("POST", "/api/v1/account/web-session-handoff", token, None),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    v["token_hash"].as_str().unwrap().to_string()
+}
+
+/// The pane's request trading a handoff token for a cookie session.
+fn redeem_req(th: &str) -> Request<Body> {
+    Request::post("/web/api/session")
+        .header("x-loc-web", "1")
+        .header("content-type", "application/json")
+        .body(Body::from(json!({"token_hash": th}).to_string()))
+        .unwrap()
+}
+
 /// Desktop mints a handoff, the pane trades it for a cookie. Returns (access_token, cookie).
 async fn pane_session(app: &Router, state: &localorcacloud::app::AppState) -> (String, String) {
     let s = sign_in(app, state, "duck").await;
     let token = s["access_token"].as_str().unwrap().to_string();
-    let (st, _, v) = call(
-        app,
-        authed("POST", "/api/v1/account/web-session-handoff", &token, None),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let th = v["token_hash"].as_str().unwrap().to_string();
-    let req = Request::post("/web/api/session")
-        .header("x-loc-web", "1")
-        .header("content-type", "application/json")
-        .body(Body::from(json!({"token_hash": th}).to_string()))
-        .unwrap();
-    let (st, h, _) = call(app, req).await;
+    let th = mint_handoff(app, &token).await;
+    let (st, h, _) = call(app, redeem_req(&th)).await;
     assert_eq!(st, StatusCode::NO_CONTENT);
     let set = h[header::SET_COOKIE].to_str().unwrap();
     assert!(set.contains("HttpOnly") && set.contains("SameSite=Lax"));
     // single use
-    let again = Request::post("/web/api/session")
-        .header("x-loc-web", "1")
-        .body(Body::from(json!({"token_hash": th}).to_string()))
-        .unwrap();
-    assert_eq!(call(app, again).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(call(app, redeem_req(&th)).await.0, StatusCode::UNAUTHORIZED);
     (token, set.split(';').next().unwrap().to_string())
 }
 
@@ -199,4 +204,86 @@ async fn expired_handoff_is_rejected() {
         ))
         .unwrap();
     assert_eq!(call(&app, req).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn revoke_sessions_ends_the_pane_session() {
+    let (app, state, _) = test_app();
+    let (_, cookie) = pane_session(&app, &state).await;
+    localorcacloud::accounts::revoke_sessions(&state.db, "duck").unwrap();
+    assert_eq!(
+        call(&app, web("GET", "/web/api/me", &cookie, false))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn reset_password_ends_the_pane_session() {
+    let (app, state, _) = test_app();
+    let (_, cookie) = pane_session(&app, &state).await;
+    localorcacloud::accounts::reset_password(&state.db, "duck").unwrap();
+    assert_eq!(
+        call(&app, web("GET", "/web/api/me", &cookie, false))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn revoke_sessions_voids_a_pending_handoff() {
+    let (app, state, _) = test_app();
+    let s = sign_in(&app, &state, "duck").await;
+    let th = mint_handoff(&app, s["access_token"].as_str().unwrap()).await;
+    localorcacloud::accounts::revoke_sessions(&state.db, "duck").unwrap();
+    assert_eq!(
+        call(&app, redeem_req(&th)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn revoke_sessions_leaves_other_users_signed_in() {
+    let (app, state, _) = test_app();
+    let (_, cookie) = pane_session(&app, &state).await;
+    sign_in(&app, &state, "goose").await;
+    localorcacloud::accounts::revoke_sessions(&state.db, "goose").unwrap();
+    assert_eq!(
+        call(&app, web("GET", "/web/api/me", &cookie, false))
+            .await
+            .0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn pane_cookie_is_secure_behind_an_https_proxy() {
+    let (app, state, _) = test_app();
+    let s = sign_in(&app, &state, "duck").await;
+    let th = mint_handoff(&app, s["access_token"].as_str().unwrap()).await;
+    let req = Request::post("/web/api/session")
+        .header("x-loc-web", "1")
+        .header("x-forwarded-proto", "https")
+        .body(Body::from(json!({"token_hash": th}).to_string()))
+        .unwrap();
+    let (st, h, _) = call(&app, req).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let set = h[header::SET_COOKIE].to_str().unwrap();
+    assert!(set.split(';').any(|a| a.trim() == "Secure"), "{set}");
+}
+
+#[tokio::test]
+async fn signout_cookie_is_secure_behind_an_https_proxy() {
+    let (app, _, _) = test_app();
+    let req = Request::post("/web/api/signout")
+        .header("x-loc-web", "1")
+        .header("x-forwarded-proto", "https")
+        .body(Body::empty())
+        .unwrap();
+    let (st, h, _) = call(&app, req).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let set = h[header::SET_COOKIE].to_str().unwrap();
+    assert!(set.split(';').any(|a| a.trim() == "Secure"), "{set}");
 }

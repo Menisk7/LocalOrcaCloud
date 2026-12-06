@@ -60,6 +60,10 @@ In the steps below, replace `SERVER` with your server's IP or name.
 The server makes its own certificate authority (CA). Each PC has to trust it
 once, otherwise OrcaSlicer's login window stays blank.
 
+This CA can only vouch for servers on your own network (names like `nas.lan`,
+addresses like `192.168.x.x`) and for the names in `LOC_HOSTNAMES` on the
+server's first start. It can never vouch for other websites.
+
 Download it from `http://SERVER:8080/ca.crt` and check its fingerprint matches
 the one in the server log before installing.
 
@@ -169,7 +173,8 @@ account and all its presets.
 
 Everything (accounts, presets, certificates) lives in the `loc_data` volume.
 Stop the container and copy the volume. Treat backups as private: presets can
-contain things like your printer's API key.
+contain things like your printer's API key, and the volume holds the key of
+the CA your PCs trust.
 
 ## Troubleshooting
 
@@ -178,6 +183,26 @@ contain things like your printer's API key.
   `TLS handshake failed: ... CertificateUnknown` in that case.
 - **Login shows the normal orcaslicer.com page** → step 3 didn't apply. Close
   OrcaSlicer fully and run it again; the addresses must have no trailing `/`.
+- **Server won't start: "CA may not sign a certificate for …"** → you added a
+  name to `LOC_HOSTNAMES` that is not on your own network and was not there on
+  the first start. Use a name the CA covers (see step 2), or
+  [make a new CA](#make-a-new-ca).
+- **Log says "this CA was made by an older version"** → everything still works.
+  That older CA has no limits, so if its key leaked it could vouch for any
+  website to your PCs. To get a limited one, [make a new CA](#make-a-new-ca).
+
+### Make a new CA
+
+This throws away the server's CA and creates a fresh one. Accounts and presets
+are kept. Every PC then has to repeat step 2.
+
+```sh
+docker compose down
+docker run --rm -v localorcacloud_loc_data:/data alpine rm /data/tls/ca.crt /data/tls/ca.key
+docker compose up -d
+```
+
+`docker volume ls` shows the volume name if yours is different.
 
 ## Automatic image builds (optional)
 

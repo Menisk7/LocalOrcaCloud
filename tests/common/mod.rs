@@ -26,6 +26,7 @@ pub fn test_app() -> (Router, AppState, Arc<AtomicI64>) {
         secret,
         clock: clock::fixed(t.clone()),
         registration_open: true,
+        https: false,
         login_limiter: Default::default(),
     };
     (build_router(state.clone()), state, t)

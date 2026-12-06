@@ -217,7 +217,7 @@ pub fn reset_password(db: &Db, username: &str) -> Result<String, AccountError> {
         "UPDATE users SET password_hash=? WHERE id=?",
         params![hash, id],
     )?;
-    tx.execute("UPDATE sessions SET revoked=1 WHERE user_id=?", [&id])?;
+    sign_out_everywhere(&tx, &id)?;
     tx.commit()?;
     Ok(new_pw)
 }
@@ -229,10 +229,22 @@ pub fn delete_user(db: &Db, username: &str) -> Result<(), AccountError> {
     Ok(())
 }
 
+/// Revokes the desktop sessions of `user_id` and ends its cloud-pane sessions,
+/// pending pane handoffs included. Returns how many sessions that ended.
+fn sign_out_everywhere(conn: &rusqlite::Connection, user_id: &str) -> rusqlite::Result<usize> {
+    let desktop = conn.execute("UPDATE sessions SET revoked=1 WHERE user_id=?", [user_id])?;
+    let pane = conn.execute("DELETE FROM web_sessions WHERE user_id=?", [user_id])?;
+    conn.execute("DELETE FROM web_handoffs WHERE user_id=?", [user_id])?;
+    Ok(desktop + pane)
+}
+
 pub fn revoke_sessions(db: &Db, username: &str) -> Result<usize, AccountError> {
-    let conn = lock(db);
+    let mut conn = lock(db);
     let id = user_id(&conn, username)?;
-    Ok(conn.execute("UPDATE sessions SET revoked=1 WHERE user_id=?", [id])?)
+    let tx = conn.transaction()?;
+    let n = sign_out_everywhere(&tx, &id)?;
+    tx.commit()?;
+    Ok(n)
 }
 
 #[cfg(test)]
