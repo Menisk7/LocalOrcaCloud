@@ -82,6 +82,19 @@ impl Recent {
     fn record(&self, key: &str, now_ms: i64) {
         self.map().entry(key.to_string()).or_default().push(now_ms);
     }
+
+    /// Removes one event previously recorded at exactly `now_ms`.
+    fn forget(&self, key: &str, now_ms: i64) {
+        let mut map = self.map();
+        if let Some(v) = map.get_mut(key) {
+            if let Some(i) = v.iter().position(|t| *t == now_ms) {
+                v.swap_remove(i);
+            }
+            if v.is_empty() {
+                map.remove(key);
+            }
+        }
+    }
 }
 
 /// In-memory limits: failed sign-ins per (IP, username) and per IP within
@@ -101,6 +114,45 @@ impl Default for Limiter {
     }
 }
 
+/// Waits for a hash permit, then runs `f` on the blocking pool with the permit
+/// moved into the task: if the caller's future is dropped (client disconnect)
+/// the permit stays held until the hash really finishes.
+async fn hash_blocking<T, F>(sem: &'static Semaphore, f: F) -> Result<T, Response>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let Ok(permit) = sem.acquire().await else {
+        return Err(internal_error());
+    };
+    blocking(move || {
+        let _permit = permit;
+        f()
+    })
+    .await
+}
+
+/// Sign-in attempt: the failure is recorded before hashing so an aborted
+/// request still counts, and undone only when the credentials were accepted.
+async fn limited_signin<T, F>(
+    limiter: &Limiter,
+    sem: &'static Semaphore,
+    (ip, username): (&str, &str),
+    now: i64,
+    f: F,
+) -> Result<Result<T, AccountError>, Response>
+where
+    F: FnOnce() -> Result<T, AccountError> + Send + 'static,
+    T: Send + 'static,
+{
+    limiter.record_failure(ip, username, now);
+    let result = hash_blocking(sem, f).await;
+    if matches!(result, Ok(Ok(_))) {
+        limiter.forgive(ip, username, now);
+    }
+    result
+}
+
 fn ip_key(ip: &str) -> String {
     format!("ip|{ip}")
 }
@@ -118,6 +170,12 @@ impl Limiter {
     fn record_failure(&self, ip: &str, username: &str, now_ms: i64) {
         self.failures.record(&user_key(ip, username), now_ms);
         self.failures.record(&ip_key(ip), now_ms);
+    }
+
+    /// Undoes one `record_failure` made at `now_ms` (the attempt succeeded).
+    fn forgive(&self, ip: &str, username: &str, now_ms: i64) {
+        self.failures.forget(&user_key(ip, username), now_ms);
+        self.failures.forget(&ip_key(ip), now_ms);
     }
 
     /// Counts this sign-up attempt; false when the IP is over its limit.
@@ -246,13 +304,16 @@ async fn signin(State(state): State<AppState>, req: Request) -> Response {
     let username = body.username.clone();
     let db = state.db.clone();
     let challenge = body.code_challenge;
-    let Ok(_permit) = HASH_PERMITS.acquire().await else {
-        return internal_error();
-    };
-    let result = blocking(move || {
-        let user = accounts::verify_login(&db, &body.username, &body.password)?;
-        tokens::issue_auth_code(&db, now, &user.id, &challenge).map_err(code_error)
-    })
+    let result = limited_signin(
+        &state.login_limiter,
+        &HASH_PERMITS,
+        (&ip, &username),
+        now,
+        move || {
+            let user = accounts::verify_login(&db, &body.username, &body.password)?;
+            tokens::issue_auth_code(&db, now, &user.id, &challenge).map_err(code_error)
+        },
+    )
     .await;
     match result {
         Err(r) => r,
@@ -261,10 +322,7 @@ async fn signin(State(state): State<AppState>, req: Request) -> Response {
             tracing::error!("sign-in failed: {e}");
             internal_error()
         }
-        Ok(Err(_)) => {
-            state.login_limiter.record_failure(&ip, &username, now);
-            error(StatusCode::UNAUTHORIZED, "bad_credentials")
-        }
+        Ok(Err(_)) => error(StatusCode::UNAUTHORIZED, "bad_credentials"),
     }
 }
 
@@ -285,10 +343,7 @@ async fn signup(State(state): State<AppState>, req: Request) -> Response {
         return too_many();
     }
     let db = state.db.clone();
-    let Ok(_permit) = HASH_PERMITS.acquire().await else {
-        return internal_error();
-    };
-    let result = blocking(move || {
+    let result = hash_blocking(&HASH_PERMITS, move || {
         let display = if body.display_name.trim().is_empty() {
             body.username.trim()
         } else {
@@ -310,5 +365,67 @@ async fn signup(State(state): State<AppState>, req: Request) -> Response {
             tracing::error!("sign-up failed: {e}");
             internal_error()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    async fn wait_for(mut cond: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            if cond() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("condition not reached");
+    }
+
+    #[tokio::test]
+    async fn permit_outlives_dropped_future() {
+        static SEM: Semaphore = Semaphore::const_new(1);
+        let (release, gate) = mpsc::channel::<()>();
+        let task = tokio::spawn(hash_blocking(&SEM, move || {
+            let _ = gate.recv();
+        }));
+        wait_for(|| SEM.available_permits() == 0).await;
+        task.abort();
+        let _ = task.await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(SEM.available_permits(), 0, "permit released on drop");
+        release.send(()).unwrap();
+        wait_for(|| SEM.available_permits() == 1).await;
+    }
+
+    #[tokio::test]
+    async fn aborted_signin_counts_and_success_does_not() {
+        static SEM: Semaphore = Semaphore::const_new(2);
+        static LIMITER: std::sync::LazyLock<Limiter> = std::sync::LazyLock::new(Limiter::default);
+        let (release, gate) = mpsc::channel::<()>();
+        let task = tokio::spawn(limited_signin(
+            &LIMITER,
+            &SEM,
+            ("1.1.1.1", "Bob"),
+            1000,
+            move || {
+                let _ = gate.recv();
+                Ok(())
+            },
+        ));
+        wait_for(|| SEM.available_permits() == 1).await;
+        task.abort();
+        let _ = task.await;
+        assert_eq!(LIMITER.failures.count(&user_key("1.1.1.1", "bob"), 1000), 1);
+        assert_eq!(LIMITER.failures.count(&ip_key("1.1.1.1"), 1000), 1);
+        release.send(()).unwrap();
+        wait_for(|| SEM.available_permits() == 2).await;
+
+        let ok = limited_signin(&LIMITER, &SEM, ("2.2.2.2", "al"), 1000, || Ok(())).await;
+        assert!(matches!(ok, Ok(Ok(()))));
+        assert_eq!(LIMITER.failures.count(&user_key("2.2.2.2", "al"), 1000), 0);
+        assert_eq!(LIMITER.failures.count(&ip_key("2.2.2.2"), 1000), 0);
     }
 }
