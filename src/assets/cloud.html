@@ -146,6 +146,29 @@
   .toast { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); background: var(--text);
            color: var(--card); padding: 9px 16px; border-radius: 10px; font-size: 13px; opacity: 0; transition: opacity .2s; }
   .toast.show { opacity: 1; }
+  /* management */
+  .segs button:disabled { opacity: .5; cursor: not-allowed; }
+  .segs button:focus-visible, .menu button:focus-visible, .dots:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .banner.open { background: var(--accent-soft); border-color: var(--accent-line); }
+  .banner .srow { padding: 0; }
+  .banner .bt { flex: 1; font-weight: 600; }
+  .acct { flex-wrap: wrap; }
+  .acct .avatar { margin: 0; flex: none; }
+  .acct .tx { min-width: 140px; overflow-wrap: anywhere; }
+  .pills { display: flex; gap: 6px; flex-wrap: wrap; }
+  .pills .pill { padding: 2px 9px; white-space: nowrap; }
+  .pills .pill:first-child { min-width: 52px; text-align: center; }
+  .pill.hi { color: var(--accent); background: var(--accent-soft); }
+  .you { color: var(--muted); font-size: 13px; width: 36px; text-align: center; }
+  .mwrap { position: relative; }
+  .dots { width: 36px; height: 36px; border: 1px solid var(--line); border-radius: 10px; background: var(--card);
+          color: var(--muted); cursor: pointer; font-size: 18px; line-height: 1; display: grid; place-items: center; }
+  .dots:hover { color: var(--text); border-color: var(--accent-line); }
+  .menu.rowmenu { top: 40px; right: 0; white-space: nowrap; }
+  .menu button.dim { color: var(--muted); opacity: .6; cursor: default; }
+  .menu button.dng { color: var(--danger); }
+  .menu button.dng:hover { background: var(--danger-soft); }
+  .dlg .segs { margin: 4px 0 10px; }
   @media (max-width: 900px) {
     .split, .grid2 { grid-template-columns: 1fr; } .content { padding: 24px 18px; }
     .detail, .listcard { min-height: 0; } h1 { font-size: 24px; }
@@ -180,6 +203,7 @@
     bundles: '<rect x="3" y="8" width="18" height="13" rx="2"/><path d="M12 8v13M3 12h18M7.5 8a2.5 2.5 0 1 1 4.5-1.5V8M16.5 8A2.5 2.5 0 1 0 12 6.5"/>',
     plugins: '<path d="M10 3a2 2 0 0 1 4 0v2h3a2 2 0 0 1 2 2v3h-2a2 2 0 0 0 0 4h2v3a2 2 0 0 1-2 2h-3v-2a2 2 0 0 0-4 0v2H7a2 2 0 0 1-2-2v-3h2a2 2 0 0 0 0-4H5V7a2 2 0 0 1 2-2h3z"/>',
     printers: '<path d="M7 9V3h10v6"/><rect x="3" y="9" width="18" height="8" rx="2"/><path d="M7 14h10v7H7z"/>',
+    admin: '<path d="M12 3l8 3v6c0 4.4-3.2 8.2-8 9-4.8-.8-8-4.6-8-9V6z"/><path d="m9 12 2 2 4-4"/>',
     settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
     signout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/>',
     refresh: '<path d="M21 12a9 9 0 0 1-15.5 6.2L3 16M3 12a9 9 0 0 1 15.5-6.2L21 8M21 3v5h-5M3 21v-5h5"/>',
@@ -251,7 +275,7 @@
   }
 
   // ---- app ----
-  let me = null, profiles = [], selected = null, detail = null;
+  let me = null, profiles = [], profilesLoaded = false, selected = null, detail = null;
   let search = "", typeFilter = "all", sortBy = "updated";
 
   function shell(active, body) {
@@ -259,7 +283,7 @@
     root.innerHTML = `<div class="layout"><nav class="rail">
         <div class="avatar" title="${esc(me.display_name)}">${esc((me.display_name || "?")[0])}</div>
         ${ri("profiles", "Profiles")}${ri("bundles", "Bundles")}${ri("plugins", "Plugins")}${ri("printers", "Printers")}
-        <div class="spacer"></div>${ri("settings", "Settings")}
+        <div class="spacer"></div>${me.role === "admin" ? ri("admin", "Management") : ""}${ri("settings", "Settings")}
         <button class="ri out" id="signout" title="Sign out of this panel">${icon("signout")}</button>
       </nav><div class="content">${body}</div></div>`;
     root.querySelectorAll("[data-nav]").forEach(a => a.onclick = e => {
@@ -281,6 +305,7 @@
     const r = await api("/web/api/profiles");
     if (r.status === 401) return toHandoff();
     profiles = r.ok ? (await r.json()).data : [];
+    profilesLoaded = true;
   }
 
   function visible() {
@@ -388,8 +413,8 @@
   // closes the dialog and sends the user to sign-in. A route change closes any open dialog.
   let openDialog = null;
   const SESSION_ENDED = Symbol("session ended");
-  async function dialogPost(path, body) {
-    const r = await api(path, {method: "POST", body: JSON.stringify(body)});
+  async function dialogPost(path, body, method = "POST") {
+    const r = await api(path, {method, body: JSON.stringify(body)});
     if (r.status === 401) { openDialog?.close(null, false); toHandoff(); throw SESSION_ENDED; }
     return r;
   }
@@ -589,10 +614,311 @@
     };
   }
 
-  function route() {
+  // ---- management: sign-ups and accounts (admins only; the server enforces every rule) ----
+  // adm.until is the end of the unlock on this page's own performance.now() clock (0 when locked):
+  // it is worked out from the server's clock and the response's Date header, never from this PC's clock.
+  let adm = null, admTick = 0;
+  const onAdminPage = () => location.pathname.split("/")[2] === "admin";
+  const adminLocked = () => !adm || !(adm.until > performance.now());
+  const leftMs = (until, r) => {
+    if (!(until > 0)) return 0;
+    const now = Date.parse(r.headers.get("date") || "") || Date.now();
+    return Math.max(0, until - now);
+  };
+  const leftText = () => {
+    const s = Math.max(0, Math.floor((adm.until - performance.now()) / 1000));
+    return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
+  };
+  const UNLOCK_ERRORS = {
+    wrong_password_or_code: "Wrong password or code.",
+    totp_locked: "Too many wrong codes. Try again in 15 minutes.",
+    too_many_attempts: "Too many attempts. Wait a minute and try again.",
+    totp_not_set_up: "Set up two-step verification in Settings first.",
+  };
+  // Answers that end the action instead of explaining it: the dialog closes with {ended: code}.
+  const ENDS = new Set(["locked", "not_admin", "not_found"]);
+  const GENERIC = "Something went wrong. Try again.";
+  const userUrl = (a, tail = "") => "/web/api/admin/users/" + encodeURIComponent(a.id) + tail;
+
+  async function adminFail(r, setError, messages = {}) {
+    const why = await errOf(r);
+    if (ENDS.has(why)) return {ended: why};
+    setError(messages[why] || GENERIC); return false;
+  }
+  // An admin call made outside a dialog: null when the session ended or the server was unreachable.
+  async function adminCall(path, body, method) {
+    try { return await dialogPost(path, body, method); }
+    catch (e) { if (e !== SESSION_ENDED) toast(GENERIC); return null; }
+  }
+
+  async function noLongerAdmin() {
+    await refreshMe();
+    history.replaceState(null, "", "/app/profiles");
+    route();
+    toast("You are no longer an admin.");
+  }
+  // Reads the overview into `adm`. False when the page was left (signed out, or no longer an admin).
+  async function loadAdmin() {
+    const r = await api("/web/api/admin/overview").catch(() => null);
+    if (!r) { adm = null; return true; }
+    if (r.status === 401) { toHandoff(); return false; }
+    if (r.status === 403 && (await errOf(r)) === "not_admin") { await noLongerAdmin(); return false; }
+    if (!r.ok) { adm = null; return true; }
+    const o = await r.json();
+    const left = leftMs(o.elevated_until, r);
+    adm = {open: !!o.registration_open, accounts: o.accounts || [], until: left ? performance.now() + left : 0};
+    return true;
+  }
+  async function reloadAdmin(focusId) {
+    if (!onAdminPage()) return;
+    if ((await loadAdmin()) && onAdminPage()) paintAdmin(focusId);
+  }
+  // A finished dialog: close-by-cancel does nothing, an ending answer is handled, success reloads and tells.
+  async function finishAdmin(done, focusId, message) {
+    if (!done) return;
+    if (done.ended) return endedBy(done.ended);
+    await reloadAdmin(focusId);
+    toast(message);
+  }
+  async function endedBy(code) {
+    if (code === "not_admin") return noLongerAdmin();
+    if (code === "locked") { if (adm) adm.until = 0; paintAdmin("adm-unlock"); return unlockDialog(); }
+    await reloadAdmin(); toast("That account no longer exists.");
+  }
+
+  async function unlockDialog() {
+    let minutes = 5;
+    const choices = [[5, "5 min"], [10, "10 min"], [15, "15 min"], [480, "8 hours"]];
+    const pending = dialog({title: "Unlock account actions",
+      html: `<div class="label" style="margin-top:12px">UNLOCK FOR</div>
+        <div class="segs" id="unlock-mins" role="group" aria-label="Unlock for">${choices.map(([m, t]) =>
+          `<button type="button" data-m="${m}" aria-pressed="${m === minutes}" class="${m === minutes ? "on" : ""}">${t}</button>`).join("")}</div>
+        <p id="unlock-note" style="min-height:20px"></p>`,
+      fields: [{id: "password", label: "Password", type: "password", placeholder: "Password", autocomplete: "current-password"}, codeField],
+      submit: "Unlock",
+      onSubmit: async (v, setError) => {
+        const r = await dialogPost("/web/api/admin/unlock", {password: v.password, code: v.code.trim(), minutes});
+        if (r.ok) return {unlocked: true};
+        const why = await errOf(r);
+        if (why === "not_admin") return {ended: why};
+        setError(UNLOCK_ERRORS[why] || GENERIC); return false;
+      }});
+    document.querySelectorAll("#unlock-mins button").forEach(b => b.onclick = () => {
+      minutes = Number(b.dataset.m);
+      document.querySelectorAll("#unlock-mins button").forEach(x => {
+        x.classList.toggle("on", x === b); x.setAttribute("aria-pressed", String(x === b));
+      });
+      document.getElementById("unlock-note").textContent = minutes === 480 ? "This page stays unlocked on this PC for 8 hours." : "";
+    });
+    const done = await pending;
+    if (!done) return;
+    if (done.ended) return endedBy(done.ended);
+    await reloadAdmin("adm-lock");
+  }
+
+  async function lockNow() {
+    const r = await adminCall("/web/api/admin/lock");
+    if (!r) return;
+    if (r.status === 204) { if (adm) adm.until = 0; paintAdmin("adm-unlock"); await reloadAdmin("adm-unlock"); return toast("Locked."); }
+    const why = await errOf(r);
+    if (why === "not_admin") return noLongerAdmin();
+    toast(GENERIC);
+  }
+
+  async function setSignups(open) {
+    const r = await adminCall("/web/api/admin/signup", {open});
+    if (!r) return;
+    if (r.status === 204) { await reloadAdmin(open ? "adm-open" : "adm-closed"); return toast(open ? "Sign-ups are open." : "Sign-ups are closed."); }
+    const why = await errOf(r);
+    if (ENDS.has(why)) return endedBy(why);
+    toast(GENERIC);
+  }
+
+  const menuId = a => "acct-menu-" + a.id;
+
+  async function changeRole(a) {
+    const toAdmin = a.role !== "admin";
+    const done = await dialog({title: toAdmin ? `Make @${a.username} an admin?` : `Make @${a.username} a normal user?`,
+      submit: toAdmin ? "Make admin" : "Make user",
+      onSubmit: async (v, setError) => {
+        const r = await dialogPost(userUrl(a, "/role"), {role: toAdmin ? "admin" : "user"});
+        if (r.status === 204) return true;
+        return adminFail(r, setError, {needs_two_step: "This account needs two-step verification first.",
+          not_on_yourself: "You can't change your own account here."});
+      }});
+    await finishAdmin(done, menuId(a), toAdmin ? `@${a.username} is now an admin.` : `@${a.username} is now a normal user.`);
+  }
+
+  async function resetPassword(a) {
+    let made = null;
+    const first = await dialog({title: `Reset password for @${a.username}?`,
+      text: "They get a new generated password and are signed out everywhere.", submit: "Reset password",
+      onSubmit: async (v, setError) => {
+        const r = await dialogPost(userUrl(a, "/reset-password"), {});
+        if (!r.ok) return adminFail(r, setError);
+        made = (await r.json()).password; return true;
+      }});
+    if (!first) { made = null; return; }
+    if (first.ended) return endedBy(first.ended);
+    // The password goes straight into the dialog's page and out of this variable; closing the dialog removes it.
+    const shown = dialog({title: `New password for @${a.username}`,
+      html: `<div class="keyrow"><div class="keyline" id="newpw">${esc(made)}</div>
+          <button type="button" class="btn" data-copy="newpw">Copy</button></div>
+        <p style="margin-top:10px">Shown once. Give it to them now.</p>`,
+      submit: "Done", onSubmit: async () => true});
+    made = null;
+    await shown;
+    await reloadAdmin(menuId(a));
+    toast(`Password reset for @${a.username}.`);
+  }
+
+  async function resetTwoStep(a) {
+    let demoted = false;
+    const done = await dialog({title: `Reset two-step verification for @${a.username}?`,
+      text: "They can sign in with only their password until they set it up again." + (a.role === "admin" ? " They will also become a normal user." : ""),
+      submit: "Reset two-step", danger: true,
+      onSubmit: async (v, setError) => {
+        const r = await dialogPost(userUrl(a, "/reset-2fa"), {});
+        if (!r.ok) return adminFail(r, setError);
+        demoted = !!(await r.json().catch(() => ({}))).demoted; return true;
+      }});
+    await finishAdmin(done, menuId(a), `Two-step verification reset for @${a.username}.` + (demoted ? " They are now a normal user." : ""));
+  }
+
+  async function signOutAccount(a) {
+    const r = await adminCall(userUrl(a, "/signout"), {});
+    if (!r) return;
+    if (r.ok) { await reloadAdmin(menuId(a)); return toast(`@${a.username} was signed out.`); }
+    const why = await errOf(r);
+    if (ENDS.has(why)) return endedBy(why);
+    toast(GENERIC);
+  }
+
+  async function deleteAccount(a) {
+    const done = await dialog({title: `Delete @${a.username}?`, text: "This removes the account and all its presets.",
+      fields: [{id: "confirm", label: "Type the username to confirm", placeholder: a.username}],
+      submit: "Delete", danger: true,
+      onSubmit: async (v, setError) => {
+        const r = await dialogPost(userUrl(a), {confirm: v.confirm.trim()}, "DELETE");
+        if (r.status === 204) return true;
+        return adminFail(r, setError, {confirm_mismatch: "That is not the username.",
+          not_on_yourself: "You can't delete your own account."});
+      }});
+    await finishAdmin(done, "adm-lock", `@${a.username} was deleted.`);
+  }
+
+  const ACCOUNT_ACTIONS = {role: changeRole, password: resetPassword, twostep: resetTwoStep, signout: signOutAccount, delete: deleteAccount};
+
+  function closeRowMenus() {
+    document.querySelectorAll(".rowmenu.open").forEach(m => {
+      m.classList.remove("open"); m.parentElement.querySelector(".dots").setAttribute("aria-expanded", "false");
+    });
+  }
+  function accountRow(a, locked) {
+    const self = a.id === me.id, admin = a.role === "admin";
+    const item = (act, label, cls = "") => {
+      const dim = locked && act !== "signout";
+      return `<button type="button" role="menuitem" data-act="${act}" class="${(cls + (dim ? " dim" : "")).trim()}"${dim ? ' aria-disabled="true"' : ""}>${label}</button>`;
+    };
+    return `<div class="srow acct" data-id="${esc(a.id)}">
+      <div class="avatar" aria-hidden="true">${esc(Array.from(a.display_name || a.username || "?")[0])}</div>
+      <div class="tx"><div>${esc(a.display_name)}</div><div>@${esc(a.username)}</div></div>
+      <div class="pills"><span class="pill ${admin ? "hi" : ""}">${admin ? "Admin" : "User"}</span>
+        <span class="pill">Two-step ${a.totp_enabled ? "on" : "off"}</span></div>
+      ${self ? `<span class="you">you</span>` : `<div class="mwrap">
+        <button type="button" class="dots" id="${esc(menuId(a))}" aria-haspopup="menu" aria-expanded="false" aria-label="Actions for @${esc(a.username)}">⋯</button>
+        <div class="card menu rowmenu" role="menu">${item("role", admin ? "Make user" : "Make admin")}${item("password", "Reset password")}${item("twostep", "Reset two-step")}${item("signout", "Sign out everywhere")}${item("delete", "Delete account", "dng")}</div></div>`}
+    </div>`;
+  }
+
+  function paintAdmin(focusId) {
+    const box = document.getElementById("adm");
+    if (!box) return;
+    clearInterval(admTick);
+    if (!adm) { box.innerHTML = `<div class="card empty"><b>Could not load the accounts.</b>Check the server, then refresh.</div>`; return; }
+    const locked = adminLocked();
+    box.innerHTML = `
+      <div class="card sect banner ${locked ? "" : "open"}" id="admin-banner"><div class="srow">
+        ${locked ? `<div class="bt">Account actions are locked.</div><button class="btn primary" id="adm-unlock">Unlock</button>`
+                 : `<div class="bt">Unlocked · <span id="admin-left">${leftText()}</span> left</div><button class="btn" id="adm-lock">Lock now</button>`}
+      </div></div>
+      <div class="card sect"><div class="label">SIGN-UPS</div>
+        <div class="srow"><div class="tx"><div>New accounts</div><div>Closed: existing accounts keep working, nobody new can join.</div></div>
+          <div class="segs" role="group" aria-label="New accounts">
+            <button id="adm-open" class="${adm.open ? "on" : ""}" aria-pressed="${adm.open}" ${locked ? "disabled" : ""}>Open</button>
+            <button id="adm-closed" class="${adm.open ? "" : "on"}" aria-pressed="${!adm.open}" ${locked ? "disabled" : ""}>Closed</button></div></div></div>
+      <div class="card sect"><div class="label">ACCOUNTS</div>${adm.accounts.map(a => accountRow(a, locked)).join("")}</div>`;
+    document.getElementById("adm-unlock")?.addEventListener("click", unlockDialog);
+    document.getElementById("adm-lock")?.addEventListener("click", lockNow);
+    document.getElementById("adm-open").onclick = () => { if (!adm.open) setSignups(true); };
+    document.getElementById("adm-closed").onclick = () => { if (adm.open) setSignups(false); };
+    box.querySelectorAll(".mwrap").forEach(w => {
+      const a = adm.accounts.find(x => x.id === w.closest(".acct").dataset.id);
+      const dots = w.querySelector(".dots"), menu = w.querySelector(".rowmenu");
+      const items = [...menu.querySelectorAll("button")];
+      const close = () => { menu.classList.remove("open"); dots.setAttribute("aria-expanded", "false"); };
+      dots.onclick = e => {
+        e.stopPropagation();
+        const was = menu.classList.contains("open");
+        closeRowMenus();
+        if (was) return;
+        menu.classList.add("open"); dots.setAttribute("aria-expanded", "true"); items[0].focus();
+      };
+      w.onkeydown = e => {
+        if (!menu.classList.contains("open")) return;
+        const at = items.indexOf(document.activeElement);
+        if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); dots.focus(); }
+        else if (e.key === "ArrowDown") { e.preventDefault(); items[(at + 1) % items.length].focus(); }
+        else if (e.key === "ArrowUp") { e.preventDefault(); items[(at <= 0 ? items.length : at) - 1].focus(); }
+        else if (e.key === "Home") { e.preventDefault(); items[0].focus(); }
+        else if (e.key === "End") { e.preventDefault(); items[items.length - 1].focus(); }
+        else if (e.key === "Tab") close();
+      };
+      items.forEach(b => b.onclick = e => {
+        e.stopPropagation(); close(); dots.focus();
+        if (adminLocked() && b.dataset.act !== "signout") return unlockDialog();
+        ACCOUNT_ACTIONS[b.dataset.act](a);
+      });
+    });
+    if (!locked) admTick = setInterval(tickAdmin, 1000);
+    if (focusId) document.getElementById(focusId)?.focus();
+  }
+  function tickAdmin() {
+    if (!adm || adminLocked()) { if (adm) adm.until = 0; return paintAdmin(); }
+    const el = document.getElementById("admin-left");
+    if (el) el.textContent = leftText();
+  }
+
+  async function renderAdmin() {
+    shell("admin", `<div class="top"><div class="titles"><h1>Server management</h1>
+      <p class="sub">Sign-ups and accounts on this LocalOrcaCloud server.</p></div>
+      <button class="iconbtn" id="adm-refresh" title="Refresh">${icon("refresh")}</button></div>
+      <div id="adm"><div class="placeholder">Loading…</div></div>`);
+    document.getElementById("adm-refresh").onclick = async () => { if (await loadAdmin()) { paintAdmin(); toast("Refreshed"); } };
+    if ((await loadAdmin()) && onAdminPage()) paintAdmin();
+  }
+
+  async function route() {
     openDialog?.close(null, false);
-    const seg = location.pathname.split("/")[2] || "profiles";
-    if (seg === "profiles") return renderProfiles();
+    clearInterval(admTick);
+    let seg = location.pathname.split("/")[2] || "profiles";
+    if (seg === "admin") {
+      if (me.role === "admin") return renderAdmin();
+      history.replaceState(null, "", "/app/profiles"); seg = "profiles";
+    }
+    let pick = false;
+    if (!profilesLoaded) {  // the management page does not read presets, so they load on first need
+      const here = location.pathname;
+      await loadProfiles();
+      if (location.pathname !== here) return;
+      pick = seg === "profiles" && !selected && profiles.length > 0;
+    }
+    if (seg === "profiles") {
+      if (pick) selected = profiles[0].id;
+      renderProfiles();
+      if (pick) select(selected);
+      return;
+    }
     if (seg === "settings" || seg === "account") return renderSettings();
     if (seg === "bundles") return tabsPage("bundles", "Bundles", "Share, discover and subscribe to preset bundles.",
       ["Shared", "Subscribed", "Explore"], "No bundles here", "LocalOrcaCloud doesn't host shared bundles. Import bundles in OrcaSlicer with File → Import.");
@@ -605,8 +931,8 @@
 
   document.addEventListener("click", () => document.getElementById("fmenu")?.classList.remove("open"));
   document.addEventListener("click", async e => {
-    if (!e.target.closest || !e.target.closest("#twostep-copy")) return;
-    const k = document.getElementById("twostep-key");
+    if (!e.target.closest || !e.target.closest("#twostep-copy, [data-copy]")) return;
+    const k = document.getElementById(e.target.closest("[data-copy]")?.dataset.copy || "twostep-key");
     if (k) { await copyText(k.textContent); toast("Copied"); }
   });
 
@@ -615,7 +941,7 @@
     if (r.status === 401) return toHandoff();
     if (!r.ok) return center("", "The server could not be reached. Please try again.");
     me = await r.json();
-    await loadProfiles();
+    if (!(me.role === "admin" && location.pathname.startsWith("/app/admin"))) await loadProfiles();
     if (profiles.length && location.pathname.startsWith("/app/profiles")) { selected = profiles[0].id; }
     window.onpopstate = route;
     route();

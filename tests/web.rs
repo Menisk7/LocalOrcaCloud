@@ -277,3 +277,25 @@ async fn pane_page_has_two_step_and_admin_ui() {
     let rest = body.replace("http://www.w3.org/2000/svg", "");
     assert!(!rest.contains("http://") && !rest.contains("https://"));
 }
+
+#[tokio::test]
+async fn admin_route_serves_the_pane() {
+    let (app, _, _) = test_app();
+    let resp = tower::ServiceExt::oneshot(
+        app.clone(),
+        Request::get("/app/admin").body(Body::empty()).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = String::from_utf8(
+        http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("Server management"));
+    assert!(body.contains("/web/api/admin/overview"));
+}
