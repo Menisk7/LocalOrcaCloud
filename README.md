@@ -4,6 +4,8 @@ A self-hosted replacement for **Orca Cloud**. Run one small Docker container
 on your own server and every OrcaSlicer signed in to it syncs its printer,
 filament and process presets — nothing leaves your network.
 
+And in the spirit of RAM-apocalypse when the server is running it uses about 1.3MB :)
+
 - Separate accounts for everyone in your household
 - Same sign-in window and preset sync as Orca Cloud, inside OrcaSlicer itself
 - An OrcaCloud tab that lists, shows, downloads and deletes your synced profiles
