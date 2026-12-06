@@ -65,6 +65,13 @@ fn account<'a>(overview: &'a Value, username: &str) -> Option<&'a Value> {
         .find(|a| a["username"] == username)
 }
 
+/// The keys of a JSON object, sorted.
+fn keys(v: &Value) -> Vec<&str> {
+    let mut keys: Vec<_> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    keys
+}
+
 /// One request for every admin call, aimed at the account `id`.
 fn every_call(id: &str, code: &str) -> Vec<(&'static str, String, Option<Value>)> {
     vec![
@@ -196,6 +203,8 @@ async fn users_get_403_everywhere() {
             [(state.clock)() + 3_600_000],
         )
         .unwrap();
+    let (st, _, me) = send(&app, "GET", "/web/api/me", &mallard, None).await;
+    assert_eq!((st, &me["elevated_until"]), (StatusCode::OK, &json!(0)));
     let code = code_now(&state, &secret);
     for id in [&teal_id, &mallard_id, &duck_id] {
         for (method, path, body) in every_call(id, &code) {
@@ -431,6 +440,32 @@ async fn wrong_password_does_not_burn_the_code_lockout() {
     assert_eq!(counted, (0, 0));
     let (st, _, v) = try_unlock(&app, &duck, PW, &code, json!(5)).await;
     assert_eq!(st, StatusCode::OK, "{v}");
+}
+
+#[tokio::test]
+async fn unlock_password_guessing_is_throttled() {
+    let (app, state, t) = test_app();
+    let (_, duck, secret) = admin_pane(&app, &state, &t, "duck").await;
+    advance(&t, 30_000);
+    let code = code_now(&state, &secret);
+    let too_many = (StatusCode::TOO_MANY_REQUESTS, "too_many_attempts");
+    for i in 0..10 {
+        let (st, error, _) = try_unlock(&app, &duck, "not the password", &code, json!(5)).await;
+        assert_eq!(
+            (st, error.as_str()),
+            (StatusCode::FORBIDDEN, "wrong_password_or_code"),
+            "attempt {i}"
+        );
+    }
+    let (st, error, _) = try_unlock(&app, &duck, "not the password", &code, json!(5)).await;
+    assert_eq!((st, error.as_str()), too_many);
+    // The right password and code do not get through while blocked.
+    let (st, error, _) = try_unlock(&app, &duck, PW, &code, json!(5)).await;
+    assert_eq!((st, error.as_str()), too_many);
+    assert_eq!(overview(&app, &duck).await["elevated_until"], 0);
+
+    advance(&t, 60_000);
+    unlock(&app, &state, &t, &duck, &secret, 5).await;
 }
 
 #[tokio::test]
@@ -963,6 +998,8 @@ async fn admin_never_sees_presets() {
     let (_, duck, secret) = admin_pane(&app, &state, &t, "duck").await;
     let (mallard_token, mallard) = pane_session(&app, &state, "mallard").await;
     let mallard_id = user_id(&state, "mallard");
+    // What the admin is shown while nothing is stored yet.
+    let without_presets = overview(&app, &duck).await;
 
     let content = json!({"name": "MARKER-7731 PETG", "type": "print", "note": MARKER});
     let push = json!({"id": PRESET_ID, "name": "MARKER-7731 PETG", "content": content});
@@ -994,6 +1031,31 @@ async fn admin_never_sees_presets() {
     // The owner does see them, so the marker would show up in a leak.
     let (_, own) = raw(&app, web_req("GET", "/web/api/profiles", &mallard, None)).await;
     assert!(own.contains(MARKER) && own.contains(PRESET_ID) && own.contains(ODD_ID));
+
+    // The admin is shown exactly the same as before: no content, no name and
+    // no count either. There is no field one could hide in.
+    let with_presets = overview(&app, &duck).await;
+    assert_eq!(with_presets, without_presets);
+    assert_eq!(
+        keys(&with_presets),
+        ["accounts", "elevated_until", "registration_open"]
+    );
+    let listed = with_presets["accounts"].as_array().unwrap();
+    assert_eq!(listed.len(), 2);
+    for account in listed {
+        assert_eq!(
+            keys(account),
+            [
+                "created_at",
+                "display_name",
+                "id",
+                "role",
+                "totp_enabled",
+                "username"
+            ],
+            "{account}"
+        );
+    }
 
     let mut seen = Vec::new();
     let mut look = async |method: &str, uri: String, body: Option<Value>, expect: StatusCode| {

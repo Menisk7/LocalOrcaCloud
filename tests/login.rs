@@ -392,6 +392,48 @@ async fn five_wrong_codes_lock_signin() {
 }
 
 #[tokio::test]
+async fn wrong_codes_count_for_the_signin_limiter() {
+    let (app, state, t) = test_app();
+    accounts::create_user(&state.db, NOW_MS, "duck", "Duck", PW).unwrap();
+    enable_two_step(&state, &t, "duck");
+    let wrong = || signin(&app, signin_body_totp("duck", PW, "000000"));
+    for i in 0..5 {
+        let (s, v) = wrong().await;
+        assert_eq!((s, &v), (401, &json!({"error": "bad_totp"})), "attempt {i}");
+    }
+    for i in 5..10 {
+        let (s, v) = wrong().await;
+        assert_eq!(
+            (s, &v),
+            (429, &json!({"error": "totp_locked"})),
+            "attempt {i}"
+        );
+    }
+    // Ten failed sign-ins from this address for this username: the limiter
+    // answers the next one before anything is checked.
+    let (s, v) = wrong().await;
+    assert_eq!((s, &v), (429, &json!({"error": "too_many_attempts"})));
+}
+
+#[tokio::test]
+async fn blank_totp_is_treated_as_missing() {
+    let (app, state, t) = test_app();
+    accounts::create_user(&state.db, NOW_MS, "duck", "Duck", PW).unwrap();
+    let secret = enable_two_step(&state, &t, "duck");
+    for blank in ["", "   "] {
+        let (s, v) = signin(&app, signin_body_totp("duck", PW, blank)).await;
+        assert_eq!(
+            (s, &v),
+            (401, &json!({"error": "totp_required"})),
+            "{blank:?}"
+        );
+    }
+    let good = code_now(&state, &secret);
+    let (s, v) = signin(&app, signin_body_totp("duck", PW, &good)).await;
+    assert_eq!(s, 200, "{v}");
+}
+
+#[tokio::test]
 async fn totp_required_is_not_a_failed_attempt() {
     let (app, state, t) = test_app();
     accounts::create_user(&state.db, NOW_MS, "duck", "Duck", PW).unwrap();
