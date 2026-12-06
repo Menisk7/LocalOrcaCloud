@@ -38,6 +38,17 @@ visible in `docker logs`.
 
 3. In the log, note the line `CA SHA-256 fingerprint: ...`.
 
+**Build it yourself instead** (if you prefer not to pull the published image,
+or it is not available to you): clone this repository and either build and
+tag the image, then use `image: localorcacloud` in `compose.yaml`:
+
+```sh
+docker build -t localorcacloud .
+```
+
+or replace the `image:` line in `compose.yaml` with `build: .` and run
+`docker compose up -d --build`.
+
 Ports: `8443` is the HTTPS API; `8080` is plain HTTP and serves only the CA
 certificate and a short help page. Data lives in the `loc_data` volume
 (`/data` in the container).
@@ -59,6 +70,7 @@ trust this CA once. (It stays the same across restarts and when you change
      "Trusted Root Certification Authorities", Finish.
    - **Linux (Debian/Ubuntu):** copy it to `/usr/local/share/ca-certificates/LocalOrcaCloud-CA.crt`
      (the extension must be `.crt`) and run `sudo update-ca-certificates`.
+   - **Linux (Fedora/RHEL):** `sudo trust anchor --store ca.crt`.
    - **macOS:** open it in Keychain Access, add it to the **System** keychain,
      then open the certificate, Trust, "Always Trust".
 
@@ -85,7 +97,13 @@ names from `LOC_HOSTNAMES`:
 "orca_api_url": "https://orca.lan:8443",
 "orca_auth_url": "https://orca.lan:8443",
 "orca_cloud_url": "https://orca.lan:8443",
+"orca_pub_key": "local",
 ```
+
+The URLs must have **no trailing slash**: with one, Orca requests
+`//api/v1/...` and every call fails with 404. `orca_pub_key` is optional;
+the server ignores its value, but setting it silences Orca's
+"apikey header MISSING" warning in its log.
 
 Start OrcaSlicer, open the Login dialog and create an account (or sign in).
 Use the same account on every PC that should share presets.
@@ -118,9 +136,19 @@ orca.example.com {
 }
 ```
 
-Use `https://orca.example.com` for the three `orca_*_url` settings. Do not
-publish port 8080 beyond the proxy: with `LOC_TLS=off` tokens and presets
-cross the network unencrypted, and the server logs a warning saying so.
+The proxy must reach the container: either run it on the same Docker network
+as `localorcacloud` (as the Caddy snippet assumes), or publish the port to
+the host's loopback only and proxy to `127.0.0.1:8080`:
+
+```yaml
+    ports:
+      - "127.0.0.1:8080:8080"
+```
+
+Use `https://orca.example.com` (no trailing slash) for the three
+`orca_*_url` settings. Do not publish port 8080 beyond the proxy: with
+`LOC_TLS=off` tokens and presets cross the network unencrypted, and the
+server logs a warning saying so.
 
 ## Configuration
 
@@ -161,8 +189,9 @@ everywhere. `delete-user` removes the account and all its presets.
 
 ## Backup
 
-Everything is in the volume: the database (`localorcacloud.db`), the signing
-secret, and the CA under `tls/`. Stop the container and copy the volume:
+Everything is in the volume: the database (`localorcacloud.db`, which also
+holds the token signing secret) and the CA under `tls/`. Stop the container
+and copy the volume:
 
 ```sh
 docker compose stop
@@ -173,9 +202,15 @@ docker compose start
 
 (The volume name is prefixed with your compose project name; check
 `docker volume ls`.) Restoring the whole volume, CA included, means PCs do
-not need to re-install the certificate. Alternatively, with the `sqlite3`
-tool, `sqlite3 localorcacloud.db ".backup backup.db"` takes a consistent copy
-of the database while it is running (it does not include the CA).
+not need to re-install the certificate. Alternatively, `sqlite3` can take a
+consistent copy of the database while the server runs (it does not include
+the CA). The image has no shell or `sqlite3`, so run it **on the host**
+against the volume's directory (`docker volume inspect` shows it), for
+example `sudo sqlite3 /var/lib/docker/volumes/localorcacloud_loc_data/_data/localorcacloud.db ".backup backup.db"`.
+
+If you use a bind mount instead of the named volume, the directory must be
+owned by the container user before the first start:
+`sudo chown 65532:65532 ./data`.
 
 ## Security notes
 
@@ -203,6 +238,11 @@ docker build -t localorcacloud:dev .
 
 Images for `linux/amd64` and `linux/arm64` are published to
 `ghcr.io/menisk7/localorcacloud` by the GitHub Actions workflow.
+
+**Maintainer note:** GHCR creates the package as private on the first CI
+push. After the first successful run, set the package's visibility to
+**Public** (GitHub, Packages, `localorcacloud`, Package settings, Change
+visibility), otherwise `docker compose pull` fails for everyone else.
 
 ## Licence
 
