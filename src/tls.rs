@@ -101,7 +101,7 @@ pub struct CertPaths {
     pub server_key: PathBuf,
 }
 
-pub(crate) fn write_file(path: &Path, bytes: &[u8], mode: u32) -> anyhow::Result<()> {
+fn write_file(path: &Path, bytes: &[u8], mode: u32) -> anyhow::Result<()> {
     // Write to a private temp file, then rename, so a crash never leaves a
     // half-written certificate or key.
     let tmp = path.with_extension("tmp");

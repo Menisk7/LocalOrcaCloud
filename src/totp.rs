@@ -139,28 +139,54 @@ pub fn open(key: &MfaKey, user_id: &str, sealed: &[u8]) -> Option<Vec<u8>> {
         .ok()
 }
 
-/// The key in `<data_dir>/mfa.key`, created with a random value on first use.
+/// The key in `<data_dir>/mfa.key`, created with a random value if the file
+/// does not exist yet. Always returns what is on disk, even when another
+/// process creates the file at the same moment. Meant to be called once, at
+/// server start, and the result passed around.
 pub fn load_or_create_key(data_dir: &std::path::Path) -> anyhow::Result<MfaKey> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
     let path = data_dir.join(KEY_FILE);
-    match std::fs::read(&path) {
-        Ok(bytes) => {
-            let Ok(key) = MfaKey::try_from(bytes.as_slice()) else {
-                bail!(
+    // A concurrent creator may be between creating the file and writing the
+    // key; give it a moment before calling the file the wrong length.
+    let mut attempts = 0;
+    loop {
+        match std::fs::read(&path) {
+            Ok(bytes) => match MfaKey::try_from(bytes.as_slice()) {
+                Ok(key) => return Ok(key),
+                Err(_) if attempts < 20 => {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                }
+                Err(_) => bail!(
                     "{} must be exactly {} bytes, found {}",
                     path.display(),
                     std::mem::size_of::<MfaKey>(),
                     bytes.len()
-                );
-            };
-            Ok(key)
+                ),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let mut key = MfaKey::default();
-            rand::rngs::OsRng.fill_bytes(&mut key);
-            crate::tls::write_file(&path, &key, 0o600)?;
-            Ok(key)
+        let mut key = MfaKey::default();
+        rand::rngs::OsRng.fill_bytes(&mut key);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                f.write_all(&key)?;
+                f.sync_all()?;
+                return Ok(key);
+            }
+            // Someone else just created it: read theirs.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
         }
-        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
 }
 
@@ -242,5 +268,30 @@ mod tests {
         std::fs::write(&path, b"short").unwrap();
         let err = load_or_create_key(dir.path()).unwrap_err();
         assert!(err.to_string().contains("mfa.key"), "{err}");
+    }
+
+    #[test]
+    fn concurrent_first_use_returns_one_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let keys: Vec<MfaKey> = (0..8)
+            .map(|_| {
+                let p = dir.path().to_path_buf();
+                std::thread::spawn(move || load_or_create_key(&p).unwrap())
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect();
+        let path = dir.path().join("mfa.key");
+        let on_disk = std::fs::read(&path).unwrap();
+        assert_eq!(on_disk.len(), 32);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        for k in keys {
+            assert_eq!(k.as_slice(), on_disk.as_slice());
+        }
     }
 }
