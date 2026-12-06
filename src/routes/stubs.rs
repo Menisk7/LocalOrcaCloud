@@ -120,7 +120,7 @@ async fn info() -> Response {
 }
 
 /// No auth on purpose: a new Orca call must always show up in the logs.
-async fn unhandled(req: Request) -> Response {
+pub(crate) async fn unhandled(req: Request) -> Response {
     tracing::info!(
         method = %req.method(),
         path = %req.uri().path(),

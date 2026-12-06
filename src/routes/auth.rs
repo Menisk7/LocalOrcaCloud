@@ -3,6 +3,7 @@
 use crate::{
     accounts,
     app::{AppState, bearer, blocking, internal_error, unauthorized},
+    routes::stubs::unhandled,
     tokens::{self, TokenError},
 };
 use axum::{
@@ -20,8 +21,9 @@ const AUTH_BODY_LIMIT: usize = 16 * 1024;
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/auth/v1/token", post(token))
-        .route("/auth/v1/logout", post(logout))
+        // Wrong methods: logged 404 like any other unexpected Orca call.
+        .route("/auth/v1/token", post(token).fallback(unhandled))
+        .route("/auth/v1/logout", post(logout).fallback(unhandled))
         .layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT))
 }
 
