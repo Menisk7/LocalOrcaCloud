@@ -67,6 +67,12 @@ pub enum AccountError {
     NotFound,
     #[error("two-step verification is not turned on for this account")]
     NeedsTwoStep,
+    #[error("a two-step code is required")]
+    TotpRequired,
+    #[error("wrong two-step code")]
+    BadTotp,
+    #[error("too many wrong two-step codes")]
+    TotpLocked,
     #[error("internal error: {0}")]
     Internal(anyhow::Error),
 }

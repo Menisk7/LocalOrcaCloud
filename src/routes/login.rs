@@ -6,7 +6,7 @@
 use crate::{
     accounts::{self, AccountError},
     app::{AppState, blocking, internal_error},
-    tokens,
+    tokens, twostep,
 };
 use axum::{
     Json, Router,
@@ -147,7 +147,7 @@ where
 {
     limiter.record_failure(ip, username, now);
     let result = hash_blocking(sem, f).await;
-    if matches!(result, Ok(Ok(_))) {
+    if matches!(result, Ok(Ok(_) | Err(AccountError::TotpRequired))) {
         limiter.forgive(ip, username, now);
     }
     result
@@ -231,6 +231,8 @@ struct SigninBody {
     code_challenge: String,
     #[serde(default)]
     code_challenge_method: String,
+    #[serde(default)]
+    totp: String,
 }
 
 #[derive(Deserialize)]
@@ -312,6 +314,7 @@ async fn signin(State(state): State<AppState>, req: Request) -> Response {
     let username = body.username.clone();
     let db = state.db.clone();
     let challenge = body.code_challenge;
+    let mfa_key = state.mfa_key.clone();
     let result = limited_signin(
         &state.login_limiter,
         &HASH_PERMITS,
@@ -319,6 +322,20 @@ async fn signin(State(state): State<AppState>, req: Request) -> Response {
         now,
         move || {
             let user = accounts::verify_login(&db, &body.username, &body.password)?;
+            if twostep::is_enabled(&db, &user.id)? {
+                if body.totp.trim().is_empty() {
+                    return Err(AccountError::TotpRequired);
+                }
+                twostep::check_code(&db, &mfa_key, now, &user.id, &body.totp).map_err(
+                    |e| match e {
+                        twostep::CodeError::Locked => AccountError::TotpLocked,
+                        twostep::CodeError::Internal => {
+                            AccountError::Internal(anyhow::anyhow!("checking two-step code failed"))
+                        }
+                        _ => AccountError::BadTotp,
+                    },
+                )?;
+            }
             tokens::issue_auth_code(&db, now, &user.id, &challenge).map_err(code_error)
         },
     )
@@ -330,6 +347,9 @@ async fn signin(State(state): State<AppState>, req: Request) -> Response {
             tracing::error!("sign-in failed: {e}");
             internal_error()
         }
+        Ok(Err(AccountError::TotpRequired)) => error(StatusCode::UNAUTHORIZED, "totp_required"),
+        Ok(Err(AccountError::BadTotp)) => error(StatusCode::UNAUTHORIZED, "bad_totp"),
+        Ok(Err(AccountError::TotpLocked)) => error(StatusCode::TOO_MANY_REQUESTS, "totp_locked"),
         Ok(Err(_)) => error(StatusCode::UNAUTHORIZED, "bad_credentials"),
     }
 }

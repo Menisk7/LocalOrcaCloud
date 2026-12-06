@@ -20,6 +20,19 @@ fn signin_body(username: &str, password: &str) -> serde_json::Value {
            "code_challenge": CHALLENGE, "code_challenge_method": "S256", "state": "st"})
 }
 
+fn signin_body_totp(username: &str, password: &str, code: &str) -> serde_json::Value {
+    let mut b = signin_body(username, password);
+    b["totp"] = json!(code);
+    b
+}
+
+async fn signin(app: &axum::Router, body: serde_json::Value) -> (u16, serde_json::Value) {
+    let (s, _, v) = call(app, json_post("/orcaslicer-login/api/signin", body)).await;
+    (s.as_u16(), v)
+}
+
+const PW: &str = "correct horse battery";
+
 #[tokio::test]
 async fn page_is_self_contained() {
     let (app, _, _) = test_app();
@@ -323,4 +336,84 @@ async fn admin_close_signup_applies_without_restart() {
             .0,
         StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn two_step_signin_needs_the_code() {
+    let (app, state, t) = test_app();
+    accounts::create_user(&state.db, NOW_MS, "duck", "Duck", PW).unwrap();
+    let secret = enable_two_step(&state, &t, "duck");
+
+    let (s, v) = signin(&app, signin_body("duck", PW)).await;
+    assert_eq!((s, &v), (401, &json!({"error": "totp_required"})));
+    assert!(v.get("code").is_none());
+
+    let good = code_now(&state, &secret);
+    let (s, v) = signin(&app, signin_body_totp("duck", "wrong password", &good)).await;
+    assert_eq!((s, &v), (401, &json!({"error": "bad_credentials"})));
+
+    let (s, v) = signin(&app, signin_body_totp("duck", PW, "000000")).await;
+    assert_eq!((s, &v), (401, &json!({"error": "bad_totp"})));
+    assert!(v.get("code").is_none());
+
+    let (s, v) = signin(&app, signin_body_totp("duck", PW, &good)).await;
+    assert_eq!(s, 200, "{v}");
+    assert!(v["code"].as_str().is_some_and(|c| !c.is_empty()));
+}
+
+#[tokio::test]
+async fn signin_code_cannot_be_replayed() {
+    let (app, state, t) = test_app();
+    accounts::create_user(&state.db, NOW_MS, "duck", "Duck", PW).unwrap();
+    let secret = enable_two_step(&state, &t, "duck");
+    let good = code_now(&state, &secret);
+    let (s, _) = signin(&app, signin_body_totp("duck", PW, &good)).await;
+    assert_eq!(s, 200);
+    let (s, v) = signin(&app, signin_body_totp("duck", PW, &good)).await;
+    assert_eq!((s, &v), (401, &json!({"error": "bad_totp"})));
+}
+
+#[tokio::test]
+async fn five_wrong_codes_lock_signin() {
+    let (app, state, t) = test_app();
+    accounts::create_user(&state.db, NOW_MS, "duck", "Duck", PW).unwrap();
+    let secret = enable_two_step(&state, &t, "duck");
+    for i in 0..5 {
+        let (s, v) = signin(&app, signin_body_totp("duck", PW, "000000")).await;
+        assert_eq!((s, &v), (401, &json!({"error": "bad_totp"})), "attempt {i}");
+    }
+    let good = code_now(&state, &secret);
+    let (s, v) = signin(&app, signin_body_totp("duck", PW, &good)).await;
+    assert_eq!((s, &v), (429, &json!({"error": "totp_locked"})));
+    advance(&t, 15 * 60_000 + 1);
+    let good = code_now(&state, &secret);
+    let (s, v) = signin(&app, signin_body_totp("duck", PW, &good)).await;
+    assert_eq!(s, 200, "{v}");
+}
+
+#[tokio::test]
+async fn totp_required_is_not_a_failed_attempt() {
+    let (app, state, t) = test_app();
+    accounts::create_user(&state.db, NOW_MS, "duck", "Duck", PW).unwrap();
+    let secret = enable_two_step(&state, &t, "duck");
+    for i in 0..20 {
+        let (s, v) = signin(&app, signin_body("duck", PW)).await;
+        assert_eq!(
+            (s, &v),
+            (401, &json!({"error": "totp_required"})),
+            "attempt {i}"
+        );
+    }
+    let good = code_now(&state, &secret);
+    let (s, v) = signin(&app, signin_body_totp("duck", PW, &good)).await;
+    assert_eq!(s, 200, "{v}");
+}
+
+#[tokio::test]
+async fn accounts_without_two_step_ignore_totp() {
+    let (app, state, _) = test_app();
+    accounts::create_user(&state.db, NOW_MS, "duck", "Duck", PW).unwrap();
+    let (s, v) = signin(&app, signin_body_totp("duck", PW, "123456")).await;
+    assert_eq!(s, 200, "{v}");
+    assert!(v["code"].as_str().is_some());
 }
