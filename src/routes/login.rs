@@ -209,8 +209,16 @@ async fn page() -> Response {
         .into_response()
 }
 
+async fn registration_open(state: &AppState) -> Result<bool, Response> {
+    let (db, default) = (state.db.clone(), state.registration_open);
+    blocking(move || crate::settings::registration_open(&db, default)).await
+}
+
 async fn config(State(state): State<AppState>) -> Response {
-    Json(json!({"registration_open": state.registration_open})).into_response()
+    match registration_open(&state).await {
+        Ok(open) => Json(json!({"registration_open": open})).into_response(),
+        Err(r) => r,
+    }
 }
 
 #[derive(Deserialize)]
@@ -332,8 +340,10 @@ async fn signup(State(state): State<AppState>, req: Request) -> Response {
         Ok(b) => b,
         Err(r) => return r,
     };
-    if !state.registration_open {
-        return error(StatusCode::FORBIDDEN, "registration_closed");
+    match registration_open(&state).await {
+        Ok(true) => {}
+        Ok(false) => return error(StatusCode::FORBIDDEN, "registration_closed"),
+        Err(r) => return r,
     }
     if let Err(r) = check_challenge(&body.code_challenge_method, &body.code_challenge) {
         return r;

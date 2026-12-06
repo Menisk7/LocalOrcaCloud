@@ -288,3 +288,39 @@ async fn signup_attempts_are_capped_per_ip() {
     let (s, _, _) = call(&app, from_ip(req, a)).await;
     assert_eq!(s, 200);
 }
+
+#[tokio::test]
+async fn admin_close_signup_applies_without_restart() {
+    use axum::http::StatusCode;
+    let (app, state, _) = test_app(); // started with registration open
+    localorcacloud::settings::set_registration(&state.db, false).unwrap();
+    let (s, _, v) = call(
+        &app,
+        Request::get("/orcaslicer-login/api/config")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        (s, v),
+        (StatusCode::OK, json!({"registration_open": false}))
+    );
+    let body = json!({"username": "late", "display_name": "", "password": "long enough pw",
+        "code_challenge": CHALLENGE, "code_challenge_method": "S256", "state": "s"});
+    let (s, _, v) = call(
+        &app,
+        json_post("/orcaslicer-login/api/signup", body.clone()),
+    )
+    .await;
+    assert_eq!(
+        (s, v["error"].as_str()),
+        (StatusCode::FORBIDDEN, Some("registration_closed"))
+    );
+    localorcacloud::settings::set_registration(&state.db, true).unwrap();
+    assert_eq!(
+        call(&app, json_post("/orcaslicer-login/api/signup", body))
+            .await
+            .0,
+        StatusCode::OK
+    );
+}
