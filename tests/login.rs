@@ -229,3 +229,62 @@ async fn eleventh_failed_signin_is_429() {
     let (s, _, _) = call(&app, bad()).await;
     assert_eq!(s, 401);
 }
+
+fn from_ip(mut req: Request<Body>, ip: [u8; 4]) -> Request<Body> {
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            ip, 40000,
+        ))));
+    req
+}
+
+#[tokio::test]
+async fn per_ip_failure_cap_spans_usernames() {
+    let (app, _, _) = test_app();
+    let a = [10, 0, 0, 1];
+    for i in 0..30 {
+        let req = json_post(
+            "/orcaslicer-login/api/signin",
+            signin_body(&format!("user{i}"), "wrong"),
+        );
+        let (s, _, _) = call(&app, from_ip(req, a)).await;
+        assert_eq!(s, 401, "attempt {i}");
+    }
+    let req = json_post(
+        "/orcaslicer-login/api/signin",
+        signin_body("fresh", "wrong"),
+    );
+    let (s, _, v) = call(&app, from_ip(req, a)).await;
+    assert_eq!(s, 429);
+    assert_eq!(v, json!({"error": "too_many_attempts"}));
+    let req = json_post(
+        "/orcaslicer-login/api/signin",
+        signin_body("fresh", "wrong"),
+    );
+    let (s, _, _) = call(&app, from_ip(req, [10, 0, 0, 2])).await;
+    assert_eq!(s, 401);
+}
+
+#[tokio::test]
+async fn signup_attempts_are_capped_per_ip() {
+    let (app, _, t) = test_app();
+    let a = [10, 0, 0, 1];
+    for i in 0..10 {
+        let mut b = signup_body(&format!("user{i}"), "S256");
+        b["password"] = json!("short");
+        let req = json_post("/orcaslicer-login/api/signup", b);
+        let (s, _, _) = call(&app, from_ip(req, a)).await;
+        assert_eq!(s, 400, "attempt {i}");
+    }
+    let req = json_post("/orcaslicer-login/api/signup", signup_body("late", "S256"));
+    let (s, _, v) = call(&app, from_ip(req, a)).await;
+    assert_eq!(s, 429);
+    assert_eq!(v, json!({"error": "too_many_attempts"}));
+    let req = json_post("/orcaslicer-login/api/signup", signup_body("other", "S256"));
+    let (s, _, _) = call(&app, from_ip(req, [10, 0, 0, 2])).await;
+    assert_eq!(s, 200);
+    t.fetch_add(600_001, Ordering::SeqCst);
+    let req = json_post("/orcaslicer-login/api/signup", signup_body("late", "S256"));
+    let (s, _, _) = call(&app, from_ip(req, a)).await;
+    assert_eq!(s, 200);
+}

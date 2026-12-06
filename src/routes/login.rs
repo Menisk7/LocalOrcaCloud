@@ -17,49 +17,116 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::{collections::HashMap, net::SocketAddr, sync::Mutex};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{Mutex, MutexGuard, PoisonError},
+};
+use tokio::sync::Semaphore;
 
 const BODY_LIMIT: usize = 16 * 1024;
+/// Failed sign-ins per (client IP, lower-cased username) per window.
 const MAX_FAILURES: usize = 10;
+/// Failed sign-ins per client IP, across usernames, per window.
+const MAX_IP_FAILURES: usize = 30;
 const WINDOW_MS: i64 = 60_000;
+/// Sign-up attempts per client IP per signup window.
+const MAX_SIGNUPS: usize = 10;
+const SIGNUP_WINDOW_MS: i64 = 600_000;
 const SWEEP_THRESHOLD: usize = 1024;
 const CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'";
 const PAGE: &str = include_str!("../assets/login.html");
 
-/// In-memory limiter: at most 10 failed sign-ins per rolling 60 s per
-/// (client IP, lower-cased username). Successes are not recorded.
-#[derive(Default)]
-pub struct Limiter {
-    failures: Mutex<HashMap<String, Vec<i64>>>,
+/// Argon2 costs ~19 MiB per hash: bound how many run at once so a burst of
+/// sign-ins / sign-ups cannot exhaust memory.
+static HASH_PERMITS: Semaphore = Semaphore::const_new(4);
+
+/// Timestamps of recent events per key within a rolling window.
+struct Recent {
+    window_ms: i64,
+    hits: Mutex<HashMap<String, Vec<i64>>>,
 }
 
-impl Limiter {
-    /// True when the key already has the maximum number of recent failures.
-    fn is_blocked(&self, key: &str, now_ms: i64) -> bool {
-        let mut map = self.failures.lock().unwrap();
-        if map.len() > SWEEP_THRESHOLD {
-            map.retain(|_, v| v.iter().any(|t| *t > now_ms - WINDOW_MS));
-        }
-        match map.get_mut(key) {
-            Some(v) => {
-                v.retain(|t| *t > now_ms - WINDOW_MS);
-                let blocked = v.len() >= MAX_FAILURES;
-                if v.is_empty() {
-                    map.remove(key);
-                }
-                blocked
-            }
-            None => false,
+impl Recent {
+    fn new(window_ms: i64) -> Self {
+        Recent {
+            window_ms,
+            hits: Mutex::default(),
         }
     }
 
-    fn record_failure(&self, key: &str, now_ms: i64) {
-        self.failures
-            .lock()
-            .unwrap()
-            .entry(key.to_string())
-            .or_default()
-            .push(now_ms);
+    fn map(&self) -> MutexGuard<'_, HashMap<String, Vec<i64>>> {
+        self.hits.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Number of events for `key` inside the window ending at `now_ms`.
+    fn count(&self, key: &str, now_ms: i64) -> usize {
+        let cutoff = now_ms - self.window_ms;
+        let mut map = self.map();
+        if map.len() > SWEEP_THRESHOLD {
+            map.retain(|_, v| v.iter().any(|t| *t > cutoff));
+        }
+        match map.get_mut(key) {
+            Some(v) => {
+                v.retain(|t| *t > cutoff);
+                let n = v.len();
+                if n == 0 {
+                    map.remove(key);
+                }
+                n
+            }
+            None => 0,
+        }
+    }
+
+    fn record(&self, key: &str, now_ms: i64) {
+        self.map().entry(key.to_string()).or_default().push(now_ms);
+    }
+}
+
+/// In-memory limits: failed sign-ins per (IP, username) and per IP within
+/// 60 s, and sign-up attempts per IP within 10 min. Successful sign-ins are
+/// not recorded.
+pub struct Limiter {
+    failures: Recent,
+    signups: Recent,
+}
+
+impl Default for Limiter {
+    fn default() -> Self {
+        Limiter {
+            failures: Recent::new(WINDOW_MS),
+            signups: Recent::new(SIGNUP_WINDOW_MS),
+        }
+    }
+}
+
+fn ip_key(ip: &str) -> String {
+    format!("ip|{ip}")
+}
+
+fn user_key(ip: &str, username: &str) -> String {
+    format!("user|{ip}|{}", username.to_ascii_lowercase())
+}
+
+impl Limiter {
+    fn signin_blocked(&self, ip: &str, username: &str, now_ms: i64) -> bool {
+        self.failures.count(&user_key(ip, username), now_ms) >= MAX_FAILURES
+            || self.failures.count(&ip_key(ip), now_ms) >= MAX_IP_FAILURES
+    }
+
+    fn record_failure(&self, ip: &str, username: &str, now_ms: i64) {
+        self.failures.record(&user_key(ip, username), now_ms);
+        self.failures.record(&ip_key(ip), now_ms);
+    }
+
+    /// Counts this sign-up attempt; false when the IP is over its limit.
+    fn allow_signup(&self, ip: &str, now_ms: i64) -> bool {
+        if self.signups.count(ip, now_ms) >= MAX_SIGNUPS {
+            return false;
+        }
+        self.signups.record(ip, now_ms);
+        true
     }
 }
 
@@ -137,6 +204,10 @@ fn check_challenge(method: &str, challenge: &str) -> Result<(), Response> {
     }
 }
 
+fn too_many() -> Response {
+    error(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts")
+}
+
 fn code_error(_: tokens::TokenError) -> AccountError {
     AccountError::Internal(anyhow::anyhow!("storing auth code failed"))
 }
@@ -169,12 +240,15 @@ async fn signin(State(state): State<AppState>, req: Request) -> Response {
         return r;
     }
     let now = (state.clock)();
-    let key = format!("{ip}|{}", body.username.to_ascii_lowercase());
-    if state.login_limiter.is_blocked(&key, now) {
-        return error(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts");
+    if state.login_limiter.signin_blocked(&ip, &body.username, now) {
+        return too_many();
     }
+    let username = body.username.clone();
     let db = state.db.clone();
     let challenge = body.code_challenge;
+    let Ok(_permit) = HASH_PERMITS.acquire().await else {
+        return internal_error();
+    };
     let result = blocking(move || {
         let user = accounts::verify_login(&db, &body.username, &body.password)?;
         tokens::issue_auth_code(&db, now, &user.id, &challenge).map_err(code_error)
@@ -188,13 +262,14 @@ async fn signin(State(state): State<AppState>, req: Request) -> Response {
             internal_error()
         }
         Ok(Err(_)) => {
-            state.login_limiter.record_failure(&key, now);
+            state.login_limiter.record_failure(&ip, &username, now);
             error(StatusCode::UNAUTHORIZED, "bad_credentials")
         }
     }
 }
 
 async fn signup(State(state): State<AppState>, req: Request) -> Response {
+    let ip = client_ip(&req);
     let body: SignupBody = match read_json(req).await {
         Ok(b) => b,
         Err(r) => return r,
@@ -206,7 +281,13 @@ async fn signup(State(state): State<AppState>, req: Request) -> Response {
         return r;
     }
     let now = (state.clock)();
+    if !state.login_limiter.allow_signup(&ip, now) {
+        return too_many();
+    }
     let db = state.db.clone();
+    let Ok(_permit) = HASH_PERMITS.acquire().await else {
+        return internal_error();
+    };
     let result = blocking(move || {
         let display = if body.display_name.trim().is_empty() {
             body.username.trim()

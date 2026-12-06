@@ -139,8 +139,11 @@ cross the network unencrypted, and the server logs a warning saying so.
 While `LOC_REGISTRATION=open`, anyone who can reach the server can create an
 account. Create the accounts you need, then set `LOC_REGISTRATION=closed` and
 recreate the container (`docker compose up -d`). Existing accounts can still
-sign in. Note that sign-in attempts are rate limited but **account creation is
-not**, so do not leave registration open on a network you do not trust.
+sign in. Sign-in failures are rate limited (10 per minute per IP and
+username, 30 per minute per IP across usernames) and account creation is
+limited to 10 attempts per IP per 10 minutes, but do not leave registration
+open on a network you do not trust: anyone who reaches the server can still
+create accounts slowly.
 
 ## Administration
 
@@ -186,7 +189,10 @@ of the database while it is running (it does not include the CA).
 - Plain HTTP (`LOC_TLS=off` without a TLS-terminating proxy) sends tokens and
   presets in clear text. Use it only on a network you trust completely.
 - Do not expose this server to the internet unless you have thought about it:
-  there is no account-creation rate limit (see above).
+  rate limits are per client IP and in memory only (see above), so close
+  registration first.
+- At most four password hashes run at once, which bounds memory use under a
+  burst of sign-in or sign-up requests (extra requests wait their turn).
 
 ## Building
 
