@@ -1,0 +1,202 @@
+mod common;
+
+use axum::{
+    Router,
+    body::Body,
+    http::{Request, StatusCode, header},
+};
+use common::*;
+use serde_json::json;
+
+const PID: &str = "6f0c1d2e-3a4b-4c5d-8e9f-0a1b2c3d4e5f";
+
+/// Desktop mints a handoff, the pane trades it for a cookie. Returns (access_token, cookie).
+async fn pane_session(app: &Router, state: &localorcacloud::app::AppState) -> (String, String) {
+    let s = sign_in(app, state, "duck").await;
+    let token = s["access_token"].as_str().unwrap().to_string();
+    let (st, _, v) = call(
+        app,
+        authed("POST", "/api/v1/account/web-session-handoff", &token, None),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let th = v["token_hash"].as_str().unwrap().to_string();
+    let req = Request::post("/web/api/session")
+        .header("x-loc-web", "1")
+        .header("content-type", "application/json")
+        .body(Body::from(json!({"token_hash": th}).to_string()))
+        .unwrap();
+    let (st, h, _) = call(app, req).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let set = h[header::SET_COOKIE].to_str().unwrap();
+    assert!(set.contains("HttpOnly") && set.contains("SameSite=Lax"));
+    // single use
+    let again = Request::post("/web/api/session")
+        .header("x-loc-web", "1")
+        .body(Body::from(json!({"token_hash": th}).to_string()))
+        .unwrap();
+    assert_eq!(call(app, again).await.0, StatusCode::UNAUTHORIZED);
+    (token, set.split(';').next().unwrap().to_string())
+}
+
+fn web(method: &str, uri: &str, cookie: &str, csrf: bool) -> Request<Body> {
+    let mut b = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::COOKIE, cookie);
+    if csrf {
+        b = b.header("x-loc-web", "1");
+    }
+    b.body(Body::empty()).unwrap()
+}
+
+#[tokio::test]
+async fn handoff_requires_desktop_token() {
+    let (app, _, _) = test_app();
+    let req = Request::post("/api/v1/account/web-session-handoff")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(call(&app, req).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn pane_lists_views_and_deletes_profiles() {
+    let (app, state, _) = test_app();
+    let (token, cookie) = pane_session(&app, &state).await;
+    let push = json!({"id": PID, "name": "PETG fast",
+        "content": {"name": "PETG fast", "type": "filament", "inherits": "Generic PETG", "nozzle_temperature": ["245"]}});
+    assert_eq!(
+        call(
+            &app,
+            authed("POST", "/api/v1/sync/push", &token, Some(push))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    let (st, _, me) = call(&app, web("GET", "/web/api/me", &cookie, false)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(me["username"], "duck");
+
+    let (_, _, list) = call(&app, web("GET", "/web/api/profiles", &cookie, false)).await;
+    assert_eq!(list["data"][0]["name"], "PETG fast");
+    assert_eq!(list["data"][0]["type"], "filament");
+    assert_eq!(list["data"][0]["inherits"], "Generic PETG");
+
+    let (_, _, one) = call(
+        &app,
+        web("GET", &format!("/web/api/profiles/{PID}"), &cookie, false),
+    )
+    .await;
+    assert_eq!(one["content"]["nozzle_temperature"], json!(["245"]));
+
+    // Delete needs the header (no cross-site form can send it)...
+    assert_eq!(
+        call(
+            &app,
+            web(
+                "DELETE",
+                &format!("/web/api/profiles/{PID}"),
+                &cookie,
+                false
+            )
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            &app,
+            web("DELETE", &format!("/web/api/profiles/{PID}"), &cookie, true)
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    // ...and reaches OrcaSlicer as a normal sync delete.
+    let (_, _, pull) = call(
+        &app,
+        authed("GET", "/api/v1/sync/pull?cursor=1", &token, None),
+    )
+    .await;
+    assert_eq!(pull["deletes"], json!([PID]));
+    let (_, _, list) = call(&app, web("GET", "/web/api/profiles", &cookie, false)).await;
+    assert_eq!(list["data"], json!([]));
+}
+
+#[tokio::test]
+async fn pane_api_needs_cookie_and_signout_ends_it() {
+    let (app, state, _) = test_app();
+    let (_, cookie) = pane_session(&app, &state).await;
+    let req = Request::get("/web/api/profiles")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(call(&app, req).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        call(&app, web("POST", "/web/api/signout", &cookie, true))
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(&app, web("GET", "/web/api/me", &cookie, false))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn password_change_checks_current() {
+    let (app, state, _) = test_app();
+    let (_, cookie) = pane_session(&app, &state).await;
+    let pw = |cur: &str, new: &str| {
+        Request::post("/web/api/password")
+            .header(header::COOKIE, cookie.as_str())
+            .header("x-loc-web", "1")
+            .body(Body::from(json!({"current": cur, "new": new}).to_string()))
+            .unwrap()
+    };
+    let (st, _, v) = call(&app, pw("wrong one!!", "new password 123")).await;
+    assert_eq!(
+        (st, v["error"].as_str()),
+        (StatusCode::FORBIDDEN, Some("wrong_password"))
+    );
+    let (st, _, v) = call(&app, pw("correct horse battery", "short")).await;
+    assert_eq!(
+        (st, v["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("weak_password"))
+    );
+    assert_eq!(
+        call(&app, pw("correct horse battery", "new password 123"))
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(localorcacloud::accounts::verify_login(&state.db, "duck", "new password 123").is_ok());
+}
+
+#[tokio::test]
+async fn expired_handoff_is_rejected() {
+    let (app, state, clock) = test_app();
+    let s = sign_in(&app, &state, "duck").await;
+    let token = s["access_token"].as_str().unwrap();
+    let (_, _, v) = call(
+        &app,
+        authed("POST", "/api/v1/account/web-session-handoff", token, None),
+    )
+    .await;
+    clock.fetch_add(
+        localorcacloud::web::HANDOFF_TTL_MS + 1,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    let req = Request::post("/web/api/session")
+        .header("x-loc-web", "1")
+        .body(Body::from(
+            json!({"token_hash": v["token_hash"]}).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(call(&app, req).await.0, StatusCode::UNAUTHORIZED);
+}

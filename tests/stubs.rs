@@ -150,17 +150,6 @@ async fn printers_empty() {
 }
 
 #[tokio::test]
-async fn web_session_handoff_404() {
-    check(
-        "POST",
-        "/api/v1/account/web-session-handoff",
-        StatusCode::NOT_FOUND,
-        json!({"status": "failed"}),
-    )
-    .await;
-}
-
-#[tokio::test]
 async fn unknown_api_route_404_failed() {
     check(
         "GET",
@@ -225,7 +214,7 @@ async fn cloud_pane_pages_render() {
                 .to_vec(),
         )
         .unwrap();
-        assert!(body.contains("LocalOrcaCloud is running"), "{uri}");
+        assert!(body.contains("request_web_session"), "{uri}");
         assert!(!body.contains("http://") && !body.contains("https://"));
     }
 }
