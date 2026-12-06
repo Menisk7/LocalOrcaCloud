@@ -39,6 +39,15 @@ CREATE TABLE IF NOT EXISTS profiles(
   deleted INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(user_id, id));
 CREATE INDEX IF NOT EXISTS idx_profiles_user_updated ON profiles(user_id, updated_time);
+CREATE TABLE IF NOT EXISTS web_handoffs(
+  token_hash TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
+  expires_at INTEGER NOT NULL,
+  used INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS web_sessions(
+  token_hash TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
+  expires_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS meta(
   key TEXT PRIMARY KEY,
   value BLOB NOT NULL);

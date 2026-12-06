@@ -163,6 +163,36 @@ pub fn list_users(db: &Db) -> Vec<User> {
         .unwrap_or_default()
 }
 
+/// Replaces the password of `user_id` after checking `current`. Desktop
+/// sessions are kept, so OrcaSlicer stays signed in.
+pub fn change_password(
+    db: &Db,
+    user_id: &str,
+    current: &str,
+    new: &str,
+) -> Result<(), AccountError> {
+    if new.chars().count() < 10 {
+        return Err(AccountError::WeakPassword);
+    }
+    let hash: String = lock(db)
+        .query_row(
+            "SELECT password_hash FROM users WHERE id=?",
+            [user_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(AccountError::NotFound)?;
+    if !verify_hash(&hash, current) {
+        return Err(AccountError::BadCredentials);
+    }
+    let new_hash = hash_password(new)?;
+    lock(db).execute(
+        "UPDATE users SET password_hash=? WHERE id=?",
+        params![new_hash, user_id],
+    )?;
+    Ok(())
+}
+
 fn user_id(conn: &rusqlite::Connection, username: &str) -> Result<String, AccountError> {
     conn.query_row(
         "SELECT id FROM users WHERE username=?",

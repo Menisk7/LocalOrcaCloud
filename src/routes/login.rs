@@ -39,7 +39,7 @@ const PAGE: &str = include_str!("../assets/login.html");
 
 /// Argon2 costs ~19 MiB per hash: bound how many run at once so a burst of
 /// sign-ins / sign-ups cannot exhaust memory.
-static HASH_PERMITS: Semaphore = Semaphore::const_new(4);
+pub(crate) static HASH_PERMITS: Semaphore = Semaphore::const_new(4);
 
 /// Timestamps of recent events per key within a rolling window.
 struct Recent {
@@ -117,7 +117,7 @@ impl Default for Limiter {
 /// Waits for a hash permit, then runs `f` on the blocking pool with the permit
 /// moved into the task: if the caller's future is dropped (client disconnect)
 /// the permit stays held until the hash really finishes.
-async fn hash_blocking<T, F>(sem: &'static Semaphore, f: F) -> Result<T, Response>
+pub(crate) async fn hash_blocking<T, F>(sem: &'static Semaphore, f: F) -> Result<T, Response>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,

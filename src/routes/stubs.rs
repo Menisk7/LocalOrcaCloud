@@ -8,11 +8,10 @@ use axum::{
     extract::Request,
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{any, delete, get, post},
+    routing::{any, delete, get},
 };
 use serde_json::json;
 
-const INFO_PAGE: &str = include_str!("../assets/info.html");
 const EMPTY_ETAG: &str = "\"loc-empty-v1\"";
 
 pub fn router() -> Router<AppState> {
@@ -55,13 +54,6 @@ pub fn router() -> Router<AppState> {
             get(failed).post(failed).fallback(unhandled),
         )
         .route("/api/v1/printers", get(empty_data).fallback(unhandled))
-        .route(
-            "/api/v1/account/web-session-handoff",
-            post(failed).fallback(unhandled),
-        )
-        .route("/", get(info))
-        .route("/auth/handoff", get(info))
-        .route("/app/{*rest}", get(info))
         .route("/api/v1/{*rest}", any(unhandled))
 }
 
@@ -106,17 +98,6 @@ async fn subscriptions(_: AuthUser, headers: HeaderMap) -> Response {
     resp.headers_mut()
         .insert(header::ETAG, header::HeaderValue::from_static(EMPTY_ETAG));
     resp
-}
-
-async fn info() -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
-        INFO_PAGE,
-    )
-        .into_response()
 }
 
 /// No auth on purpose: a new Orca call must always show up in the logs.
