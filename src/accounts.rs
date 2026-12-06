@@ -73,7 +73,7 @@ pub fn create_user(
     display_name: &str,
     password: &str,
 ) -> Result<User, AccountError> {
-    let username = username.to_lowercase();
+    let username = username.to_ascii_lowercase();
     if !valid_username(&username) {
         return Err(AccountError::InvalidUsername);
     }
@@ -102,7 +102,7 @@ pub fn create_user(
 }
 
 pub fn verify_login(db: &Db, username: &str, password: &str) -> Result<User, AccountError> {
-    let username = username.to_lowercase();
+    let username = username.to_ascii_lowercase();
     let row = {
         let conn = lock(db);
         conn.query_row(
@@ -166,7 +166,7 @@ pub fn list_users(db: &Db) -> Vec<User> {
 fn user_id(conn: &rusqlite::Connection, username: &str) -> Result<String, AccountError> {
     conn.query_row(
         "SELECT id FROM users WHERE username=?",
-        [username.to_lowercase()],
+        [username.to_ascii_lowercase()],
         |r| r.get(0),
     )
     .optional()?
@@ -257,6 +257,11 @@ mod tests {
                 "{bad}"
             );
         }
+        // Unicode lower-casing would fold the Kelvin sign into an ASCII 'k'.
+        assert!(matches!(
+            create_user(&db, 0, "duc\u{212A}", "", PW),
+            Err(AccountError::InvalidUsername)
+        ));
         assert!(matches!(
             create_user(&db, 0, "okname", "", "short"),
             Err(AccountError::WeakPassword)
