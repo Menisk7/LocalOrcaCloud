@@ -79,7 +79,13 @@ Import-Certificate -FilePath "$env:TEMP\loc-ca.crt" -CertStoreLocation Cert:\Loc
 ```sh
 curl -o /tmp/loc-ca.crt http://SERVER:8080/ca.crt
 sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain /tmp/loc-ca.crt
+sudo cp /etc/ssl/cert.pem /etc/ssl/cert.pem.bak
+(echo; cat /tmp/loc-ca.crt) | sudo tee -a /etc/ssl/cert.pem > /dev/null
 ```
+> macOS needs both. The login window uses the keychain (line 2). The rest of
+> OrcaSlicer only reads `/etc/ssl/cert.pem` (lines 3–4), then quit OrcaSlicer
+> with Cmd+Q and start it again. A macOS update can replace that file: if the
+> login window works but you are not signed in afterwards, run lines 3–4 again.
 
 **Linux** — Terminal:
 ```sh
