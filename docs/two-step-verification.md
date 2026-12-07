@@ -46,6 +46,13 @@ Admins also enter a code to unlock account actions on the Management page, for
 
 ![Unlock account actions](images/unlock-dark.png)
 
+Once unlocked, the Management page shows who has two-step on, and lets an
+admin reset it for someone else:
+
+![Management page, dark mode](images/management-dark.png)
+
+![Management page, light mode](images/management-light.png)
+
 See [Roles](../README.md#roles) for how to make the first admin.
 
 ## Lost phone
