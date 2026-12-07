@@ -35,25 +35,11 @@ OrcaSlicer shows your LocalOrcaCloud account like any Orca Cloud account:
 
 ### Admins and two-step verification
 
-Admins get a **Management** page in the OrcaCloud tab: open or close sign-ups,
-see who has an account, and make admins, reset passwords, reset two-step
-verification, sign people out or delete accounts. Nobody's presets are ever
-shown there.
+Admins get a **Management** page in the OrcaCloud tab, and anyone can add a
+6-digit code from an authenticator app to their sign-in. Screenshots and
+how-to: **[Admins and two-step verification](docs/two-step-verification.md)**.
 
 ![Management page, dark mode](docs/images/management-dark.png)
-
-![Management page, light mode](docs/images/management-light.png)
-
-Account actions stay locked until the admin enters their password and a
-6-digit code, for as long as they choose. Anyone can add the same code to their
-own sign-in under Settings.
-
-| Unlock | Set up two-step | Sign in with a code |
-|---|---|---|
-| ![Unlock account actions](docs/images/unlock-dark.png) | ![Scan the code to set up two-step verification](docs/images/two-step-setup-dark.png) | ![Sign-in window asking for the 6-digit code](docs/images/sign-in-code-dark.png) |
-
-How to make the first admin and what to do about a lost phone:
-[Admin commands](#admin-commands) and [Two-step verification](docs/two-step-verification.md).
 
 ---
 
@@ -208,86 +194,17 @@ and `two-step on` or `two-step off`. `reset-password` prints a new random
 password. `delete-user` removes the account and all its presets.
 `revoke-sessions` signs the person out everywhere.
 
-### Roles
-
-Every account has a role: **admin** or **user**. New accounts are users.
-
-Admins get a **Management** page in the OrcaCloud tab (the shield icon in the
-left rail, above Settings). It shows whether sign-ups are open and lists all
-accounts: name, username, role, and whether two-step is on. It never shows
-anything about anyone's presets.
-
-An admin who resets someone's password could sign in as that person, so only
-make admins of people your household trusts. Admins cannot see other people's
-presets in any other way.
-
-**Making the first admin.** The first admin can only be made from the command
-line, and an account can only be an admin while it has
-[two-step verification](docs/two-step-verification.md) turned on. In this order:
-
-1. Create the account in OrcaSlicer as usual.
-2. In the OrcaCloud tab open **Settings** and turn on two-step verification.
-3. Run:
+**Roles and two-step verification:**
 
 ```sh
 docker compose exec localorcacloud /localorcacloud admin set-role <username> admin
-```
-
-If two-step is not on yet, the command says so and changes nothing.
-
-To turn an admin back into a normal user:
-
-```sh
 docker compose exec localorcacloud /localorcacloud admin set-role <username> user
-```
-
-Once the first admin exists, admins can make other admins on the Management
-page.
-
-### The Management page
-
-Account actions are locked at first. To unlock them, enter your password and a
-6-digit code, and choose how long the unlock lasts: 5 minutes, 10 minutes,
-15 minutes or 8 hours. Press **Lock now** to lock again at any time. The unlock
-only applies to the OrcaCloud tab on that PC.
-
-These need the unlock:
-
-- Opening or closing sign-ups
-- Making someone an admin, or a normal user
-- Resetting a password. The new random password is shown once to the admin,
-  and that person is signed out everywhere.
-- Resetting someone's two-step verification
-- Deleting an account. You type the username to confirm. The account and all
-  its presets are removed.
-
-**Sign out everywhere** for a user does not need the unlock.
-
-You cannot do these actions to your own account on this page. Change your own
-password and two-step in **Settings**.
-
-### Lost phone
-
-If someone loses their phone, an admin can press **Reset two-step** for that
-person on the Management page. Or run:
-
-```sh
 docker compose exec localorcacloud /localorcacloud admin disable-mfa <username>
 ```
 
-The Management page refuses actions on your own account. So for your own
-account, or when you are the only admin, only this command works.
-
-If that account was an admin, it becomes a normal user until it sets up
-two-step again and is made admin again. There are no recovery codes.
-
-## Two-step verification
-
-A 6-digit code from an authenticator app, asked after the password at every
-sign-in. Optional for normal users, required for admins.
-
-How to turn it on, what to do about wrong codes or a lost phone, and where the
-secrets are kept: **[Two-step verification](docs/two-step-verification.md)**.
+`set-role` makes an account an admin or a normal user. `disable-mfa` turns
+two-step verification off for someone who lost their phone. Both are explained
+in [Admins and two-step verification](docs/two-step-verification.md).
 
 ## Backup
 
@@ -311,7 +228,7 @@ docker compose exec localorcacloud /localorcacloud admin disable-mfa <username>
 After that they sign in with only their password and set two-step up again.
 An admin becomes a normal user by this command. Once they have set two-step up
 again, make them admin again with `admin set-role <username> admin` (see
-[Roles](#roles)).
+[Roles](docs/two-step-verification.md#roles)).
 
 ## Troubleshooting
 
