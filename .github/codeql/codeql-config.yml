@@ -1,0 +1,6 @@
+name: LocalOrcaCloud CodeQL config
+
+# Integration tests only use made-up passwords and keys; scanning them
+# reports each one as a hard-coded credential.
+paths-ignore:
+  - tests
