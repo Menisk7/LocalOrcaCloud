@@ -353,7 +353,8 @@ async fn signin(State(state): State<AppState>, req: Request) -> Response {
         (&ip, &username),
         now,
         move || {
-            let user = accounts::verify_login(&db, &body.username, &body.password)?;
+            let login = accounts::verify_login(&db, &body.username, &body.password)?;
+            let user = &login.user;
             if twostep::is_enabled(&db, &user.id)? {
                 if body.totp.trim().is_empty() {
                     return Err(AccountError::TotpRequired);
@@ -373,7 +374,11 @@ async fn signin(State(state): State<AppState>, req: Request) -> Response {
                     },
                 )?;
             }
-            tokens::issue_auth_code(&db, now, &user.id, &challenge).map_err(code_error)
+            // No code when the password was replaced since it was checked
+            // above: to the client that is a wrong password.
+            tokens::issue_auth_code_for(&db, now, &login, &challenge)
+                .map_err(code_error)?
+                .ok_or(AccountError::BadCredentials)
         },
     )
     .await;

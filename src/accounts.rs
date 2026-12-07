@@ -153,7 +153,35 @@ pub fn create_user(
     }
 }
 
-pub fn verify_login(db: &Db, username: &str, password: &str) -> Result<User, AccountError> {
+/// An account whose password `verify_login` has just checked. It keeps the
+/// stored hash the check was made against, so that what the sign-in does next
+/// can depend on that hash still being the account's (see
+/// `tokens::issue_auth_code_for`). The hash cannot be read outside this crate
+/// and is left out of `Debug`.
+pub struct VerifiedLogin {
+    pub user: User,
+    password_hash: String,
+}
+
+impl VerifiedLogin {
+    pub(crate) fn password_hash(&self) -> &str {
+        &self.password_hash
+    }
+}
+
+impl std::fmt::Debug for VerifiedLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedLogin")
+            .field("user", &self.user)
+            .finish_non_exhaustive()
+    }
+}
+
+pub fn verify_login(
+    db: &Db,
+    username: &str,
+    password: &str,
+) -> Result<VerifiedLogin, AccountError> {
     let username = username.to_ascii_lowercase();
     let row = {
         let conn = lock(db);
@@ -165,7 +193,10 @@ pub fn verify_login(db: &Db, username: &str, password: &str) -> Result<User, Acc
         .optional()?
     };
     match row {
-        Some((user, hash)) if verify_hash(&hash, password) => Ok(user),
+        Some((user, password_hash)) if verify_hash(&password_hash, password) => Ok(VerifiedLogin {
+            user,
+            password_hash,
+        }),
         Some(_) => Err(AccountError::BadCredentials),
         None => {
             verify_hash(dummy_hash(), password);
@@ -191,7 +222,8 @@ pub fn list_users(db: &Db) -> Vec<User> {
 }
 
 /// Replaces the password of `user_id` after checking `current`. Desktop
-/// sessions are kept, so OrcaSlicer stays signed in.
+/// sessions are kept, so OrcaSlicer stays signed in. `BadCredentials` also
+/// when the password was replaced by someone else while this ran.
 pub fn change_password(
     db: &Db,
     user_id: &str,
@@ -213,10 +245,28 @@ pub fn change_password(
         return Err(AccountError::BadCredentials);
     }
     let new_hash = hash_password(new)?;
-    lock(db).execute(
-        "UPDATE users SET password_hash=? WHERE id=?",
-        params![new_hash, user_id],
+    store_password_if_unchanged(db, user_id, &hash, &new_hash)
+}
+
+/// The last step of `change_password`: stores `new_hash` only while the
+/// account's hash is still `verified`, the one the current password was
+/// checked against. Hashing the new password takes a while, and a password
+/// set in that time (a reset) is newer than this request: it stays, and this
+/// is `BadCredentials`, because the password that was checked is not the
+/// account's any more.
+fn store_password_if_unchanged(
+    db: &Db,
+    user_id: &str,
+    verified: &str,
+    new_hash: &str,
+) -> Result<(), AccountError> {
+    let stored = lock(db).execute(
+        "UPDATE users SET password_hash=?1 WHERE id=?2 AND password_hash=?3",
+        params![new_hash, user_id, verified],
     )?;
+    if stored == 0 {
+        return Err(AccountError::BadCredentials);
+    }
     Ok(())
 }
 
@@ -274,7 +324,10 @@ pub(crate) fn generate_password() -> Result<(String, String), AccountError> {
 }
 
 /// Stores `hash` as the password of `user_id` and signs the account out
-/// everywhere. Two-step verification is left as it is.
+/// everywhere. Two-step verification is left as it is. Run it inside a
+/// transaction: a sign-in that checked the old password must find either the
+/// old hash and have its code removed here, or the new hash and get no code
+/// (see `tokens::issue_auth_code_for`).
 pub(crate) fn replace_password(
     conn: &rusqlite::Connection,
     user_id: &str,
@@ -294,8 +347,10 @@ pub(crate) fn delete_by_id(conn: &rusqlite::Connection, user_id: &str) -> rusqli
     Ok(())
 }
 
-/// Revokes the desktop sessions of `user_id` and ends its cloud-pane sessions,
-/// pending pane handoffs included. Returns how many sessions that ended.
+/// Revokes the desktop sessions of `user_id` and ends its cloud-pane sessions.
+/// What could still become a session goes too: pending pane handoffs, and
+/// sign-in codes that were issued but not redeemed yet. Returns how many
+/// sessions that ended.
 pub(crate) fn sign_out_everywhere(
     conn: &rusqlite::Connection,
     user_id: &str,
@@ -303,6 +358,7 @@ pub(crate) fn sign_out_everywhere(
     let desktop = conn.execute("UPDATE sessions SET revoked=1 WHERE user_id=?", [user_id])?;
     let pane = conn.execute("DELETE FROM web_sessions WHERE user_id=?", [user_id])?;
     conn.execute("DELETE FROM web_handoffs WHERE user_id=?", [user_id])?;
+    conn.execute("DELETE FROM auth_codes WHERE user_id=?", [user_id])?;
     Ok(desktop + pane)
 }
 
@@ -423,7 +479,7 @@ mod tests {
     fn create_and_login() {
         let db = open_in_memory();
         let u = create_user(&db, 0, "duck", "Duck", PW).unwrap();
-        assert_eq!(verify_login(&db, "duck", PW).unwrap().id, u.id);
+        assert_eq!(verify_login(&db, "duck", PW).unwrap().user.id, u.id);
         assert!(matches!(
             verify_login(&db, "duck", "wrong pass!!"),
             Err(AccountError::BadCredentials)
@@ -445,7 +501,7 @@ mod tests {
         let db = open_in_memory();
         let u = create_user(&db, 0, "Duck", "", PW).unwrap();
         assert_eq!(u.display_name, "duck");
-        assert_eq!(verify_login(&db, "DUCK", PW).unwrap().username, "duck");
+        assert_eq!(verify_login(&db, "DUCK", PW).unwrap().user.username, "duck");
         assert!(matches!(
             create_user(&db, 0, "dUcK", "", PW),
             Err(AccountError::UsernameTaken)
@@ -534,6 +590,71 @@ mod tests {
     }
 
     #[test]
+    fn change_password_does_not_overwrite_a_newer_password() {
+        let db = open_in_memory();
+        let u = create_user(&db, 0, "duck", "", PW).unwrap();
+        // A change gets as far as checking the current password ...
+        let verified = verify_login(&db, "duck", PW).unwrap();
+        // ... the password is reset while the new one is being hashed ...
+        let reset = reset_password(&db, "duck").unwrap();
+        // ... and the change comes back to store its own.
+        let late = hash_password("the late password").unwrap();
+        assert!(matches!(
+            store_password_if_unchanged(&db, &u.id, verified.password_hash(), &late),
+            Err(AccountError::BadCredentials)
+        ));
+        assert!(verify_login(&db, "duck", &reset).is_ok());
+        assert!(matches!(
+            verify_login(&db, "duck", "the late password"),
+            Err(AccountError::BadCredentials)
+        ));
+
+        // With nothing in between, the change goes through.
+        change_password(&db, &u.id, &reset, "a newer password").unwrap();
+        assert!(verify_login(&db, "duck", "a newer password").is_ok());
+    }
+
+    #[test]
+    fn verified_login_debug_leaves_the_hash_out() {
+        let db = open_in_memory();
+        create_user(&db, 0, "duck", "", PW).unwrap();
+        let verified = verify_login(&db, "duck", PW).unwrap();
+        let shown = format!("{verified:?}");
+        assert!(shown.contains("duck"), "{shown}");
+        assert!(!shown.contains("argon2"), "{shown}");
+        assert!(!shown.contains(verified.password_hash()), "{shown}");
+    }
+
+    #[test]
+    fn signing_out_everywhere_drops_unredeemed_sign_in_codes() {
+        let db = open_in_memory();
+        let duck = create_user(&db, 0, "duck", "", PW).unwrap();
+        let teal = create_user(&db, 0, "teal", "", PW).unwrap();
+        for (hash, user) in [("c1", &duck), ("c2", &duck), ("c3", &teal)] {
+            db.lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO auth_codes(code_hash,user_id,code_challenge,expires_at) VALUES(?,?,'x',9)",
+                    [hash, user.id.as_str()],
+                )
+                .unwrap();
+        }
+        let left = |db: &Db| -> Vec<String> {
+            let conn = db.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT code_hash FROM auth_codes ORDER BY code_hash")
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        // Codes are not sessions: the count stays what it was.
+        assert_eq!(revoke_sessions(&db, "duck").unwrap(), 0);
+        assert_eq!(left(&db), ["c3"]);
+        reset_password(&db, "teal").unwrap();
+        assert!(left(&db).is_empty());
+    }
+
+    #[test]
     fn revoke_sessions_counts() {
         let db = open_in_memory();
         let u = create_user(&db, 0, "duck", "", PW).unwrap();
@@ -587,7 +708,7 @@ mod tests {
         let db = open_in_memory();
         let u = create_user(&db, 0, "duck", "Duck", PW).unwrap();
         assert_eq!(u.role, Role::User);
-        assert_eq!(verify_login(&db, "duck", PW).unwrap().role, Role::User);
+        assert_eq!(verify_login(&db, "duck", PW).unwrap().user.role, Role::User);
         assert_eq!(find_by_id(&db, &u.id).unwrap().role, Role::User);
         assert_eq!(list_users(&db)[0].role, Role::User);
     }

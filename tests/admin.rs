@@ -798,6 +798,58 @@ async fn reset_password_returns_it_once_and_signs_out() {
     unlock(&app, &state, &t, &duck, &secret, 5).await;
 }
 
+/// Redeems an auth code the way OrcaSlicer does; returns the status and the body.
+async fn redeem(app: &Router, code: &str) -> (StatusCode, Value) {
+    let body = json!({"auth_code": code, "code_verifier": VERIFIER});
+    let (st, _, v) = call(app, json_post("/auth/v1/token?grant_type=pkce", body)).await;
+    (st, v)
+}
+
+/// Signs in with the password alone and returns the auth code, not redeemed.
+async fn signin_code(app: &Router, username: &str, password: &str) -> String {
+    let (st, v) = signin(app, username, password, "").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    v["code"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn auth_code_issued_before_reset_is_void() {
+    let (app, state, t) = test_app();
+    let (_, duck, secret) = admin_pane(&app, &state, &t, "duck").await;
+    pane_session(&app, &state, "mallard").await;
+    pane_session(&app, &state, "teal").await;
+    let mallard_id = user_id(&state, "mallard");
+    unlock(&app, &state, &t, &duck, &secret, 15).await;
+    let teal_code = signin_code(&app, "teal", PW).await;
+    let unknown = redeem(&app, "no-such-code").await;
+    assert_eq!(unknown.0, StatusCode::BAD_REQUEST);
+    assert_eq!(unknown.1["error_code"], "invalid_grant");
+
+    // Somebody signs in as mallard and holds on to the code. Then the
+    // password is reset: the code must not turn into a session any more.
+    let kept = signin_code(&app, "mallard", PW).await;
+    let uri = format!("{API}/users/{mallard_id}/reset-password");
+    let (st, _, v) = send(&app, "POST", &uri, &duck, None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let new_pw = v["password"].as_str().unwrap().to_string();
+    assert_eq!(redeem(&app, &kept).await, unknown);
+
+    // The same for a code held across "Sign out everywhere".
+    let kept = signin_code(&app, "mallard", &new_pw).await;
+    let uri = format!("{API}/users/{mallard_id}/signout");
+    let (st, _, v) = send(&app, "POST", &uri, &duck, None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(redeem(&app, &kept).await, unknown);
+
+    // Signing in afterwards works as before.
+    let fresh = signin_code(&app, "mallard", &new_pw).await;
+    let (st, v) = redeem(&app, &fresh).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(v["access_token"].is_string());
+    // Another account's code was not touched by any of this.
+    assert_eq!(redeem(&app, &teal_code).await.0, StatusCode::OK);
+}
+
 #[tokio::test]
 async fn reset_two_step_and_demotion() {
     let (app, state, t) = test_app();
