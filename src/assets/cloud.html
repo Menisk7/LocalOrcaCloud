@@ -296,6 +296,7 @@
     <button class="iconbtn" data-refresh title="Refresh">${icon("refresh")}</button></div>`;
 
   async function signOut() {
+    clearInterval(admTick);
     await api("/web/api/signout", {method: "POST"});
     center("Signed out", "Open the OrcaCloud tab again to sign back in.");
   }
@@ -658,16 +659,37 @@
     toast("You are no longer an admin.");
   }
   // Reads the overview into `adm`. False when the page was left (signed out, or no longer an admin).
+  // Only the newest load counts: a reply that is not the newest is dropped (false, like a page that was left;
+  // the newest load paints for itself).
+  let admSeq = 0;
   async function loadAdmin() {
+    const mine = ++admSeq;
     const r = await api("/web/api/admin/overview").catch(() => null);
+    if (mine !== admSeq) return false;
     if (!r) { adm = null; return true; }
     if (r.status === 401) { toHandoff(); return false; }
-    if (r.status === 403 && (await errOf(r)) === "not_admin") { await noLongerAdmin(); return false; }
+    if (r.status === 403 && (await errOf(r)) === "not_admin") { if (mine === admSeq) await noLongerAdmin(); return false; }
     if (!r.ok) { adm = null; return true; }
-    const o = await r.json();
+    let o;
+    try { o = await r.json(); } catch { o = null; }
+    if (mine !== admSeq) return false;
+    if (!o || !Array.isArray(o.accounts)) { adm = null; return true; }
     const left = leftMs(o.elevated_until, r);
-    adm = {open: !!o.registration_open, accounts: o.accounts || [], until: left ? performance.now() + left : 0};
+    adm = {open: !!o.registration_open, accounts: o.accounts, until: left ? performance.now() + left : 0};
     return true;
+  }
+  // One request at a time for the plain controls: they are disabled while it runs.
+  let admBusy = false;
+  async function once(fn) {
+    if (admBusy) return;
+    admBusy = true;
+    const ctl = () => document.querySelectorAll("#adm-open, #adm-closed, #adm-lock");
+    ctl().forEach(b => { b.disabled = true; });
+    try { await fn(); }
+    finally {
+      admBusy = false;
+      ctl().forEach(b => { b.disabled = b.id !== "adm-lock" && adminLocked(); });
+    }
   }
   async function reloadAdmin(focusId) {
     if (!onAdminPage()) return;
@@ -701,6 +723,7 @@
         if (r.ok) return {unlocked: true};
         const why = await errOf(r);
         if (why === "not_admin") return {ended: why};
+        if (why === "locked") return {relocked: true};
         setError(UNLOCK_ERRORS[why] || GENERIC); return false;
       }});
     document.querySelectorAll("#unlock-mins button").forEach(b => b.onclick = () => {
@@ -713,10 +736,12 @@
     const done = await pending;
     if (!done) return;
     if (done.ended) return endedBy(done.ended);
+    if (done.relocked) { if (adm) adm.until = 0; paintAdmin("adm-unlock"); return toast("Locked."); }
     await reloadAdmin("adm-lock");
   }
 
-  async function lockNow() {
+  const lockNow = () => once(lockNowCall);
+  async function lockNowCall() {
     const r = await adminCall("/web/api/admin/lock");
     if (!r) return;
     if (r.status === 204) { if (adm) adm.until = 0; paintAdmin("adm-unlock"); await reloadAdmin("adm-unlock"); return toast("Locked."); }
@@ -725,7 +750,8 @@
     toast(GENERIC);
   }
 
-  async function setSignups(open) {
+  const setSignups = open => once(() => setSignupsCall(open));
+  async function setSignupsCall(open) {
     const r = await adminCall("/web/api/admin/signup", {open});
     if (!r) return;
     if (r.status === 204) { await reloadAdmin(open ? "adm-open" : "adm-closed"); return toast(open ? "Sign-ups are open." : "Sign-ups are closed."); }
@@ -785,7 +811,8 @@
     await finishAdmin(done, menuId(a), `Two-step verification reset for @${a.username}.` + (demoted ? " They are now a normal user." : ""));
   }
 
-  async function signOutAccount(a) {
+  const signOutAccount = a => once(() => signOutCall(a));
+  async function signOutCall(a) {
     const r = await adminCall(userUrl(a, "/signout"), {});
     if (!r) return;
     if (r.ok) { await reloadAdmin(menuId(a)); return toast(`@${a.username} was signed out.`); }
@@ -833,8 +860,8 @@
 
   function paintAdmin(focusId) {
     const box = document.getElementById("adm");
-    if (!box) return;
     clearInterval(admTick);
+    if (!box) return;
     if (!adm) { box.innerHTML = `<div class="card empty"><b>Could not load the accounts.</b>Check the server, then refresh.</div>`; return; }
     const locked = adminLocked();
     box.innerHTML = `
@@ -930,6 +957,7 @@
   }
 
   document.addEventListener("click", () => document.getElementById("fmenu")?.classList.remove("open"));
+  document.addEventListener("click", closeRowMenus);
   document.addEventListener("click", async e => {
     if (!e.target.closest || !e.target.closest("#twostep-copy, [data-copy]")) return;
     const k = document.getElementById(e.target.closest("[data-copy]")?.dataset.copy || "twostep-key");
