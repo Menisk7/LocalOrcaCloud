@@ -10,7 +10,7 @@ And in the spirit of RAM-apocalypse, the server uses about 1.3MB when running :)
 - Same sign-in window and preset sync as Orca Cloud, inside OrcaSlicer itself
 - An OrcaCloud tab that lists, shows, downloads and deletes your synced profiles
 - Admin and user roles, with a management page for admins inside OrcaSlicer
-- Optional two-step verification with any authenticator app
+- Optional [two-step verification](docs/two-step-verification.md) with any authenticator app
 - One container, one small database file, HTTPS with its own certificate
 
 Works with OrcaSlicer 2.5 and newer. Not affiliated with OrcaSlicer or Orca Cloud.
@@ -53,7 +53,7 @@ own sign-in under Settings.
 | ![Unlock account actions](docs/images/unlock-dark.png) | ![Scan the code to set up two-step verification](docs/images/two-step-setup-dark.png) | ![Sign-in window asking for the 6-digit code](docs/images/sign-in-code-dark.png) |
 
 How to make the first admin and what to do about a lost phone:
-[Admin commands](#admin-commands) and [Two-step verification](#two-step-verification).
+[Admin commands](#admin-commands) and [Two-step verification](docs/two-step-verification.md).
 
 ---
 
@@ -223,7 +223,7 @@ presets in any other way.
 
 **Making the first admin.** The first admin can only be made from the command
 line, and an account can only be an admin while it has
-[two-step verification](#two-step-verification) turned on. In this order:
+[two-step verification](docs/two-step-verification.md) turned on. In this order:
 
 1. Create the account in OrcaSlicer as usual.
 2. In the OrcaCloud tab open **Settings** and turn on two-step verification.
@@ -283,39 +283,11 @@ two-step again and is made admin again. There are no recovery codes.
 
 ## Two-step verification
 
-Two-step verification asks for a 6-digit code from your phone, after your
-password, every time you sign in. It is optional for normal users, and
-required for admins.
+A 6-digit code from an authenticator app, asked after the password at every
+sign-in. Optional for normal users, required for admins.
 
-It works with any authenticator app that supports standard 6-digit time-based
-codes (TOTP).
-
-**Turn it on:**
-
-1. In OrcaSlicer open the OrcaCloud tab, then **Settings**.
-2. Under **Two-step verification** press **Set up**.
-3. Enter your password.
-4. Scan the QR code with your authenticator app, or type the key into it.
-5. Enter the 6-digit code the app shows.
-
-From then on OrcaSlicer's sign-in asks for the code after the password.
-
-**Turn it off** in the same place, with your password and a code. Admins cannot
-turn it off while they are admins.
-
-**Wrong codes.** After 5 wrong codes in a row, codes are refused for 15
-minutes. Each code works only once.
-
-**Codes are always refused?** Only the current and the previous code are
-accepted, so both clocks have to be right: the phone's as much as the
-server's. Check the date and time on the phone and on the machine that runs
-Docker.
-
-**Lost your phone?** See [Lost phone](#lost-phone) above.
-
-The secrets behind your codes are stored encrypted on the server. The key is
-the file `mfa.key` in the data volume, next to the database. See
-[Backup](#backup).
+How to turn it on, what to do about wrong codes or a lost phone, and where the
+secrets are kept: **[Two-step verification](docs/two-step-verification.md)**.
 
 ## Backup
 
