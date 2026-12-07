@@ -38,6 +38,16 @@ accepted, so both clocks have to be right: the phone's as much as the
 server's. Check the date and time on the phone and on the machine that runs
 Docker.
 
+## Signing out
+
+**Sign out** in the OrcaCloud tab also signs OrcaSlicer on that PC out.
+OrcaSlicer then shows "Login information expired. Please login again." That
+message is normal here. Other PCs stay signed in.
+
+If you press Sign out within about 30 seconds of starting OrcaSlicer, the
+message can take up to a minute to appear. This is not a bug: OrcaSlicer
+ignores a refused sign-in for a short while after it starts.
+
 ## Admins
 
 An account can only be an admin while it has two-step verification turned on.
