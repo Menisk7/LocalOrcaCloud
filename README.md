@@ -9,6 +9,8 @@ And in the spirit of RAM-apocalypse, the server uses about 1.3MB when running :)
 - Separate accounts for everyone in your household
 - Same sign-in window and preset sync as Orca Cloud, inside OrcaSlicer itself
 - An OrcaCloud tab that lists, shows, downloads and deletes your synced profiles
+- Admin and user roles, with a management page for admins inside OrcaSlicer
+- Optional two-step verification with any authenticator app
 - One container, one small database file, HTTPS with its own certificate
 
 Works with OrcaSlicer 2.5 and newer. Not affiliated with OrcaSlicer or Orca Cloud.
@@ -30,6 +32,28 @@ Works with OrcaSlicer 2.5 and newer. Not affiliated with OrcaSlicer or Orca Clou
 OrcaSlicer shows your LocalOrcaCloud account like any Orca Cloud account:
 
 ![Signed in to LocalOrcaCloud in OrcaSlicer](docs/images/in-orcaslicer.png)
+
+### Admins and two-step verification
+
+Admins get a **Management** page in the OrcaCloud tab: open or close sign-ups,
+see who has an account, and make admins, reset passwords, reset two-step
+verification, sign people out or delete accounts. Nobody's presets are ever
+shown there.
+
+![Management page, dark mode](docs/images/management-dark.png)
+
+![Management page, light mode](docs/images/management-light.png)
+
+Account actions stay locked until the admin enters their password and a
+6-digit code, for as long as they choose. Anyone can add the same code to their
+own sign-in under Settings.
+
+| Unlock | Set up two-step | Sign in with a code |
+|---|---|---|
+| ![Unlock account actions](docs/images/unlock-dark.png) | ![Scan the code to set up two-step verification](docs/images/two-step-setup-dark.png) | ![Sign-in window asking for the 6-digit code](docs/images/sign-in-code-dark.png) |
+
+How to make the first admin and what to do about a lost phone:
+[Admin commands](#admin-commands) and [Two-step verification](#two-step-verification).
 
 ---
 
