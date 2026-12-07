@@ -10,7 +10,7 @@ And in the spirit of RAM-apocalypse, the server uses about 1.3MB when running :)
 - Same sign-in window and preset sync as Orca Cloud, inside OrcaSlicer itself
 - An OrcaCloud tab that lists, shows, downloads and deletes your synced profiles
 - Admin and user roles, with a management page for admins inside OrcaSlicer
-- Optional [two-step verification](docs/two-step-verification.md) with any authenticator app
+- Optional [two-step verification](docs/two-step-verification.md) with any authenticator app (Support for passkeys planned for the future)
 - One container, one small database file, HTTPS with its own certificate
 
 Works with OrcaSlicer 2.5 and newer. Not affiliated with OrcaSlicer or Orca Cloud.
