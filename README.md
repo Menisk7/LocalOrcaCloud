@@ -251,6 +251,9 @@ person on the Management page. Or run:
 docker compose exec localorcacloud /localorcacloud admin disable-mfa <username>
 ```
 
+The Management page refuses actions on your own account. So for your own
+account, or when you are the only admin, only this command works.
+
 If that account was an admin, it becomes a normal user until it sets up
 two-step again and is made admin again. There are no recovery codes.
 
@@ -280,8 +283,9 @@ turn it off while they are admins.
 minutes. Each code works only once.
 
 **Codes are always refused?** Only the current and the previous code are
-accepted, so the clock of the server has to be right. Check the date and time
-on the machine that runs Docker.
+accepted, so both clocks have to be right: the phone's as much as the
+server's. Check the date and time on the phone and on the machine that runs
+Docker.
 
 **Lost your phone?** See [Lost phone](#lost-phone) above.
 
@@ -297,10 +301,21 @@ contain things like your printer's API key, and the volume holds the key of
 the CA your PCs trust.
 
 The file `mfa.key` in the volume is the key for everyone's two-step codes. Back
-it up together with the database. If it is lost, codes stop working for
-everyone who has two-step. Fix each account with
-`docker compose exec localorcacloud /localorcacloud admin disable-mfa <username>`,
-then they set two-step up again.
+it up together with the database.
+
+If `mfa.key` is lost, the server makes a new key on its own at the next start.
+The new key does not fit the old codes: people who have two-step cannot sign
+in at all until you run this for each of them (`admin list-users` shows who
+has two-step on):
+
+```sh
+docker compose exec localorcacloud /localorcacloud admin disable-mfa <username>
+```
+
+After that they sign in with only their password and set two-step up again.
+An admin becomes a normal user by this command. Once they have set two-step up
+again, make them admin again with `admin set-role <username> admin` (see
+[Roles](#roles)).
 
 ## Troubleshooting
 
