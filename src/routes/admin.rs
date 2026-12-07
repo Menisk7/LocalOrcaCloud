@@ -101,6 +101,14 @@ fn log_action(actor: &User, action: &str, subject: &str) {
     tracing::info!(actor = %actor.username, action, subject = %subject, "admin action");
 }
 
+/// One log line per unlock that was refused: a wrong password or code, codes
+/// locked after too many wrong ones, or too many password attempts. It names
+/// the admin and nothing else; which of these it was shows in the status the
+/// same request is answered with.
+fn log_refused_unlock(actor: &User) {
+    tracing::info!(actor = %actor.username, "admin unlock refused");
+}
+
 /// `GET overview` → sign-up state, this session's unlock and the account list.
 async fn overview(State(st): State<AppState>, AdminUser(s): AdminUser) -> Response {
     let (db, default, now) = (st.db.clone(), st.registration_open, (st.clock)());
@@ -166,8 +174,16 @@ async fn unlock(State(st): State<AppState>, AdminUser(s): AdminUser, body: Bytes
     };
     match pane_password_ok(&st, &s.user.id, b.password).await {
         Ok(true) => {}
-        Ok(false) => return wrong(),
-        Err(r) => return r,
+        Ok(false) => {
+            log_refused_unlock(&s.user);
+            return wrong();
+        }
+        Err(r) => {
+            if r.status() == StatusCode::TOO_MANY_REQUESTS {
+                log_refused_unlock(&s.user);
+            }
+            return r;
+        }
     }
     let (db, key, now) = (st.db.clone(), st.mfa_key.clone(), (st.clock)());
     let (uid, token_hash, minutes) = (s.user.id.clone(), s.token_hash.clone(), b.minutes);
@@ -184,8 +200,14 @@ async fn unlock(State(st): State<AppState>, AdminUser(s): AdminUser, body: Bytes
         // Meanwhile the account stopped being an admin or the session ended
         // (`not_admin`), or the session was locked (`locked`).
         Ok(Ok(Err(e))) => admin_error(e),
-        Ok(Err(CodeError::Wrong)) => wrong(),
-        Ok(Err(CodeError::Locked)) => err(StatusCode::TOO_MANY_REQUESTS, "totp_locked"),
+        Ok(Err(CodeError::Wrong)) => {
+            log_refused_unlock(&s.user);
+            wrong()
+        }
+        Ok(Err(CodeError::Locked)) => {
+            log_refused_unlock(&s.user);
+            err(StatusCode::TOO_MANY_REQUESTS, "totp_locked")
+        }
         Ok(Err(CodeError::NotSetUp)) => not_set_up(),
         Ok(Err(_)) => internal_error(),
         Err(r) => r,
