@@ -119,6 +119,13 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             "ALTER TABLE web_sessions ADD COLUMN unlock_epoch INTEGER NOT NULL DEFAULT 0",
         )?;
     }
+    // One row per account that has started or finished setting up two-step
+    // verification; `confirmed = 1` means it is on. An admin always has a
+    // confirmed row here. Four places keep that true:
+    // `accounts::set_role_by_id` (no admin role without the row),
+    // `twostep::remove` (removing the row also takes the role away),
+    // `twostep::remove_unless_admin` (an admin cannot remove it themselves)
+    // and `admin::unlock` (nothing is unlocked for an admin without it).
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS user_totp(
            user_id TEXT PRIMARY KEY REFERENCES users ON DELETE CASCADE,
@@ -304,6 +311,64 @@ PRAGMA user_version = 1;
         assert!(has(&c, "web_sessions", "elevated_until"));
         assert!(has(&c, "web_sessions", "unlock_epoch"));
         assert_eq!(version(&c), 2);
+    }
+
+    /// What turns a version 1 file into a version 2 file from before
+    /// `web_sessions.unlock_epoch` was added.
+    const EARLY_V2_CHANGES: &str = "
+ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user' CHECK(role IN ('admin','user'));
+ALTER TABLE web_sessions ADD COLUMN elevated_until INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE user_totp(
+  user_id TEXT PRIMARY KEY REFERENCES users ON DELETE CASCADE,
+  secret_enc BLOB NOT NULL,
+  confirmed INTEGER NOT NULL DEFAULT 0,
+  last_step INTEGER NOT NULL DEFAULT 0,
+  failures INTEGER NOT NULL DEFAULT 0,
+  locked_until INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  enabled_at INTEGER);
+PRAGMA user_version = 2;
+";
+
+    #[test]
+    fn v2_file_without_unlock_epoch_upgrades() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("loc.db");
+        make_v1_file(&p, V1_SCHEMA);
+        {
+            let conn = Connection::open(&p).unwrap();
+            conn.execute_batch(EARLY_V2_CHANGES).unwrap();
+            conn.execute_batch(
+                "UPDATE users SET role='admin';
+                 INSERT INTO web_sessions(token_hash,user_id,expires_at,elevated_until) VALUES('t','u1',9,7);
+                 INSERT INTO user_totp(user_id,secret_enc,confirmed,created_at) VALUES('u1',x'00',1,1);",
+            )
+            .unwrap();
+            assert_eq!(version(&conn), 2);
+            assert!(has(&conn, "web_sessions", "elevated_until"));
+            assert!(!has(&conn, "web_sessions", "unlock_epoch"));
+        }
+        let db = open(&p).unwrap();
+        let c = db.lock().unwrap();
+        assert!(has(&c, "web_sessions", "unlock_epoch"));
+        assert_eq!(version(&c), 2);
+        // What the file held is kept, and the new column starts at 0.
+        let session: (i64, i64) = c
+            .query_row(
+                "SELECT elevated_until, unlock_epoch FROM web_sessions WHERE token_hash='t'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(session, (7, 0));
+        let kept: (String, i64) = c
+            .query_row(
+                "SELECT u.role, t.confirmed FROM users u JOIN user_totp t ON t.user_id = u.id",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(kept, ("admin".to_string(), 1));
     }
 
     #[test]
