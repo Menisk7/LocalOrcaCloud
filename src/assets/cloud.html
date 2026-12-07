@@ -236,6 +236,7 @@
   function requestSession() {
     const state = crypto.getRandomValues(new Uint8Array(16)).reduce((s, b) => s + b.toString(16).padStart(2, "0"), "");
     sessionStorage.setItem("loc_state", state);
+    sessionStorage.removeItem("loc_out");
     if (!window.wx || !window.wx.postMessage) { center("", "Open this page from OrcaSlicer's OrcaCloud tab."); return; }
     center("", "Signing you in…", `<button class="btn" id="retry">Try again</button>`);
     document.getElementById("retry").onclick = requestSession;
@@ -256,6 +257,8 @@
     if (h.get("token_hash")) {
       const token = h.get("token_hash"), state = h.get("state");
       history.replaceState(null, "", "/auth/handoff");
+      // A link that arrives for the check made by "Sign out" is never used.
+      if (sessionStorage.getItem("loc_out")) { sessionStorage.clear(); return signedOut(); }
       if (!state || state !== sessionStorage.getItem("loc_state")) return expired();
       sessionStorage.removeItem("loc_state");
       const r = await api("/web/api/session", {method: "POST", body: JSON.stringify({token_hash: token})});
@@ -284,7 +287,7 @@
         <div class="avatar" title="${esc(me.display_name)}">${esc((me.display_name || "?")[0])}</div>
         ${ri("profiles", "Profiles")}${ri("bundles", "Bundles")}${ri("plugins", "Plugins")}${ri("printers", "Printers")}
         <div class="spacer"></div>${me.role === "admin" ? ri("admin", "Management") : ""}${ri("settings", "Settings")}
-        <button class="ri out" id="signout" title="Sign out of this panel">${icon("signout")}</button>
+        <button class="ri out" id="signout" title="Sign out">${icon("signout")}</button>
       </nav><div class="content">${body}</div></div>`;
     root.querySelectorAll("[data-nav]").forEach(a => a.onclick = e => {
       e.preventDefault(); history.pushState(null, "", a.getAttribute("href")); route();
@@ -295,11 +298,22 @@
   const header = (title, sub) => `<div class="top"><div class="titles"><h1>${esc(title)}</h1><p class="sub">${esc(sub)}</p></div>
     <button class="iconbtn" data-refresh title="Refresh">${icon("refresh")}</button></div>`;
 
+  // Ends this pane's session and the OrcaSlicer session it was opened from.
+  // The pane has no way to tell OrcaSlicer "sign out"; the only message it
+  // accepts is a request for a new sign-in link. So that is asked for: the
+  // server now refuses OrcaSlicer's token, and OrcaSlicer signs itself out.
   async function signOut() {
     clearInterval(admTick);
-    await api("/web/api/signout", {method: "POST"});
-    center("Signed out", "Open the OrcaCloud tab again to sign back in.");
+    await api("/web/api/signout", {method: "POST", body: JSON.stringify({slicer: true})});
+    sessionStorage.clear();
+    sessionStorage.setItem("loc_out", "1");
+    signedOut();
+    if (window.wx && window.wx.postMessage) {
+      const state = crypto.getRandomValues(new Uint8Array(16)).reduce((s, b) => s + b.toString(16).padStart(2, "0"), "");
+      window.wx.postMessage(JSON.stringify({command: "request_web_session", data: {state}}));
+    }
   }
+  function signedOut() { center("Signed out", "OrcaSlicer is signed out too. Sign in from OrcaSlicer to see your profiles here."); }
   function toHandoff() { location.replace("/auth/handoff?next=" + encodeURIComponent(location.pathname + location.search)); }
 
   async function loadProfiles() {
@@ -597,7 +611,7 @@
             <div><button class="btn primary" type="submit">Change password</button></div><div class="msg" id="pwmsg"></div></form></div>
         ${twoStepCard()}
         <div class="card sect"><div class="label">SESSION</div>
-          <div class="srow"><div class="tx"><div>Sign out</div><div>End this panel's session. To sign OrcaSlicer out, use its account menu.</div></div>
+          <div class="srow"><div class="tx"><div>Sign out</div><div>Signs OrcaSlicer on this PC out of LocalOrcaCloud.</div></div>
             <button class="btn" id="so2">Sign out</button></div></div>
       </div></div>`);
     root.querySelectorAll("[data-theme]").forEach(b => b.onclick = () => { store.set("loc_theme", b.dataset.theme); applyTheme(); renderSettings(); });

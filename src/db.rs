@@ -114,6 +114,15 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             "ALTER TABLE web_sessions ADD COLUMN elevated_until INTEGER NOT NULL DEFAULT 0",
         )?;
     }
+    // The slicer session a pane session was opened from, so that "Sign out"
+    // in the pane can end both. NULL for rows written before this existed.
+    for table in ["web_handoffs", "web_sessions"] {
+        if !has_column(&tx, table, "desktop_session")? {
+            tx.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN desktop_session TEXT"
+            ))?;
+        }
+    }
     if !has_column(&tx, "web_sessions", "unlock_epoch")? {
         tx.execute_batch(
             "ALTER TABLE web_sessions ADD COLUMN unlock_epoch INTEGER NOT NULL DEFAULT 0",

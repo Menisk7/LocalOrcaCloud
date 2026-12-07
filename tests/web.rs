@@ -299,3 +299,66 @@ async fn admin_route_serves_the_pane() {
     assert!(body.contains("Server management"));
     assert!(body.contains("/web/api/admin/overview"));
 }
+
+/// The refresh request the slicer sends when its access token is refused.
+fn refresh_req(refresh: &str) -> Request<Body> {
+    json_post(
+        "/auth/v1/token?grant_type=refresh_token",
+        json!({"refresh_token": refresh}),
+    )
+}
+
+#[tokio::test]
+async fn sign_out_with_slicer_ends_the_slicer_session_too() {
+    let (app, state, _) = test_app();
+    let s = sign_in(&app, &state, "duck").await;
+    let (token, refresh) = (
+        s["access_token"].as_str().unwrap(),
+        s["refresh_token"].as_str().unwrap(),
+    );
+    let th = mint_handoff(&app, token).await;
+    let (_, h, _) = call(&app, redeem_req(&th)).await;
+    let cookie = h[header::SET_COOKIE].to_str().unwrap().to_string();
+    let cookie = cookie.split(';').next().unwrap();
+    // Another PC of the same account must stay signed in.
+    let other = another_pane(&app, &state, "duck").await;
+
+    let (st, _, _) = call(
+        &app,
+        web_req(
+            "POST",
+            "/web/api/signout",
+            cookie,
+            Some(json!({"slicer": true})),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    // The slicer's next request is refused, and so is its refresh: this is
+    // what makes OrcaSlicer sign itself out.
+    let (st, _, _) = call(
+        &app,
+        authed("POST", "/api/v1/account/web-session-handoff", token, None),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_ne!(call(&app, refresh_req(refresh)).await.0, StatusCode::OK);
+    assert_eq!(
+        call(&app, web("GET", "/web/api/me", &other, false)).await.0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn plain_sign_out_leaves_the_slicer_signed_in() {
+    let (app, state, _) = test_app();
+    let (token, cookie) = pane_session(&app, &state, "duck").await;
+    assert_eq!(
+        call(&app, web("POST", "/web/api/signout", &cookie, true))
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    mint_handoff(&app, &token).await;
+}

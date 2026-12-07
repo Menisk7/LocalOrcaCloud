@@ -76,7 +76,7 @@ async fn page() -> Response {
 /// `POST /api/v1/account/web-session-handoff` (desktop bearer) → `{token_hash}`.
 async fn handoff(State(st): State<AppState>, user: AuthUser) -> Response {
     let (db, now) = (st.db.clone(), (st.clock)());
-    match blocking(move || web::issue_handoff(&db, now, &user.user_id)).await {
+    match blocking(move || web::issue_handoff(&db, now, &user.user_id, &user.session_id)).await {
         Ok(Ok(token)) => Json(json!({"token_hash": token})).into_response(),
         Ok(Err(_)) => internal_error(),
         Err(r) => r,
@@ -183,14 +183,26 @@ async fn open_session(State(st): State<AppState>, headers: HeaderMap, body: Byte
     }
 }
 
-/// `POST /web/api/signout` → ends the session and clears the cookie (always 204).
-async fn signout(State(st): State<AppState>, headers: HeaderMap) -> Response {
+#[derive(Deserialize, Default)]
+struct SignoutBody {
+    /// Also end the slicer session this pane was opened from.
+    #[serde(default)]
+    slicer: bool,
+}
+
+/// `POST /web/api/signout [{slicer}]` → ends the session and clears the cookie
+/// (always 204). The body is optional: OrcaSlicer's own sign-out loads the
+/// pane's sign-out page, which sends none.
+async fn signout(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     if !has_csrf_header(&headers) {
         return err(StatusCode::FORBIDDEN, "missing_header");
     }
+    let with_slicer = serde_json::from_slice::<SignoutBody>(&body)
+        .unwrap_or_default()
+        .slicer;
     if let Some(session) = cookie_value(&headers) {
         let db = st.db.clone();
-        let _ = blocking(move || web::end_session(&db, &session)).await;
+        let _ = blocking(move || web::end_session(&db, &session, with_slicer)).await;
     }
     let mut r = StatusCode::NO_CONTENT.into_response();
     if let Some(v) = session_cookie("", 0, over_https(&st, &headers)) {

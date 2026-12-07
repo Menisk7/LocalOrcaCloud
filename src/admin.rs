@@ -337,7 +337,7 @@ mod tests {
 
     /// Opens a pane session for `user`; returns its token hash.
     fn pane(db: &Db, user: &User) -> String {
-        let handoff = web::issue_handoff(db, T0, &user.id).unwrap();
+        let handoff = web::issue_handoff(db, T0, &user.id, "desk").unwrap();
         let cookie = web::redeem_handoff(db, T0, &handoff).unwrap().unwrap();
         web::session(db, T0, &cookie).unwrap().unwrap().token_hash
     }

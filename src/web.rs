@@ -11,13 +11,25 @@ pub const HANDOFF_TTL_MS: i64 = 120_000;
 pub const SESSION_TTL_MS: i64 = 30 * 24 * 3600 * 1000;
 
 /// A one-time token the cloud pane exchanges for a web session.
-pub fn issue_handoff(db: &Db, now_ms: i64, user_id: &str) -> rusqlite::Result<String> {
+/// `desktop_session` is the slicer session that asked for it.
+pub fn issue_handoff(
+    db: &Db,
+    now_ms: i64,
+    user_id: &str,
+    desktop_session: &str,
+) -> rusqlite::Result<String> {
     let token = random_token();
     let conn = lock(db);
     conn.execute("DELETE FROM web_handoffs WHERE expires_at < ?", [now_ms])?;
     conn.execute(
-        "INSERT INTO web_handoffs(token_hash, user_id, expires_at) VALUES(?,?,?)",
-        params![sha256_hex(&token), user_id, now_ms + HANDOFF_TTL_MS],
+        "INSERT INTO web_handoffs(token_hash, user_id, expires_at, desktop_session)
+         VALUES(?,?,?,?)",
+        params![
+            sha256_hex(&token),
+            user_id,
+            now_ms + HANDOFF_TTL_MS,
+            desktop_session
+        ],
     )?;
     Ok(token)
 }
@@ -27,14 +39,15 @@ pub fn issue_handoff(db: &Db, now_ms: i64, user_id: &str) -> rusqlite::Result<St
 pub fn redeem_handoff(db: &Db, now_ms: i64, token: &str) -> rusqlite::Result<Option<String>> {
     let mut conn = lock(db);
     let tx = conn.transaction()?;
-    let row: Option<(String, i64, i64)> = tx
+    let row: Option<(String, i64, i64, Option<String>)> = tx
         .query_row(
-            "SELECT user_id, expires_at, used FROM web_handoffs WHERE token_hash=?",
+            "SELECT user_id, expires_at, used, desktop_session
+             FROM web_handoffs WHERE token_hash=?",
             [sha256_hex(token)],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let Some((user_id, expires_at, used)) = row else {
+    let Some((user_id, expires_at, used, desktop_session)) = row else {
         return Ok(None);
     };
     tx.execute(
@@ -48,8 +61,14 @@ pub fn redeem_handoff(db: &Db, now_ms: i64, token: &str) -> rusqlite::Result<Opt
     let session = random_token();
     tx.execute("DELETE FROM web_sessions WHERE expires_at < ?", [now_ms])?;
     tx.execute(
-        "INSERT INTO web_sessions(token_hash, user_id, expires_at) VALUES(?,?,?)",
-        params![sha256_hex(&session), user_id, now_ms + SESSION_TTL_MS],
+        "INSERT INTO web_sessions(token_hash, user_id, expires_at, desktop_session)
+         VALUES(?,?,?,?)",
+        params![
+            sha256_hex(&session),
+            user_id,
+            now_ms + SESSION_TTL_MS,
+            desktop_session
+        ],
     )?;
     tx.commit()?;
     Ok(Some(session))
@@ -88,13 +107,24 @@ pub fn session_user(db: &Db, now_ms: i64, session_cookie: &str) -> rusqlite::Res
     Ok(session(db, now_ms, session_cookie)?.map(|s| s.user))
 }
 
-/// Ends a web session (sign-out of the pane).
-pub fn end_session(db: &Db, session: &str) -> rusqlite::Result<()> {
-    lock(db).execute(
-        "DELETE FROM web_sessions WHERE token_hash=?",
-        [sha256_hex(session)],
-    )?;
-    Ok(())
+/// Ends a web session (sign-out of the pane). With `with_slicer` it also
+/// revokes the slicer session the pane was opened from: the slicer's next
+/// request and its refresh are then refused, and it signs itself out.
+pub fn end_session(db: &Db, session: &str, with_slicer: bool) -> rusqlite::Result<()> {
+    let hash = sha256_hex(session);
+    let mut conn = lock(db);
+    let tx = conn.transaction()?;
+    if with_slicer {
+        // The user check keeps a pane session from ever touching another
+        // account's slicer session.
+        tx.execute(
+            "UPDATE sessions SET revoked=1 WHERE revoked=0 AND (id, user_id) =
+               (SELECT desktop_session, user_id FROM web_sessions WHERE token_hash=?)",
+            [&hash],
+        )?;
+    }
+    tx.execute("DELETE FROM web_sessions WHERE token_hash=?", [&hash])?;
+    tx.commit()
 }
 
 /// Profile summary for the pane's list.
@@ -167,7 +197,7 @@ mod tests {
     fn session_reports_role_and_unlock() {
         let db = open_in_memory();
         let u = create_user(&db, 0, "duck", "Duck", "correct horse").unwrap();
-        let handoff = issue_handoff(&db, 1_000, &u.id).unwrap();
+        let handoff = issue_handoff(&db, 1_000, &u.id, "desk").unwrap();
         let cookie = redeem_handoff(&db, 1_000, &handoff).unwrap().unwrap();
         let s = session(&db, 2_000, &cookie).unwrap().unwrap();
         assert_eq!(s.user.id, u.id);
