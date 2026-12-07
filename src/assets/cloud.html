@@ -408,10 +408,11 @@
   }
 
   // ---- dialog: a modal built from the page's own cards and forms ----
-  // Resolves with onSubmit's result, or null when cancelled. onSubmit(values, setError) returns a
+  // Resolves with onSubmit's result, or null when cancelled. onSubmit(values, setError, isOpen) returns a
   // truthy value to close, or calls setError(text) and returns falsy to stay open. While a submit is in
   // flight Cancel and Escape are ignored. Use dialogPost() for API calls made from onSubmit: a 401
-  // closes the dialog and sends the user to sign-in. A route change closes any open dialog.
+  // closes the dialog and sends the user to sign-in. A route change closes any open dialog, also one
+  // whose submit is in flight: isOpen() tells onSubmit whether its dialog is still there.
   let openDialog = null;
   const SESSION_ENDED = Symbol("session ended");
   async function dialogPost(path, body, method = "POST") {
@@ -467,7 +468,7 @@
         const values = {};
         fields.forEach(f => { values[f.id] = form.querySelector("#dlg-" + f.id).value; });
         let result;
-        try { result = await onSubmit(values, setError); }
+        try { result = await onSubmit(values, setError, () => !closed); }
         catch (err) { if (err !== SESSION_ENDED) setError("Something went wrong. Try again."); }
         busy = false; ok.disabled = false; cancel.disabled = false;
         if (closed) { if (result) refreshMe(); return; }  // closed by navigation mid-request: the outcome may have changed state
@@ -610,7 +611,8 @@
       const why = r.ok ? "" : ((await r.json().catch(() => ({}))).error || "");
       m.className = "msg " + (r.ok ? "ok" : "bad");
       m.textContent = r.ok ? "Password changed." : why === "wrong_password" ? "The current password is wrong."
-        : why === "weak_password" ? "The new password needs at least 10 characters." : "Could not change the password.";
+        : why === "weak_password" ? "The new password needs at least 10 characters."
+        : why === "too_many_attempts" ? "Too many attempts. Wait a minute and try again." : "Could not change the password.";
       if (r.ok) e.target.reset();
     };
   }
@@ -779,10 +781,13 @@
     let made = null;
     const first = await dialog({title: `Reset password for @${a.username}?`,
       text: "They get a new generated password and are signed out everywhere.", submit: "Reset password",
-      onSubmit: async (v, setError) => {
+      onSubmit: async (v, setError, isOpen) => {
         const r = await dialogPost(userUrl(a, "/reset-password"), {});
         if (!r.ok) return adminFail(r, setError);
-        made = (await r.json()).password; return true;
+        const body = await r.json();
+        // The page was left while the server worked: the password is reset, and nothing is left to show it in.
+        if (!isOpen()) { toast("The password was reset but could not be shown. Reset it again."); return false; }
+        made = body.password; return true;
       }});
     if (!first) { made = null; return; }
     if (first.ended) return endedBy(first.ended);
@@ -843,13 +848,14 @@
   }
   function accountRow(a, locked) {
     const self = a.id === me.id, admin = a.role === "admin";
+    const since = typeof a.created_at === "number" && a.created_at > 0 ? new Date(a.created_at).toLocaleDateString() : "";
     const item = (act, label, cls = "") => {
       const dim = locked && act !== "signout";
       return `<button type="button" role="menuitem" data-act="${act}" class="${(cls + (dim ? " dim" : "")).trim()}"${dim ? ' aria-disabled="true"' : ""}>${label}</button>`;
     };
     return `<div class="srow acct" data-id="${esc(a.id)}">
       <div class="avatar" aria-hidden="true">${esc(Array.from(a.display_name || a.username || "?")[0])}</div>
-      <div class="tx"><div>${esc(a.display_name)}</div><div>@${esc(a.username)}</div></div>
+      <div class="tx"><div>${esc(a.display_name)}</div><div>@${esc(a.username)}${since ? ` · since ${esc(since)}` : ""}</div></div>
       <div class="pills"><span class="pill ${admin ? "hi" : ""}">${admin ? "Admin" : "User"}</span>
         <span class="pill">Two-step ${a.totp_enabled ? "on" : "off"}</span></div>
       ${self ? `<span class="you">you</span>` : `<div class="mwrap">
