@@ -31,9 +31,13 @@ pub struct Setup {
     pub qr: String,
 }
 
+/// What `remove` found and did.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Removed {
+    /// Two-step verification was on (the same question `is_enabled` asks). A
+    /// setup that was started but never confirmed is removed without this.
     pub had_two_step: bool,
+    /// The account was an admin and is a normal user now.
     pub demoted: bool,
 }
 
@@ -230,10 +234,15 @@ fn verify(
     }
 }
 
-/// Runs inside the caller's transaction: deletes the row, sets role 'user' if it was
-/// 'admin', and zeroes `elevated_until` on that user's pane sessions.
+/// Runs inside the caller's transaction: deletes the row (a pending setup
+/// too), sets role 'user' if it was 'admin', and zeroes `elevated_until` on
+/// that user's pane sessions.
 pub fn remove(conn: &Connection, user_id: &str) -> rusqlite::Result<Removed> {
-    let had_two_step = conn.execute("DELETE FROM user_totp WHERE user_id = ?1", [user_id])? > 0;
+    let had_two_step = conn.execute(
+        "DELETE FROM user_totp WHERE user_id = ?1 AND confirmed = 1",
+        [user_id],
+    )? > 0;
+    conn.execute("DELETE FROM user_totp WHERE user_id = ?1", [user_id])?;
     let demoted = conn.execute(
         "UPDATE users SET role = 'user' WHERE id = ?1 AND role = 'admin'",
         [user_id],
@@ -583,6 +592,34 @@ mod tests {
                 demoted: false
             }
         );
+    }
+
+    #[test]
+    fn removing_a_pending_setup_is_not_turning_two_step_off() {
+        let db = open_in_memory();
+        let uid = user(&db);
+        setup(&db, &KEY, T0, &uid);
+        let rows = |db: &Db| -> i64 {
+            lock(db)
+                .query_row("SELECT count(*) FROM user_totp", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(rows(&db), 1);
+        // The setup was never confirmed, so two-step verification was never
+        // on: the row goes, and the answer says there was nothing to turn off.
+        assert_eq!(
+            remove(&lock(&db), &uid).unwrap(),
+            Removed {
+                had_two_step: false,
+                demoted: false
+            }
+        );
+        assert_eq!(rows(&db), 0);
+        // A setup started afterwards begins from nothing.
+        let s = setup(&db, &KEY, T0, &uid);
+        confirm_setup(&db, &KEY, T0, &uid, &code(&s, T0)).unwrap();
+        assert!(remove(&lock(&db), &uid).unwrap().had_two_step);
+        assert_eq!(rows(&db), 0);
     }
 
     #[test]

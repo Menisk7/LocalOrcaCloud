@@ -109,6 +109,8 @@ fn admin(cfg: Config, action: Admin) -> anyhow::Result<()> {
         }
         Admin::DisableMfa { username } => {
             let removed = accounts::disable_two_step(&db, &username).map_err(admin_err)?;
+            // A setup that was never confirmed is removed as well, but the
+            // account never had two-step verification on.
             if removed.had_two_step {
                 let demoted = if removed.demoted {
                     " They are now a normal user."
