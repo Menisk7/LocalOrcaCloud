@@ -6,7 +6,7 @@
 use crate::{
     accounts::{self, AccountError},
     app::{AppState, blocking, internal_error},
-    tokens,
+    tokens, twostep,
 };
 use axum::{
     Json, Router,
@@ -83,6 +83,20 @@ impl Recent {
         self.map().entry(key.to_string()).or_default().push(now_ms);
     }
 
+    /// Records an event for `key` unless it already has `max` inside the
+    /// window; the count and the record happen under one lock.
+    fn admit(&self, key: &str, now_ms: i64, max: usize) -> bool {
+        let cutoff = now_ms - self.window_ms;
+        let mut map = self.map();
+        let v = map.entry(key.to_string()).or_default();
+        v.retain(|t| *t > cutoff);
+        if v.len() >= max {
+            return false;
+        }
+        v.push(now_ms);
+        true
+    }
+
     /// Removes one event previously recorded at exactly `now_ms`.
     fn forget(&self, key: &str, now_ms: i64) {
         let mut map = self.map();
@@ -98,8 +112,9 @@ impl Recent {
 }
 
 /// In-memory limits: failed sign-ins per (IP, username) and per IP within
-/// 60 s, and sign-up attempts per IP within 10 min. Successful sign-ins are
-/// not recorded.
+/// 60 s, and sign-up attempts per IP within 10 min. A sign-in is not recorded
+/// when it succeeds, nor when its password was right and only the two-step
+/// code is still missing; a wrong code is a failed sign-in.
 pub struct Limiter {
     failures: Recent,
     signups: Recent,
@@ -133,7 +148,10 @@ where
 }
 
 /// Sign-in attempt: the failure is recorded before hashing so an aborted
-/// request still counts, and undone only when the credentials were accepted.
+/// request still counts, and undone when the sign-in went through or when the
+/// password was right and the request only lacks its two-step code
+/// (`TotpRequired`). A wrong code, or one given while codes are locked, stays
+/// recorded.
 async fn limited_signin<T, F>(
     limiter: &Limiter,
     sem: &'static Semaphore,
@@ -147,7 +165,7 @@ where
 {
     limiter.record_failure(ip, username, now);
     let result = hash_blocking(sem, f).await;
-    if matches!(result, Ok(Ok(_))) {
+    if matches!(result, Ok(Ok(_) | Err(AccountError::TotpRequired))) {
         limiter.forgive(ip, username, now);
     }
     result
@@ -172,7 +190,8 @@ impl Limiter {
         self.failures.record(&ip_key(ip), now_ms);
     }
 
-    /// Undoes one `record_failure` made at `now_ms` (the attempt succeeded).
+    /// Undoes one `record_failure` made at `now_ms` (the attempt succeeded, or
+    /// its password was right and it still needs its two-step code).
     fn forgive(&self, ip: &str, username: &str, now_ms: i64) {
         self.failures.forget(&user_key(ip, username), now_ms);
         self.failures.forget(&ip_key(ip), now_ms);
@@ -185,6 +204,19 @@ impl Limiter {
         }
         self.signups.record(ip, now_ms);
         true
+    }
+
+    /// Counts a pane password attempt before it is checked; false when the
+    /// account is already over its limit (nothing is recorded then). The
+    /// limit is shared by every pane call that asks for the account password.
+    pub fn pane_admit(&self, user_id: &str, now_ms: i64) -> bool {
+        self.failures
+            .admit(&format!("pane|{user_id}"), now_ms, MAX_FAILURES)
+    }
+
+    /// Undoes one `pane_admit` made at `now_ms` (the password was right).
+    pub fn pane_forgive(&self, user_id: &str, now_ms: i64) {
+        self.failures.forget(&format!("pane|{user_id}"), now_ms);
     }
 }
 
@@ -231,6 +263,8 @@ struct SigninBody {
     code_challenge: String,
     #[serde(default)]
     code_challenge_method: String,
+    #[serde(default)]
+    totp: String,
 }
 
 #[derive(Deserialize)]
@@ -312,14 +346,39 @@ async fn signin(State(state): State<AppState>, req: Request) -> Response {
     let username = body.username.clone();
     let db = state.db.clone();
     let challenge = body.code_challenge;
+    let mfa_key = state.mfa_key.clone();
     let result = limited_signin(
         &state.login_limiter,
         &HASH_PERMITS,
         (&ip, &username),
         now,
         move || {
-            let user = accounts::verify_login(&db, &body.username, &body.password)?;
-            tokens::issue_auth_code(&db, now, &user.id, &challenge).map_err(code_error)
+            let login = accounts::verify_login(&db, &body.username, &body.password)?;
+            let user = &login.user;
+            if twostep::is_enabled(&db, &user.id)? {
+                if body.totp.trim().is_empty() {
+                    return Err(AccountError::TotpRequired);
+                }
+                twostep::check_code(&db, &mfa_key, now, &user.id, &body.totp).map_err(
+                    |e| match e {
+                        twostep::CodeError::Locked => AccountError::TotpLocked,
+                        twostep::CodeError::Internal => {
+                            AccountError::Internal(anyhow::anyhow!("checking two-step code failed"))
+                        }
+                        // `NotSetUp`: two-step verification was turned off
+                        // since it was looked up a moment ago. `AlreadyEnabled`
+                        // is only an answer to confirming a setup.
+                        twostep::CodeError::Wrong
+                        | twostep::CodeError::NotSetUp
+                        | twostep::CodeError::AlreadyEnabled => AccountError::BadTotp,
+                    },
+                )?;
+            }
+            // No code when the password was replaced since it was checked
+            // above: to the client that is a wrong password.
+            tokens::issue_auth_code_for(&db, now, &login, &challenge)
+                .map_err(code_error)?
+                .ok_or(AccountError::BadCredentials)
         },
     )
     .await;
@@ -330,6 +389,9 @@ async fn signin(State(state): State<AppState>, req: Request) -> Response {
             tracing::error!("sign-in failed: {e}");
             internal_error()
         }
+        Ok(Err(AccountError::TotpRequired)) => error(StatusCode::UNAUTHORIZED, "totp_required"),
+        Ok(Err(AccountError::BadTotp)) => error(StatusCode::UNAUTHORIZED, "bad_totp"),
+        Ok(Err(AccountError::TotpLocked)) => error(StatusCode::TOO_MANY_REQUESTS, "totp_locked"),
         Ok(Err(_)) => error(StatusCode::UNAUTHORIZED, "bad_credentials"),
     }
 }

@@ -9,6 +9,8 @@ And in the spirit of RAM-apocalypse, the server uses about 1.3MB when running :)
 - Separate accounts for everyone in your household
 - Same sign-in window and preset sync as Orca Cloud, inside OrcaSlicer itself
 - An OrcaCloud tab that lists, shows, downloads and deletes your synced profiles
+- Admin and user roles, with a management page for admins inside OrcaSlicer
+- Optional [two-step verification](docs/two-step-verification.md) with any authenticator app (Support for passkeys planned for the future)
 - One container, one small database file, HTTPS with its own certificate
 
 Works with OrcaSlicer 2.5 and newer. Not affiliated with OrcaSlicer or Orca Cloud.
@@ -30,6 +32,14 @@ Works with OrcaSlicer 2.5 and newer. Not affiliated with OrcaSlicer or Orca Clou
 OrcaSlicer shows your LocalOrcaCloud account like any Orca Cloud account:
 
 ![Signed in to LocalOrcaCloud in OrcaSlicer](docs/images/in-orcaslicer.png)
+
+### Admins and two-step verification
+
+Admins get a **Management** page in the OrcaCloud tab, and anyone can add a
+6-digit code from an authenticator app to their sign-in. Screenshots and
+how-to: **[Admins and two-step verification](docs/two-step-verification.md)**.
+
+![Management page, dark mode](docs/images/management-dark.png)
 
 ---
 
@@ -176,10 +186,25 @@ Existing accounts keep working; the "Create account" tab just disappears.
 docker compose exec localorcacloud /localorcacloud admin list-users
 docker compose exec localorcacloud /localorcacloud admin reset-password <username>
 docker compose exec localorcacloud /localorcacloud admin delete-user <username> --yes
+docker compose exec localorcacloud /localorcacloud admin revoke-sessions <username>
 ```
 
-`reset-password` prints a new random password. `delete-user` removes the
-account and all its presets.
+`list-users` shows, for every account, the username, display name, id, role,
+and `two-step on` or `two-step off`. `reset-password` prints a new random
+password. `delete-user` removes the account and all its presets.
+`revoke-sessions` signs the person out everywhere.
+
+**Roles and two-step verification:**
+
+```sh
+docker compose exec localorcacloud /localorcacloud admin set-role <username> admin
+docker compose exec localorcacloud /localorcacloud admin set-role <username> user
+docker compose exec localorcacloud /localorcacloud admin disable-mfa <username>
+```
+
+`set-role` makes an account an admin or a normal user. `disable-mfa` turns
+two-step verification off for someone who lost their phone. Both are explained
+in [Admins and two-step verification](docs/two-step-verification.md).
 
 ## Backup
 
@@ -187,6 +212,23 @@ Everything (accounts, presets, certificates) lives in the `loc_data` volume.
 Stop the container and copy the volume. Treat backups as private: presets can
 contain things like your printer's API key, and the volume holds the key of
 the CA your PCs trust.
+
+The file `mfa.key` in the volume is the key for everyone's two-step codes. Back
+it up together with the database.
+
+If `mfa.key` is lost, the server makes a new key on its own at the next start.
+The new key does not fit the old codes: people who have two-step cannot sign
+in at all until you run this for each of them (`admin list-users` shows who
+has two-step on):
+
+```sh
+docker compose exec localorcacloud /localorcacloud admin disable-mfa <username>
+```
+
+After that they sign in with only their password and set two-step up again.
+An admin becomes a normal user by this command. Once they have set two-step up
+again, make them admin again with `admin set-role <username> admin` (see
+[Roles](docs/two-step-verification.md#roles)).
 
 ## Troubleshooting
 

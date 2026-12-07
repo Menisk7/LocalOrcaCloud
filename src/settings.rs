@@ -2,13 +2,19 @@
 //! running server sees them on the next request without a restart).
 
 use crate::db::{Db, lock};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 const REGISTRATION: &str = "registration";
 
 /// Opens (`true`) or closes (`false`) sign-ups. Overrides `LOC_REGISTRATION`.
 pub fn set_registration(db: &Db, open: bool) -> rusqlite::Result<()> {
-    lock(db).execute(
+    set_registration_on(&lock(db), open)
+}
+
+/// `set_registration` on the caller's connection, so a caller can make it one
+/// step of its own transaction.
+pub(crate) fn set_registration_on(conn: &Connection, open: bool) -> rusqlite::Result<()> {
+    conn.execute(
         "INSERT INTO meta(key, value) VALUES(?, ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         params![REGISTRATION, if open { "open" } else { "closed" }],

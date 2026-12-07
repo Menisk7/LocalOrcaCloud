@@ -54,6 +54,10 @@
       </div>
       <label for="password">Password</label>
       <input id="password" name="password" type="password" required>
+      <div id="totp-row" hidden>
+        <label for="totp">6-digit code</label>
+        <input id="totp" name="totp" inputmode="numeric" autocomplete="one-time-code" maxlength="7">
+      </div>
       <div id="error" role="alert"></div>
       <button class="submit" id="submit" type="submit">Sign in</button>
     </form>
@@ -73,6 +77,8 @@
     invalid_username: "Username must be 3 to 32 characters: letters, digits, dot, dash or underscore.",
     weak_password: "Password must be at least 10 characters.",
     unsupported_challenge_method: "OrcaSlicer sent a sign-in request this server does not support.",
+    bad_totp: "That code is not right. Check your authenticator app and try again.",
+    totp_locked: "Too many wrong codes. Try again in 15 minutes.",
     invalid_code_challenge: "OrcaSlicer sent an invalid sign-in request. Close this window and try again."
   };
 
@@ -82,8 +88,14 @@
     return;
   }
 
+  function hideTotp() {
+    $("totp-row").hidden = true;
+    $("totp").value = "";
+  }
+
   function setMode(m) {
     mode = m;
+    hideTotp();
     $("tab-signin").classList.toggle("active", m === "signin");
     $("tab-signup").classList.toggle("active", m === "signup");
     $("display-row").hidden = m !== "signup";
@@ -93,6 +105,8 @@
   }
   $("tab-signin").onclick = function () { setMode("signin"); };
   $("tab-signup").onclick = function () { setMode("signup"); };
+
+  $("username").addEventListener("input", hideTotp);
 
   fetch("/orcaslicer-login/api/config").then(function (r) { return r.json(); }).then(function (c) {
     registrationOpen = !!c.registration_open;
@@ -119,6 +133,7 @@
       code_challenge_method: "S256",
       state: cfg.state
     };
+    if (mode === "signin" && !$("totp-row").hidden) { body.totp = $("totp").value.trim(); }
     if (mode === "signup") { body.display_name = $("display_name").value.trim(); }
     $("submit").disabled = true;
     fetch("/orcaslicer-login/api/" + mode, {
@@ -132,6 +147,21 @@
         window.wx.postMessage(JSON.stringify({ command: "user_login", data: { code: res.j.code, state: cfg.state } }));
         return;
       }
+      if (res.j.error === "totp_required") {
+        $("submit").disabled = false;
+        // A late reply: the form moved on to another account or to "Create
+        // account" while the request was under way. Asking for a code now
+        // would ask for it in the wrong place.
+        if (mode !== "signin" || $("username").value.trim() !== body.username) { return; }
+        $("totp-row").hidden = false;
+        $("totp").focus();
+        err.textContent = "Enter the 6-digit code from your authenticator app.";
+        return;
+      }
+      // A rejected code must not stay in the field: pressing the button again
+      // would send it again and use up another of the few tries.
+      if (res.j.error === "bad_totp" || res.j.error === "totp_locked") { $("totp").value = ""; }
+      if (res.j.error === "bad_totp") { $("totp").focus(); }
       err.textContent = MESSAGES[res.j.error] || "Something went wrong on the server. Try again.";
       $("submit").disabled = false;
     }).catch(function () {

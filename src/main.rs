@@ -40,6 +40,10 @@ enum Admin {
         #[arg(long)]
         yes: bool,
     },
+    /// Make an account an admin or a normal user
+    SetRole { username: String, role: String },
+    /// Turn off two-step verification for an account (an admin becomes a normal user)
+    DisableMfa { username: String },
     /// Sign the user out everywhere
     RevokeSessions { username: String },
     /// Stop new accounts from being created (existing accounts keep working)
@@ -66,8 +70,16 @@ fn admin(cfg: Config, action: Admin) -> anyhow::Result<()> {
     let db = db::open(&cfg.data_dir.join("localorcacloud.db")).context("opening database")?;
     match action {
         Admin::ListUsers => {
-            for u in accounts::list_users(&db) {
-                println!("{}\t{}\t{}", u.username, u.display_name, u.id);
+            for row in accounts::list_accounts(&db)? {
+                let u = row.user;
+                println!(
+                    "{}\t{}\t{}\t{}\ttwo-step {}",
+                    u.username,
+                    u.display_name,
+                    u.id,
+                    u.role.as_str(),
+                    if row.two_step { "on" } else { "off" }
+                );
             }
         }
         Admin::ResetPassword { username } => {
@@ -82,6 +94,33 @@ fn admin(cfg: Config, action: Admin) -> anyhow::Result<()> {
             }
             accounts::delete_user(&db, &username).map_err(admin_err)?;
             println!("Deleted {username}");
+        }
+        Admin::SetRole { username, role } => {
+            let Some(role) = accounts::Role::parse(&role) else {
+                bail!("role must be admin or user");
+            };
+            match accounts::set_role(&db, &username, role) {
+                Ok(()) => println!("{username} is now {}.", role.as_str()),
+                Err(accounts::AccountError::NeedsTwoStep) => bail!(
+                    "{username} has no two-step verification yet: turn it on in the OrcaCloud tab under Settings, then run this again"
+                ),
+                Err(e) => return Err(admin_err(e)),
+            }
+        }
+        Admin::DisableMfa { username } => {
+            let removed = accounts::disable_two_step(&db, &username).map_err(admin_err)?;
+            // A setup that was never confirmed is removed as well, but the
+            // account never had two-step verification on.
+            if removed.had_two_step {
+                let demoted = if removed.demoted {
+                    " They are now a normal user."
+                } else {
+                    ""
+                };
+                println!("Two-step verification is off for {username}.{demoted}");
+            } else {
+                println!("{username} had no two-step verification.");
+            }
         }
         Admin::RevokeSessions { username } => {
             let n = accounts::revoke_sessions(&db, &username).map_err(admin_err)?;

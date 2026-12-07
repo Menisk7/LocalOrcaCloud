@@ -1,4 +1,5 @@
 use crate::db::{Db, lock};
+use crate::twostep;
 use argon2::Argon2;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use rand::Rng;
@@ -7,11 +8,49 @@ use rand::rngs::OsRng;
 use rusqlite::{OptionalExtension, params};
 use std::sync::OnceLock;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Admin,
+    User,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Admin => "admin",
+            Role::User => "user",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Role> {
+        match s {
+            "admin" => Some(Role::Admin),
+            "user" => Some(Role::User),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct User {
     pub id: String,
     pub username: String,
     pub display_name: String,
+    pub role: Role,
+}
+
+impl User {
+    /// Reads `id, username, display_name, role` (in that order) from a row.
+    /// An unknown role reads as a normal user.
+    pub(crate) fn from_row(r: &rusqlite::Row) -> rusqlite::Result<User> {
+        let role: String = r.get(3)?;
+        Ok(User {
+            id: r.get(0)?,
+            username: r.get(1)?,
+            display_name: r.get(2)?,
+            role: Role::parse(&role).unwrap_or(Role::User),
+        })
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -26,6 +65,14 @@ pub enum AccountError {
     BadCredentials,
     #[error("not found")]
     NotFound,
+    #[error("two-step verification is not turned on for this account")]
+    NeedsTwoStep,
+    #[error("a two-step code is required")]
+    TotpRequired,
+    #[error("wrong two-step code")]
+    BadTotp,
+    #[error("too many wrong two-step codes")]
+    TotpLocked,
     #[error("internal error: {0}")]
     Internal(anyhow::Error),
 }
@@ -91,7 +138,12 @@ pub fn create_user(
         "INSERT INTO users(id, username, display_name, password_hash, created_at) VALUES(?,?,?,?,?)",
         params![id, username, display_name, hash, now_ms],
     ) {
-        Ok(_) => Ok(User { id, username, display_name }),
+        Ok(_) => Ok(User {
+            id,
+            username,
+            display_name,
+            role: Role::User,
+        }),
         Err(rusqlite::Error::SqliteFailure(e, _))
             if e.code == rusqlite::ErrorCode::ConstraintViolation =>
         {
@@ -101,28 +153,49 @@ pub fn create_user(
     }
 }
 
-pub fn verify_login(db: &Db, username: &str, password: &str) -> Result<User, AccountError> {
+/// An account whose password `verify_login` has just checked. It keeps the
+/// stored hash the check was made against, so that what the sign-in does next
+/// can depend on that hash still being the account's (see
+/// `tokens::issue_auth_code_for`). The hash cannot be read outside this crate
+/// and is left out of `Debug`.
+pub struct VerifiedLogin {
+    pub user: User,
+    password_hash: String,
+}
+
+impl VerifiedLogin {
+    pub(crate) fn password_hash(&self) -> &str {
+        &self.password_hash
+    }
+}
+
+impl std::fmt::Debug for VerifiedLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedLogin")
+            .field("user", &self.user)
+            .finish_non_exhaustive()
+    }
+}
+
+pub fn verify_login(
+    db: &Db,
+    username: &str,
+    password: &str,
+) -> Result<VerifiedLogin, AccountError> {
     let username = username.to_ascii_lowercase();
     let row = {
         let conn = lock(db);
         conn.query_row(
-            "SELECT id, display_name, password_hash FROM users WHERE username=?",
+            "SELECT id, username, display_name, role, password_hash FROM users WHERE username=?",
             [&username],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            },
+            |r| Ok((User::from_row(r)?, r.get::<_, String>(4)?)),
         )
         .optional()?
     };
     match row {
-        Some((id, display_name, hash)) if verify_hash(&hash, password) => Ok(User {
-            id,
-            username,
-            display_name,
+        Some((user, password_hash)) if verify_hash(&password_hash, password) => Ok(VerifiedLogin {
+            user,
+            password_hash,
         }),
         Some(_) => Err(AccountError::BadCredentials),
         None => {
@@ -133,38 +206,24 @@ pub fn verify_login(db: &Db, username: &str, password: &str) -> Result<User, Acc
 }
 
 pub fn find_by_id(db: &Db, id: &str) -> Result<User, AccountError> {
-    let conn = lock(db);
-    conn.query_row(
-        "SELECT id, username, display_name FROM users WHERE id=?",
-        [id],
-        row_to_user,
-    )
-    .optional()?
-    .ok_or(AccountError::NotFound)
-}
-
-fn row_to_user(r: &rusqlite::Row) -> rusqlite::Result<User> {
-    Ok(User {
-        id: r.get(0)?,
-        username: r.get(1)?,
-        display_name: r.get(2)?,
-    })
+    user_by_id(&lock(db), id)?.ok_or(AccountError::NotFound)
 }
 
 pub fn list_users(db: &Db) -> Vec<User> {
     let conn = lock(db);
     let Ok(mut stmt) =
-        conn.prepare("SELECT id, username, display_name FROM users ORDER BY username")
+        conn.prepare("SELECT id, username, display_name, role FROM users ORDER BY username")
     else {
         return Vec::new();
     };
-    stmt.query_map([], row_to_user)
+    stmt.query_map([], User::from_row)
         .map(|rows| rows.filter_map(Result::ok).collect())
         .unwrap_or_default()
 }
 
 /// Replaces the password of `user_id` after checking `current`. Desktop
-/// sessions are kept, so OrcaSlicer stays signed in.
+/// sessions are kept, so OrcaSlicer stays signed in. `BadCredentials` also
+/// when the password was replaced by someone else while this ran.
 pub fn change_password(
     db: &Db,
     user_id: &str,
@@ -186,10 +245,28 @@ pub fn change_password(
         return Err(AccountError::BadCredentials);
     }
     let new_hash = hash_password(new)?;
-    lock(db).execute(
-        "UPDATE users SET password_hash=? WHERE id=?",
-        params![new_hash, user_id],
+    store_password_if_unchanged(db, user_id, &hash, &new_hash)
+}
+
+/// The last step of `change_password`: stores `new_hash` only while the
+/// account's hash is still `verified`, the one the current password was
+/// checked against. Hashing the new password takes a while, and a password
+/// set in that time (a reset) is newer than this request: it stays, and this
+/// is `BadCredentials`, because the password that was checked is not the
+/// account's any more.
+fn store_password_if_unchanged(
+    db: &Db,
+    user_id: &str,
+    verified: &str,
+    new_hash: &str,
+) -> Result<(), AccountError> {
+    let stored = lock(db).execute(
+        "UPDATE users SET password_hash=?1 WHERE id=?2 AND password_hash=?3",
+        params![new_hash, user_id, verified],
     )?;
+    if stored == 0 {
+        return Err(AccountError::BadCredentials);
+    }
     Ok(())
 }
 
@@ -204,20 +281,11 @@ fn user_id(conn: &rusqlite::Connection, username: &str) -> Result<String, Accoun
 }
 
 pub fn reset_password(db: &Db, username: &str) -> Result<String, AccountError> {
-    let new_pw: String = OsRng
-        .sample_iter(&Alphanumeric)
-        .take(20)
-        .map(char::from)
-        .collect();
-    let hash = hash_password(&new_pw)?;
+    let (new_pw, hash) = generate_password()?;
     let mut conn = lock(db);
     let id = user_id(&conn, username)?;
     let tx = conn.transaction()?;
-    tx.execute(
-        "UPDATE users SET password_hash=? WHERE id=?",
-        params![hash, id],
-    )?;
-    sign_out_everywhere(&tx, &id)?;
+    replace_password(&tx, &id, &hash)?;
     tx.commit()?;
     Ok(new_pw)
 }
@@ -225,17 +293,170 @@ pub fn reset_password(db: &Db, username: &str) -> Result<String, AccountError> {
 pub fn delete_user(db: &Db, username: &str) -> Result<(), AccountError> {
     let conn = lock(db);
     let id = user_id(&conn, username)?;
-    conn.execute("DELETE FROM users WHERE id=?", [id])?;
+    delete_by_id(&conn, &id)?;
     Ok(())
 }
 
-/// Revokes the desktop sessions of `user_id` and ends its cloud-pane sessions,
-/// pending pane handoffs included. Returns how many sessions that ended.
-fn sign_out_everywhere(conn: &rusqlite::Connection, user_id: &str) -> rusqlite::Result<usize> {
+// The helpers below take an account id and the caller's connection, so a
+// caller can make them one step of its own transaction. The functions for the
+// command line (by username) and the admin operations of the pane (by id)
+// share them.
+
+pub(crate) fn user_by_id(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<User>> {
+    conn.query_row(
+        "SELECT id, username, display_name, role FROM users WHERE id=?",
+        [id],
+        User::from_row,
+    )
+    .optional()
+}
+
+/// A new random password and its hash. Hashing is slow: call this before
+/// taking the database lock.
+pub(crate) fn generate_password() -> Result<(String, String), AccountError> {
+    let password: String = OsRng
+        .sample_iter(&Alphanumeric)
+        .take(20)
+        .map(char::from)
+        .collect();
+    let hash = hash_password(&password)?;
+    Ok((password, hash))
+}
+
+/// Stores `hash` as the password of `user_id` and signs the account out
+/// everywhere. Two-step verification is left as it is. Run it inside a
+/// transaction: a sign-in that checked the old password must find either the
+/// old hash and have its code removed here, or the new hash and get no code
+/// (see `tokens::issue_auth_code_for`).
+pub(crate) fn replace_password(
+    conn: &rusqlite::Connection,
+    user_id: &str,
+    hash: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE users SET password_hash=? WHERE id=?",
+        params![hash, user_id],
+    )?;
+    sign_out_everywhere(conn, user_id)?;
+    Ok(())
+}
+
+/// Deletes the account. Everything stored for it goes with it (foreign keys).
+pub(crate) fn delete_by_id(conn: &rusqlite::Connection, user_id: &str) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM users WHERE id=?", [user_id])?;
+    Ok(())
+}
+
+/// Revokes the desktop sessions of `user_id` and ends its cloud-pane sessions.
+/// What could still become a session goes too: pending pane handoffs, and
+/// sign-in codes that were issued but not redeemed yet. Returns how many
+/// sessions that ended.
+pub(crate) fn sign_out_everywhere(
+    conn: &rusqlite::Connection,
+    user_id: &str,
+) -> rusqlite::Result<usize> {
     let desktop = conn.execute("UPDATE sessions SET revoked=1 WHERE user_id=?", [user_id])?;
     let pane = conn.execute("DELETE FROM web_sessions WHERE user_id=?", [user_id])?;
     conn.execute("DELETE FROM web_handoffs WHERE user_id=?", [user_id])?;
+    conn.execute("DELETE FROM auth_codes WHERE user_id=?", [user_id])?;
     Ok(desktop + pane)
+}
+
+/// Changes the role of `user_id`. An admin needs two-step verification turned
+/// on; going back to a normal user also ends the admin unlock of its pane
+/// sessions. Run it inside a transaction.
+pub(crate) fn set_role_by_id(
+    conn: &rusqlite::Connection,
+    user_id: &str,
+    role: Role,
+) -> Result<(), AccountError> {
+    if role == Role::Admin {
+        let enabled = conn
+            .query_row(
+                "SELECT 1 FROM user_totp WHERE user_id=? AND confirmed=1",
+                [user_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !enabled {
+            return Err(AccountError::NeedsTwoStep);
+        }
+    }
+    conn.execute(
+        "UPDATE users SET role=? WHERE id=?",
+        params![role.as_str(), user_id],
+    )?;
+    if role == Role::User {
+        conn.execute(
+            "UPDATE web_sessions SET elevated_until=0 WHERE user_id=?",
+            [user_id],
+        )?;
+    }
+    Ok(())
+}
+
+/// An account as the admin views show it. Never touches presets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountRow {
+    pub user: User,
+    pub two_step: bool,
+    pub created_at: i64,
+}
+
+pub fn list_accounts(db: &Db) -> rusqlite::Result<Vec<AccountRow>> {
+    let conn = lock(db);
+    let mut stmt = conn.prepare(
+        "SELECT u.id, u.username, u.display_name, u.role, u.created_at,
+                EXISTS(SELECT 1 FROM user_totp t WHERE t.user_id = u.id AND t.confirmed = 1)
+         FROM users u ORDER BY u.username",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(AccountRow {
+            user: User::from_row(r)?,
+            created_at: r.get(4)?,
+            two_step: r.get(5)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// Changes an account's role. An admin needs two-step verification turned on;
+/// going back to a normal user also ends the admin unlock of its pane sessions.
+pub fn set_role(db: &Db, username: &str, role: Role) -> Result<(), AccountError> {
+    let mut conn = lock(db);
+    let id = user_id(&conn, username)?;
+    let tx = conn.transaction()?;
+    set_role_by_id(&tx, &id, role)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Turns two-step verification off for an account (an admin becomes a normal user).
+pub fn disable_two_step(db: &Db, username: &str) -> Result<twostep::Removed, AccountError> {
+    let mut conn = lock(db);
+    let id = user_id(&conn, username)?;
+    let tx = conn.transaction()?;
+    let removed = twostep::remove(&tx, &id)?;
+    tx.commit()?;
+    Ok(removed)
+}
+
+/// Checks `password` against the account `user_id`.
+pub fn check_password(db: &Db, user_id: &str, password: &str) -> Result<(), AccountError> {
+    let hash: String = lock(db)
+        .query_row(
+            "SELECT password_hash FROM users WHERE id=?",
+            [user_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(AccountError::NotFound)?;
+    if verify_hash(&hash, password) {
+        Ok(())
+    } else {
+        Err(AccountError::BadCredentials)
+    }
 }
 
 pub fn revoke_sessions(db: &Db, username: &str) -> Result<usize, AccountError> {
@@ -258,7 +479,7 @@ mod tests {
     fn create_and_login() {
         let db = open_in_memory();
         let u = create_user(&db, 0, "duck", "Duck", PW).unwrap();
-        assert_eq!(verify_login(&db, "duck", PW).unwrap().id, u.id);
+        assert_eq!(verify_login(&db, "duck", PW).unwrap().user.id, u.id);
         assert!(matches!(
             verify_login(&db, "duck", "wrong pass!!"),
             Err(AccountError::BadCredentials)
@@ -280,7 +501,7 @@ mod tests {
         let db = open_in_memory();
         let u = create_user(&db, 0, "Duck", "", PW).unwrap();
         assert_eq!(u.display_name, "duck");
-        assert_eq!(verify_login(&db, "DUCK", PW).unwrap().username, "duck");
+        assert_eq!(verify_login(&db, "DUCK", PW).unwrap().user.username, "duck");
         assert!(matches!(
             create_user(&db, 0, "dUcK", "", PW),
             Err(AccountError::UsernameTaken)
@@ -369,6 +590,71 @@ mod tests {
     }
 
     #[test]
+    fn change_password_does_not_overwrite_a_newer_password() {
+        let db = open_in_memory();
+        let u = create_user(&db, 0, "duck", "", PW).unwrap();
+        // A change gets as far as checking the current password ...
+        let verified = verify_login(&db, "duck", PW).unwrap();
+        // ... the password is reset while the new one is being hashed ...
+        let reset = reset_password(&db, "duck").unwrap();
+        // ... and the change comes back to store its own.
+        let late = hash_password("the late password").unwrap();
+        assert!(matches!(
+            store_password_if_unchanged(&db, &u.id, verified.password_hash(), &late),
+            Err(AccountError::BadCredentials)
+        ));
+        assert!(verify_login(&db, "duck", &reset).is_ok());
+        assert!(matches!(
+            verify_login(&db, "duck", "the late password"),
+            Err(AccountError::BadCredentials)
+        ));
+
+        // With nothing in between, the change goes through.
+        change_password(&db, &u.id, &reset, "a newer password").unwrap();
+        assert!(verify_login(&db, "duck", "a newer password").is_ok());
+    }
+
+    #[test]
+    fn verified_login_debug_leaves_the_hash_out() {
+        let db = open_in_memory();
+        create_user(&db, 0, "duck", "", PW).unwrap();
+        let verified = verify_login(&db, "duck", PW).unwrap();
+        let shown = format!("{verified:?}");
+        assert!(shown.contains("duck"), "{shown}");
+        assert!(!shown.contains("argon2"), "{shown}");
+        assert!(!shown.contains(verified.password_hash()), "{shown}");
+    }
+
+    #[test]
+    fn signing_out_everywhere_drops_unredeemed_sign_in_codes() {
+        let db = open_in_memory();
+        let duck = create_user(&db, 0, "duck", "", PW).unwrap();
+        let teal = create_user(&db, 0, "teal", "", PW).unwrap();
+        for (hash, user) in [("c1", &duck), ("c2", &duck), ("c3", &teal)] {
+            db.lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO auth_codes(code_hash,user_id,code_challenge,expires_at) VALUES(?,?,'x',9)",
+                    [hash, user.id.as_str()],
+                )
+                .unwrap();
+        }
+        let left = |db: &Db| -> Vec<String> {
+            let conn = db.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT code_hash FROM auth_codes ORDER BY code_hash")
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        // Codes are not sessions: the count stays what it was.
+        assert_eq!(revoke_sessions(&db, "duck").unwrap(), 0);
+        assert_eq!(left(&db), ["c3"]);
+        reset_password(&db, "teal").unwrap();
+        assert!(left(&db).is_empty());
+    }
+
+    #[test]
     fn revoke_sessions_counts() {
         let db = open_in_memory();
         let u = create_user(&db, 0, "duck", "", PW).unwrap();
@@ -404,5 +690,141 @@ mod tests {
             delete_user(&db, "duck"),
             Err(AccountError::NotFound)
         ));
+    }
+
+    fn enable_two_step(db: &Db, user: &User) {
+        let key = [7u8; 32];
+        let setup =
+            twostep::begin_setup(db, &key, 1_700_000_000_000, &user.id, &user.username).unwrap();
+        let secret = data_encoding::BASE32_NOPAD
+            .decode(setup.secret.as_bytes())
+            .unwrap();
+        let code = crate::totp::code_at(&secret, crate::totp::step_at(1_700_000_000_000));
+        twostep::confirm_setup(db, &key, 1_700_000_000_000, &user.id, &code).unwrap();
+    }
+
+    #[test]
+    fn new_accounts_are_users() {
+        let db = open_in_memory();
+        let u = create_user(&db, 0, "duck", "Duck", PW).unwrap();
+        assert_eq!(u.role, Role::User);
+        assert_eq!(verify_login(&db, "duck", PW).unwrap().user.role, Role::User);
+        assert_eq!(find_by_id(&db, &u.id).unwrap().role, Role::User);
+        assert_eq!(list_users(&db)[0].role, Role::User);
+    }
+
+    #[test]
+    fn admin_needs_two_step() {
+        let db = open_in_memory();
+        let u = create_user(&db, 0, "duck", "Duck", PW).unwrap();
+        assert!(matches!(
+            set_role(&db, "duck", Role::Admin),
+            Err(AccountError::NeedsTwoStep)
+        ));
+        assert_eq!(find_by_id(&db, &u.id).unwrap().role, Role::User);
+        enable_two_step(&db, &u);
+        set_role(&db, "duck", Role::Admin).unwrap();
+        assert_eq!(find_by_id(&db, &u.id).unwrap().role, Role::Admin);
+    }
+
+    #[test]
+    fn set_role_unknown_user() {
+        let db = open_in_memory();
+        assert!(matches!(
+            set_role(&db, "ghost", Role::User),
+            Err(AccountError::NotFound)
+        ));
+        let u = create_user(&db, 0, "duck", "Duck", PW).unwrap();
+        enable_two_step(&db, &u);
+        set_role(&db, "Duck", Role::Admin).unwrap();
+        assert_eq!(find_by_id(&db, &u.id).unwrap().role, Role::Admin);
+    }
+
+    #[test]
+    fn demotion_ends_the_unlock() {
+        let db = open_in_memory();
+        let u = create_user(&db, 0, "duck", "Duck", PW).unwrap();
+        enable_two_step(&db, &u);
+        set_role(&db, "duck", Role::Admin).unwrap();
+        db.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO web_sessions(token_hash,user_id,expires_at,elevated_until) VALUES('h',?,10,99)",
+                [&u.id],
+            )
+            .unwrap();
+        set_role(&db, "duck", Role::User).unwrap();
+        let until: i64 = db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT elevated_until FROM web_sessions WHERE token_hash='h'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(until, 0);
+    }
+
+    #[test]
+    fn disable_two_step_demotes_admin() {
+        let db = open_in_memory();
+        let u = create_user(&db, 0, "duck", "Duck", PW).unwrap();
+        assert_eq!(
+            disable_two_step(&db, "duck").unwrap(),
+            twostep::Removed {
+                had_two_step: false,
+                demoted: false
+            }
+        );
+        enable_two_step(&db, &u);
+        set_role(&db, "duck", Role::Admin).unwrap();
+        assert_eq!(
+            disable_two_step(&db, "duck").unwrap(),
+            twostep::Removed {
+                had_two_step: true,
+                demoted: true
+            }
+        );
+        assert_eq!(find_by_id(&db, &u.id).unwrap().role, Role::User);
+        assert!(!twostep::is_enabled(&db, &u.id).unwrap());
+        assert!(matches!(
+            disable_two_step(&db, "ghost"),
+            Err(AccountError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn check_password_works() {
+        let db = open_in_memory();
+        let u = create_user(&db, 0, "duck", "Duck", PW).unwrap();
+        assert!(check_password(&db, &u.id, PW).is_ok());
+        assert!(matches!(
+            check_password(&db, &u.id, "wrong pass!!"),
+            Err(AccountError::BadCredentials)
+        ));
+        assert!(matches!(
+            check_password(&db, "nope", PW),
+            Err(AccountError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn list_accounts_reports_role_and_two_step() {
+        let db = open_in_memory();
+        let a = create_user(&db, 5, "duck", "Duck", PW).unwrap();
+        let b = create_user(&db, 7, "teal", "Teal", PW).unwrap();
+        enable_two_step(&db, &a);
+        set_role(&db, "duck", Role::Admin).unwrap();
+        let rows = list_accounts(&db).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].user.id, a.id);
+        assert_eq!(rows[0].user.role, Role::Admin);
+        assert!(rows[0].two_step);
+        assert_eq!(rows[0].created_at, 5);
+        assert_eq!(rows[1].user.id, b.id);
+        assert_eq!(rows[1].user.role, Role::User);
+        assert!(!rows[1].two_step);
+        assert_eq!(rows[1].created_at, 7);
     }
 }

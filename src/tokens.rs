@@ -1,6 +1,6 @@
 //! Access JWTs, PKCE auth codes and rotating refresh tokens (no HTTP).
 
-use crate::accounts::User;
+use crate::accounts::{User, VerifiedLogin};
 use crate::db::{Db, lock};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
@@ -99,6 +99,9 @@ pub fn load_or_create_secret(db: &Db) -> Result<Vec<u8>, TokenError> {
     .map_err(internal)
 }
 
+/// An auth code for `user_id`, whatever happened to the account since the
+/// caller looked at it. For an account that was created just now (sign-up);
+/// a sign-in uses `issue_auth_code_for`.
 pub fn issue_auth_code(
     db: &Db,
     now_ms: i64,
@@ -113,6 +116,41 @@ pub fn issue_auth_code(
         )
         .map_err(internal)?;
     Ok(code)
+}
+
+/// The auth code for a sign-in whose password was checked a moment ago.
+///
+/// Between that check and this call the password can be replaced (a reset,
+/// made because someone else knows the old one). The sign-in must not outlive
+/// that, so the code is stored only while the account's password hash is
+/// still the one the check was made against: `Ok(None)` when it is not, or
+/// when the account is gone, and nothing is stored then.
+///
+/// The comparison and the insert are one statement, so nothing can come
+/// between them. A reset replaces the hash and deletes the account's codes in
+/// one transaction; whichever of the two runs first, no code is left from a
+/// password that was replaced.
+pub fn issue_auth_code_for(
+    db: &Db,
+    now_ms: i64,
+    login: &VerifiedLogin,
+    code_challenge: &str,
+) -> Result<Option<String>, TokenError> {
+    let code = random_token();
+    let stored = lock(db)
+        .execute(
+            "INSERT INTO auth_codes(code_hash, user_id, code_challenge, expires_at, used)
+             SELECT ?1, id, ?3, ?4, 0 FROM users WHERE id = ?2 AND password_hash = ?5",
+            params![
+                sha256_hex(&code),
+                login.user.id,
+                code_challenge,
+                now_ms + CODE_TTL_MS,
+                login.password_hash()
+            ],
+        )
+        .map_err(internal)?;
+    Ok((stored == 1).then_some(code))
 }
 
 /// Single use: the code is consumed by any redemption attempt, successful or not.
@@ -262,15 +300,9 @@ pub fn refresh(
     }
     let user = tx
         .query_row(
-            "SELECT id, username, display_name FROM users WHERE id=?",
+            "SELECT id, username, display_name, role FROM users WHERE id=?",
             params![user_id],
-            |r| {
-                Ok(User {
-                    id: r.get(0)?,
-                    username: r.get(1)?,
-                    display_name: r.get(2)?,
-                })
-            },
+            User::from_row,
         )
         .map_err(|_| TokenError::Internal)?;
     let new_token = mint_refresh(&tx, &session_id, now_ms)?;
@@ -362,6 +394,43 @@ mod tests {
             redeem_auth_code(&d, 1000, &code, VERIFIER),
             Err(TokenError::InvalidGrant)
         ));
+    }
+
+    fn codes_stored(d: &Db) -> i64 {
+        d.lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM auth_codes", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn sign_in_code_needs_the_password_that_was_checked() {
+        const PW: &str = "correct horse battery";
+        let (d, _, u) = setup();
+        // The password is checked, then replaced before the code is issued.
+        let stale = accounts::verify_login(&d, "duck", PW).unwrap();
+        let new_pw = accounts::reset_password(&d, "duck").unwrap();
+        assert_eq!(issue_auth_code_for(&d, 0, &stale, CHALLENGE), Ok(None));
+        assert_eq!(codes_stored(&d), 0);
+
+        // Checked against the password the account has now: issued.
+        let current = accounts::verify_login(&d, "duck", &new_pw).unwrap();
+        let code = issue_auth_code_for(&d, 0, &current, CHALLENGE)
+            .unwrap()
+            .expect("a code");
+        assert_eq!(codes_stored(&d), 1);
+        assert_eq!(redeem_auth_code(&d, 1000, &code, VERIFIER).unwrap(), u.id);
+
+        // The same password set again is a new hash: still refused.
+        let stale = accounts::verify_login(&d, "duck", &new_pw).unwrap();
+        accounts::change_password(&d, &u.id, &new_pw, &new_pw).unwrap();
+        assert_eq!(issue_auth_code_for(&d, 0, &stale, CHALLENGE), Ok(None));
+
+        // An account deleted in between gets no code either.
+        let gone = accounts::verify_login(&d, "duck", &new_pw).unwrap();
+        accounts::delete_user(&d, "duck").unwrap();
+        assert_eq!(issue_auth_code_for(&d, 0, &gone, CHALLENGE), Ok(None));
+        assert_eq!(codes_stored(&d), 0);
     }
 
     #[test]

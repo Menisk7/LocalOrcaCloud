@@ -1,7 +1,6 @@
 mod common;
 
 use axum::{
-    Router,
     body::Body,
     http::{Request, StatusCode, header},
 };
@@ -9,40 +8,6 @@ use common::*;
 use serde_json::json;
 
 const PID: &str = "6f0c1d2e-3a4b-4c5d-8e9f-0a1b2c3d4e5f";
-
-/// Desktop mints a one-time handoff token for the pane.
-async fn mint_handoff(app: &Router, token: &str) -> String {
-    let (st, _, v) = call(
-        app,
-        authed("POST", "/api/v1/account/web-session-handoff", token, None),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    v["token_hash"].as_str().unwrap().to_string()
-}
-
-/// The pane's request trading a handoff token for a cookie session.
-fn redeem_req(th: &str) -> Request<Body> {
-    Request::post("/web/api/session")
-        .header("x-loc-web", "1")
-        .header("content-type", "application/json")
-        .body(Body::from(json!({"token_hash": th}).to_string()))
-        .unwrap()
-}
-
-/// Desktop mints a handoff, the pane trades it for a cookie. Returns (access_token, cookie).
-async fn pane_session(app: &Router, state: &localorcacloud::app::AppState) -> (String, String) {
-    let s = sign_in(app, state, "duck").await;
-    let token = s["access_token"].as_str().unwrap().to_string();
-    let th = mint_handoff(app, &token).await;
-    let (st, h, _) = call(app, redeem_req(&th)).await;
-    assert_eq!(st, StatusCode::NO_CONTENT);
-    let set = h[header::SET_COOKIE].to_str().unwrap();
-    assert!(set.contains("HttpOnly") && set.contains("SameSite=Lax"));
-    // single use
-    assert_eq!(call(app, redeem_req(&th)).await.0, StatusCode::UNAUTHORIZED);
-    (token, set.split(';').next().unwrap().to_string())
-}
 
 fn web(method: &str, uri: &str, cookie: &str, csrf: bool) -> Request<Body> {
     let mut b = Request::builder()
@@ -67,7 +32,7 @@ async fn handoff_requires_desktop_token() {
 #[tokio::test]
 async fn pane_lists_views_and_deletes_profiles() {
     let (app, state, _) = test_app();
-    let (token, cookie) = pane_session(&app, &state).await;
+    let (token, cookie) = pane_session(&app, &state, "duck").await;
     let push = json!({"id": PID, "name": "PETG fast",
         "content": {"name": "PETG fast", "type": "filament", "inherits": "Generic PETG", "nozzle_temperature": ["245"]}});
     assert_eq!(
@@ -134,7 +99,7 @@ async fn pane_lists_views_and_deletes_profiles() {
 #[tokio::test]
 async fn pane_api_needs_cookie_and_signout_ends_it() {
     let (app, state, _) = test_app();
-    let (_, cookie) = pane_session(&app, &state).await;
+    let (_, cookie) = pane_session(&app, &state, "duck").await;
     let req = Request::get("/web/api/profiles")
         .body(Body::empty())
         .unwrap();
@@ -156,7 +121,7 @@ async fn pane_api_needs_cookie_and_signout_ends_it() {
 #[tokio::test]
 async fn password_change_checks_current() {
     let (app, state, _) = test_app();
-    let (_, cookie) = pane_session(&app, &state).await;
+    let (_, cookie) = pane_session(&app, &state, "duck").await;
     let pw = |cur: &str, new: &str| {
         Request::post("/web/api/password")
             .header(header::COOKIE, cookie.as_str())
@@ -209,7 +174,7 @@ async fn expired_handoff_is_rejected() {
 #[tokio::test]
 async fn revoke_sessions_ends_the_pane_session() {
     let (app, state, _) = test_app();
-    let (_, cookie) = pane_session(&app, &state).await;
+    let (_, cookie) = pane_session(&app, &state, "duck").await;
     localorcacloud::accounts::revoke_sessions(&state.db, "duck").unwrap();
     assert_eq!(
         call(&app, web("GET", "/web/api/me", &cookie, false))
@@ -222,7 +187,7 @@ async fn revoke_sessions_ends_the_pane_session() {
 #[tokio::test]
 async fn reset_password_ends_the_pane_session() {
     let (app, state, _) = test_app();
-    let (_, cookie) = pane_session(&app, &state).await;
+    let (_, cookie) = pane_session(&app, &state, "duck").await;
     localorcacloud::accounts::reset_password(&state.db, "duck").unwrap();
     assert_eq!(
         call(&app, web("GET", "/web/api/me", &cookie, false))
@@ -247,7 +212,7 @@ async fn revoke_sessions_voids_a_pending_handoff() {
 #[tokio::test]
 async fn revoke_sessions_leaves_other_users_signed_in() {
     let (app, state, _) = test_app();
-    let (_, cookie) = pane_session(&app, &state).await;
+    let (_, cookie) = pane_session(&app, &state, "duck").await;
     sign_in(&app, &state, "goose").await;
     localorcacloud::accounts::revoke_sessions(&state.db, "goose").unwrap();
     assert_eq!(
@@ -286,4 +251,114 @@ async fn signout_cookie_is_secure_behind_an_https_proxy() {
     assert_eq!(st, StatusCode::NO_CONTENT);
     let set = h[header::SET_COOKIE].to_str().unwrap();
     assert!(set.split(';').any(|a| a.trim() == "Secure"), "{set}");
+}
+
+#[tokio::test]
+async fn pane_page_has_two_step_and_admin_ui() {
+    let (app, _, _) = test_app();
+    let resp = tower::ServiceExt::oneshot(
+        app.clone(),
+        Request::get("/app/settings").body(Body::empty()).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = String::from_utf8(
+        http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("TWO-STEP VERIFICATION"));
+    assert!(body.contains("/web/api/2fa/setup"));
+    // The page loads nothing from elsewhere; the only URL-like text allowed is the SVG namespace.
+    let rest = body.replace("http://www.w3.org/2000/svg", "");
+    assert!(!rest.contains("http://") && !rest.contains("https://"));
+}
+
+#[tokio::test]
+async fn admin_route_serves_the_pane() {
+    let (app, _, _) = test_app();
+    let resp = tower::ServiceExt::oneshot(
+        app.clone(),
+        Request::get("/app/admin").body(Body::empty()).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = String::from_utf8(
+        http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("Server management"));
+    assert!(body.contains("/web/api/admin/overview"));
+}
+
+/// The refresh request the slicer sends when its access token is refused.
+fn refresh_req(refresh: &str) -> Request<Body> {
+    json_post(
+        "/auth/v1/token?grant_type=refresh_token",
+        json!({"refresh_token": refresh}),
+    )
+}
+
+#[tokio::test]
+async fn sign_out_with_slicer_ends_the_slicer_session_too() {
+    let (app, state, _) = test_app();
+    let s = sign_in(&app, &state, "duck").await;
+    let (token, refresh) = (
+        s["access_token"].as_str().unwrap(),
+        s["refresh_token"].as_str().unwrap(),
+    );
+    let th = mint_handoff(&app, token).await;
+    let (_, h, _) = call(&app, redeem_req(&th)).await;
+    let cookie = h[header::SET_COOKIE].to_str().unwrap().to_string();
+    let cookie = cookie.split(';').next().unwrap();
+    // Another PC of the same account must stay signed in.
+    let other = another_pane(&app, &state, "duck").await;
+
+    let (st, _, _) = call(
+        &app,
+        web_req(
+            "POST",
+            "/web/api/signout",
+            cookie,
+            Some(json!({"slicer": true})),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    // The slicer's next request is refused, and so is its refresh: this is
+    // what makes OrcaSlicer sign itself out.
+    let (st, _, _) = call(
+        &app,
+        authed("POST", "/api/v1/account/web-session-handoff", token, None),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_ne!(call(&app, refresh_req(refresh)).await.0, StatusCode::OK);
+    assert_eq!(
+        call(&app, web("GET", "/web/api/me", &other, false)).await.0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn plain_sign_out_leaves_the_slicer_signed_in() {
+    let (app, state, _) = test_app();
+    let (token, cookie) = pane_session(&app, &state, "duck").await;
+    assert_eq!(
+        call(&app, web("POST", "/web/api/signout", &cookie, true))
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    mint_handoff(&app, &token).await;
 }
