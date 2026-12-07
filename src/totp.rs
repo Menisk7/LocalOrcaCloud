@@ -140,10 +140,13 @@ pub fn open(key: &MfaKey, user_id: &str, sealed: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The key in `<data_dir>/mfa.key`, created with a random value if the file
-/// does not exist yet. Always returns what is on disk, even when another
-/// process creates the file at the same moment. Meant to be called once, at
-/// server start, and the result passed around.
-pub fn load_or_create_key(data_dir: &std::path::Path) -> anyhow::Result<MfaKey> {
+/// does not exist yet, and whether this call created it. Always returns what
+/// is on disk, even when another process creates the file at the same moment.
+/// Meant to be called once, at server start, and the key passed around.
+///
+/// A key that was created here opens none of the secrets sealed before: the
+/// caller should say so if the database already holds some.
+pub fn load_or_create_key(data_dir: &std::path::Path) -> anyhow::Result<(MfaKey, bool)> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -154,7 +157,7 @@ pub fn load_or_create_key(data_dir: &std::path::Path) -> anyhow::Result<MfaKey> 
     loop {
         match std::fs::read(&path) {
             Ok(bytes) => match MfaKey::try_from(bytes.as_slice()) {
-                Ok(key) => return Ok(key),
+                Ok(key) => return Ok((key, false)),
                 Err(_) if attempts < 20 => {
                     attempts += 1;
                     std::thread::sleep(std::time::Duration::from_millis(10));
@@ -181,7 +184,7 @@ pub fn load_or_create_key(data_dir: &std::path::Path) -> anyhow::Result<MfaKey> 
             Ok(mut f) => {
                 f.write_all(&key)?;
                 f.sync_all()?;
-                return Ok(key);
+                return Ok((key, true));
             }
             // Someone else just created it: read theirs.
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -258,13 +261,14 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mfa.key");
-        let k1 = load_or_create_key(dir.path()).unwrap();
+        let (k1, created) = load_or_create_key(dir.path()).unwrap();
+        assert!(created);
         assert_eq!(std::fs::read(&path).unwrap().len(), 32);
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert_eq!(load_or_create_key(dir.path()).unwrap(), k1);
+        assert_eq!(load_or_create_key(dir.path()).unwrap(), (k1, false));
         std::fs::write(&path, b"short").unwrap();
         let err = load_or_create_key(dir.path()).unwrap_err();
         assert!(err.to_string().contains("mfa.key"), "{err}");
@@ -274,7 +278,7 @@ mod tests {
     fn concurrent_first_use_returns_one_key() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let keys: Vec<MfaKey> = (0..8)
+        let keys: Vec<(MfaKey, bool)> = (0..8)
             .map(|_| {
                 let p = dir.path().to_path_buf();
                 std::thread::spawn(move || load_or_create_key(&p).unwrap())
@@ -290,8 +294,10 @@ mod tests {
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        for k in keys {
+        for (k, _) in &keys {
             assert_eq!(k.as_slice(), on_disk.as_slice());
         }
+        // Exactly one of them made the file.
+        assert_eq!(keys.iter().filter(|(_, created)| *created).count(), 1);
     }
 }

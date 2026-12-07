@@ -56,6 +56,16 @@ pub fn is_enabled(db: &Db, user_id: &str) -> rusqlite::Result<bool> {
     )
 }
 
+/// Whether any account has two-step verification on. Each of them has a
+/// secret in the database that only the key file can open.
+pub fn any_enabled(db: &Db) -> rusqlite::Result<bool> {
+    lock(db).query_row(
+        "SELECT EXISTS(SELECT 1 FROM user_totp WHERE confirmed = 1)",
+        [],
+        |r| r.get(0),
+    )
+}
+
 /// When two-step verification was turned on, if it is on.
 pub fn enabled_at(db: &Db, user_id: &str) -> rusqlite::Result<Option<i64>> {
     let conn = lock(db);
@@ -620,6 +630,19 @@ mod tests {
         confirm_setup(&db, &KEY, T0, &uid, &code(&s, T0)).unwrap();
         assert!(remove(&lock(&db), &uid).unwrap().had_two_step);
         assert_eq!(rows(&db), 0);
+    }
+
+    #[test]
+    fn any_enabled_counts_confirmed_setups_only() {
+        let db = open_in_memory();
+        assert!(!any_enabled(&db).unwrap());
+        let uid = user(&db);
+        let s = setup(&db, &KEY, T0, &uid);
+        assert!(!any_enabled(&db).unwrap());
+        confirm_setup(&db, &KEY, T0, &uid, &code(&s, T0)).unwrap();
+        assert!(any_enabled(&db).unwrap());
+        remove(&lock(&db), &uid).unwrap();
+        assert!(!any_enabled(&db).unwrap());
     }
 
     #[test]

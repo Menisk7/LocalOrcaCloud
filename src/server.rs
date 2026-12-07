@@ -4,7 +4,7 @@ use crate::{
     app::{AppState, build_router},
     clock,
     config::{Config, TlsMode},
-    db, tls, tokens, totp,
+    db, tls, tokens, totp, twostep,
 };
 use axum::{
     Router,
@@ -158,7 +158,16 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
         tokens::load_or_create_secret(&db)
             .map_err(|_| anyhow::anyhow!("cannot load or create the token signing secret"))?,
     );
-    let mfa_key = Arc::new(totp::load_or_create_key(&cfg.data_dir)?);
+    let (mfa_key, key_created) = totp::load_or_create_key(&cfg.data_dir)?;
+    if key_created && twostep::any_enabled(&db)? {
+        warn!(
+            "mfa.key was missing and a new one was created, but accounts in this database \
+             already have two-step verification. Their stored secrets can no longer be read, \
+             so they cannot sign in. Run `admin disable-mfa <username>` for each of them \
+             (`admin list-users` shows who has two-step on); they can then set it up again"
+        );
+    }
+    let mfa_key = Arc::new(mfa_key);
     let state = AppState {
         db,
         secret,
