@@ -243,27 +243,9 @@ again, make them admin again with `admin set-role <username> admin` (see
 
 ## Updating
 
-New versions are listed on the
-[Releases page](https://github.com/Menisk7/LocalOrcaCloud/releases), with what
-changed. Updating keeps your accounts, presets and settings.
-
-```sh
-# Ready-made image
-docker compose pull && docker compose up -d
-
-# Built yourself
-git pull && docker compose up -d --build
-```
-
-The ready-made `compose.yaml` asks for `:0.2`, which follows every fix in the
-0.2 series. To move to a newer series, change that number first.
-
-To see which version is running, look at the bottom of **Settings** in the
-OrcaCloud tab, or run:
-
-```sh
-docker compose exec localorcacloud /localorcacloud --version
-```
+Updating keeps your accounts, presets and settings. The commands for both ways
+of installing, and how to see which version you are running, are on their own
+page: **[Updating](docs/updating.md)**.
 
 ## Troubleshooting
 
