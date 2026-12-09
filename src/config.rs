@@ -72,9 +72,9 @@ impl Config {
             .get("LOC_DATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/data"));
-        let client_ip_source = match m.get("LOC_CLIENT_IP_SOURCE") {
-            Some(s) => s.trim().parse().context("invalid LOC_CLIENT_IP_SOURCE")?,
-            None => ClientIpSource::ConnectInfo,
+        let client_ip_source = match m.get("LOC_CLIENT_IP_SOURCE").map(|s| s.trim()) {
+            Some(s) if !s.is_empty() => s.parse().context("invalid LOC_CLIENT_IP_SOURCE")?,
+            _ => ClientIpSource::ConnectInfo,
         };
         Ok(Config {
             data_dir,
@@ -157,5 +157,19 @@ mod tests {
         ] {
             assert!(Config::from_map(&m(&[(k, v)])).is_err(), "{k}={v}");
         }
+    }
+
+    #[test]
+    fn client_ip_source_values() {
+        use axum_client_ip::ClientIpSource as S;
+        let get = |v: &[(&str, &str)]| Config::from_map(&m(v)).unwrap().client_ip_source;
+        assert_eq!(get(&[]), S::ConnectInfo);
+        assert_eq!(get(&[("LOC_CLIENT_IP_SOURCE", "")]), S::ConnectInfo);
+        assert_eq!(get(&[("LOC_CLIENT_IP_SOURCE", "  ")]), S::ConnectInfo);
+        assert_eq!(
+            get(&[("LOC_CLIENT_IP_SOURCE", "RightmostXForwardedFor")]),
+            S::RightmostXForwardedFor
+        );
+        assert_eq!(get(&[("LOC_CLIENT_IP_SOURCE", " XRealIp ")]), S::XRealIp);
     }
 }
