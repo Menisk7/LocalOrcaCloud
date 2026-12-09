@@ -12,6 +12,7 @@ fn cfg(dir: &std::path::Path, tls: TlsMode) -> Config {
         hostnames: vec!["localhost".into()],
         hostnames_defaulted: false,
         registration_open: true,
+        client_ip_source: axum_client_ip::ClientIpSource::ConnectInfo,
     }
 }
 

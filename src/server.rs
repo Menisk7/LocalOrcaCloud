@@ -185,6 +185,9 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
             })
             .on_response(DefaultOnResponse::new().level(Level::INFO)),
     );
+    let app = app
+        .layer(axum::middleware::from_fn(crate::proxy::resolve))
+        .layer(cfg.client_ip_source.clone().into_extension());
 
     let scheme = if cfg.tls == TlsMode::Internal {
         "https"
