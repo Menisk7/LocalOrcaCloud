@@ -7,18 +7,31 @@ use axum::{
 };
 use axum_client_ip::ClientIp;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tracing::warn;
+
+static WARNED: AtomicBool = AtomicBool::new(false);
 
 /// Middleware that replaces the peer address in `ConnectInfo` with the address
 /// from the configured `ClientIpSource`, keeping the peer when that has none.
 pub async fn resolve(req: Request, next: Next) -> Response {
     let (mut parts, body) = req.into_parts();
     let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>().copied();
-    if let (Some(ConnectInfo(peer)), Ok(ClientIp(ip))) =
-        (peer, ClientIp::from_request_parts(&mut parts, &()).await)
-    {
-        parts
-            .extensions
-            .insert(ConnectInfo(SocketAddr::new(ip, peer.port())));
+    if let Some(ConnectInfo(peer)) = peer {
+        match ClientIp::from_request_parts(&mut parts, &()).await {
+            Ok(ClientIp(ip)) => {
+                parts
+                    .extensions
+                    .insert(ConnectInfo(SocketAddr::new(ip, peer.port())));
+            }
+            Err(_) if !WARNED.swap(true, Ordering::Relaxed) => warn!(
+                "LOC_CLIENT_IP_SOURCE found no client address in a request from {}; \
+                 using that address instead. If that is your proxy, check that it sends \
+                 the header LOC_CLIENT_IP_SOURCE names (this is only logged once)",
+                peer.ip()
+            ),
+            Err(_) => {}
+        }
     }
     next.run(Request::from_parts(parts, body)).await
 }
