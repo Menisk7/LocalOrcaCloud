@@ -1,4 +1,5 @@
 use anyhow::{Context, bail};
+use axum_client_ip::ClientIpSource;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -19,6 +20,8 @@ pub struct Config {
     /// name and `localhost`. In a container that name changes on re-creation.
     pub hostnames_defaulted: bool,
     pub registration_open: bool,
+    /// Where the client address for the sign-in limits comes from.
+    pub client_ip_source: ClientIpSource,
 }
 
 impl Config {
@@ -69,6 +72,10 @@ impl Config {
             .get("LOC_DATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/data"));
+        let client_ip_source = match m.get("LOC_CLIENT_IP_SOURCE") {
+            Some(s) => s.trim().parse().context("invalid LOC_CLIENT_IP_SOURCE")?,
+            None => ClientIpSource::ConnectInfo,
+        };
         Ok(Config {
             data_dir,
             tls,
@@ -77,6 +84,7 @@ impl Config {
             hostnames,
             hostnames_defaulted,
             registration_open,
+            client_ip_source,
         })
     }
 }
@@ -145,6 +153,7 @@ mod tests {
             ("LOC_TLS", "maybe"),
             ("LOC_REGISTRATION", "x"),
             ("LOC_PORT", "abc"),
+            ("LOC_CLIENT_IP_SOURCE", "Forwarded-For"),
         ] {
             assert!(Config::from_map(&m(&[(k, v)])).is_err(), "{k}={v}");
         }

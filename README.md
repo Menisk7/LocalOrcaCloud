@@ -173,6 +173,7 @@ OrcaSlicer starts** or you sign in again.
 | `LOC_HOSTNAMES` | container name, `localhost` | Names/IPs in the certificate — must include what your PCs use |
 | `LOC_REGISTRATION` | `open` | Starting value for sign-ups; the `close-signup` / `open-signup` commands below override it |
 | `LOC_TLS` | `internal` | `off` = plain HTTP, only if a reverse proxy in front does HTTPS |
+| `LOC_CLIENT_IP_SOURCE` | `ConnectInfo` | Where the client address for the sign-in limits comes from. Behind a reverse proxy use `RightmostXForwardedFor` or `XRealIp`, but only if the server cannot be reached without going through it. Other values are listed in [axum-client-ip](https://docs.rs/axum-client-ip/1.3/axum_client_ip/enum.ClientIpSource.html) |
 | `LOC_PORT` | `8443` (`8080` with `LOC_TLS=off`) | Main port |
 | `LOC_CA_PORT` | `8080` | Port that serves `ca.crt` |
 
