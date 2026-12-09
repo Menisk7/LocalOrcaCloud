@@ -46,17 +46,28 @@ how-to: **[Admins and two-step verification](docs/two-step-verification.md)**.
 ## 1. Run the server
 
 You need a machine with Docker (a NAS, a mini PC, a Raspberry Pi 4/5 …).
+Pick one of the two ways to get it.
+
+**Ready-made image** (quickest, nothing to build):
+
+```sh
+mkdir localorcacloud && cd localorcacloud
+curl -fLO https://raw.githubusercontent.com/Menisk7/LocalOrcaCloud/main/deploy/compose.yaml
+```
+
+**Build it yourself:**
 
 ```sh
 git clone https://github.com/Menisk7/LocalOrcaCloud.git
 cd LocalOrcaCloud
 ```
 
-Open `compose.yaml` and set `LOC_HOSTNAMES` to the IP address (and/or name)
-your PCs will use to reach this server, e.g. `"192.168.1.50"`. Then:
+Either way, open `compose.yaml` and set `LOC_HOSTNAMES` to the IP address
+(and/or name) your PCs will use to reach this server, e.g. `"192.168.1.50"`.
+Then:
 
 ```sh
-docker compose up -d --build
+docker compose up -d
 docker compose logs localorcacloud
 ```
 
@@ -230,6 +241,30 @@ An admin becomes a normal user by this command. Once they have set two-step up
 again, make them admin again with `admin set-role <username> admin` (see
 [Roles](docs/two-step-verification.md#roles)).
 
+## Updating
+
+New versions are listed on the
+[Releases page](https://github.com/Menisk7/LocalOrcaCloud/releases), with what
+changed. Updating keeps your accounts, presets and settings.
+
+```sh
+# Ready-made image
+docker compose pull && docker compose up -d
+
+# Built yourself
+git pull && docker compose up -d --build
+```
+
+The ready-made `compose.yaml` asks for `:0.2`, which follows every fix in the
+0.2 series. To move to a newer series, change that number first.
+
+To see which version is running, look at the bottom of **Settings** in the
+OrcaCloud tab, or run:
+
+```sh
+docker compose exec localorcacloud /localorcacloud --version
+```
+
 ## Troubleshooting
 
 - **Login window is blank** → the PC doesn't trust the certificate (step 2), or
@@ -295,8 +330,9 @@ file.
 ## Automatic image builds
 
 `.github/workflows/image.yml` runs the tests and then builds and publishes
-multi-arch images (amd64 and arm64) to GitHub Packages, on every push to `main`
-and on `v*` tags. In a fork it publishes to your own account.
+multi-arch images (amd64 and arm64) to `ghcr.io/menisk7/localorcacloud`. A
+release tag such as `v0.2.0` is published as `0.2.0` and `0.2`; every push to
+`main` is published as `latest`. In a fork it publishes to your own account.
 
 All iam asking is give it a star if you like it so other people can see the repo <3
 
