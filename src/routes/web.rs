@@ -233,6 +233,7 @@ async fn me(State(st): State<AppState>, WebSession(s): WebSession) -> Response {
         "totp_enabled": since.is_some(),
         "totp_since": since,
         "elevated_until": elevated,
+        "version": env!("CARGO_PKG_VERSION"),
     }))
     .into_response()
 }

@@ -613,6 +613,7 @@
         <div class="card sect"><div class="label">SESSION</div>
           <div class="srow"><div class="tx"><div>Sign out</div><div>Signs OrcaSlicer on this PC out of LocalOrcaCloud.</div></div>
             <button class="btn" id="so2">Sign out</button></div></div>
+        ${me.version ? `<div class="meta" style="margin:14px 2px 0">LocalOrcaCloud ${esc(me.version)}</div>` : ""}
       </div></div>`);
     root.querySelectorAll("[data-theme]").forEach(b => b.onclick = () => { store.set("loc_theme", b.dataset.theme); applyTheme(); renderSettings(); });
     document.getElementById("so2").onclick = signOut;
