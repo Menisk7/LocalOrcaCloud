@@ -48,6 +48,7 @@ async fn pane_lists_views_and_deletes_profiles() {
     let (st, _, me) = call(&app, web("GET", "/web/api/me", &cookie, false)).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(me["username"], "duck");
+    assert_eq!(me["version"], env!("CARGO_PKG_VERSION"));
 
     let (_, _, list) = call(&app, web("GET", "/web/api/profiles", &cookie, false)).await;
     assert_eq!(list["data"][0]["name"], "PETG fast");
