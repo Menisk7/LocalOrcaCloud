@@ -40,6 +40,8 @@ x509-parser = "0.18.1"
 rustls-pemfile = "2.2.0"
 hex = "0.4.3"
 axum-client-ip = { version = "1.3", default-features = false, features = ["connect-info"] }
+openidconnect = { version = "4.1", default-features = false }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
 hmac = "0.13"
 sha1 = "0.11"
 subtle = "2"
@@ -51,4 +53,5 @@ qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider"] }

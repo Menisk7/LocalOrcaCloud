@@ -1,6 +1,6 @@
 //! Shared HTTP state, router assembly and the bearer-token extractor.
 
-use crate::{clock::Clock, db::Db, routes, tokens, totp};
+use crate::{clock::Clock, db::Db, oidc::Oidc, routes, tokens, totp};
 use axum::{
     Json, Router,
     extract::FromRequestParts,
@@ -21,6 +21,10 @@ pub struct AppState {
     pub login_limiter: Arc<routes::login::Limiter>,
     /// Seals the two-step secrets stored in the database.
     pub mfa_key: Arc<totp::MfaKey>,
+    /// Whether accounts can sign in with their password.
+    pub password_login: bool,
+    /// Set when sign-in through an OpenID Connect provider is configured.
+    pub oidc: Option<Arc<Oidc>>,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -28,6 +32,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(routes::auth::router())
         .merge(routes::sync::router())
         .merge(routes::login::router())
+        .merge(routes::oidc::router())
         .merge(routes::web::router())
         .merge(routes::admin::router())
         .merge(routes::stubs::router())

@@ -1,5 +1,6 @@
 use anyhow::{Context, bail};
 use axum_client_ip::ClientIpSource;
+use openidconnect::ClientSecret;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -22,6 +23,21 @@ pub struct Config {
     pub registration_open: bool,
     /// Where the client address for the sign-in limits comes from.
     pub client_ip_source: ClientIpSource,
+    /// Whether accounts can sign in with their password. Only off when `oidc` is set.
+    pub password_login: bool,
+    pub oidc: Option<OidcConfig>,
+}
+
+/// Sign-in through an OpenID Connect provider, next to password sign-in.
+#[derive(Debug, Clone)]
+pub struct OidcConfig {
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret: ClientSecret,
+    /// The URL OrcaSlicer reaches this server at, without a trailing slash.
+    pub public_url: String,
+    /// Shown on the sign-in button.
+    pub name: String,
 }
 
 impl Config {
@@ -76,6 +92,19 @@ impl Config {
             Some(s) if !s.is_empty() => s.parse().context("invalid LOC_CLIENT_IP_SOURCE")?,
             _ => ClientIpSource::ConnectInfo,
         };
+        let oidc = oidc_from_map(m)?;
+        let password_login = match m
+            .get("LOC_PASSWORD_LOGIN")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("on") => true,
+            Some("off") if oidc.is_some() => false,
+            Some("off") => {
+                bail!("LOC_PASSWORD_LOGIN=off needs LOC_OIDC_ISSUER, or nobody could sign in")
+            }
+            Some(other) => bail!("invalid LOC_PASSWORD_LOGIN {other:?} (expected on|off)"),
+        };
         Ok(Config {
             data_dir,
             tls,
@@ -85,8 +114,45 @@ impl Config {
             hostnames_defaulted,
             registration_open,
             client_ip_source,
+            password_login,
+            oidc,
         })
     }
+}
+
+fn oidc_from_map(m: &HashMap<String, String>) -> anyhow::Result<Option<OidcConfig>> {
+    let Some(issuer) = m
+        .get("LOC_OIDC_ISSUER")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let get = |key: &str| {
+        m.get(key)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let need =
+        |key: &str| get(key).with_context(|| format!("{key} is required with LOC_OIDC_ISSUER"));
+    let client_secret = match (
+        get("LOC_OIDC_CLIENT_SECRET"),
+        get("LOC_OIDC_CLIENT_SECRET_FILE"),
+    ) {
+        (Some(s), None) => s,
+        (None, Some(path)) => std::fs::read_to_string(&path)
+            .with_context(|| format!("reading LOC_OIDC_CLIENT_SECRET_FILE {path}"))?
+            .trim()
+            .to_string(),
+        _ => bail!("set one of LOC_OIDC_CLIENT_SECRET or LOC_OIDC_CLIENT_SECRET_FILE"),
+    };
+    Ok(Some(OidcConfig {
+        issuer: issuer.to_string(),
+        client_id: need("LOC_OIDC_CLIENT_ID")?,
+        client_secret: ClientSecret::new(client_secret),
+        public_url: need("LOC_PUBLIC_URL")?.trim_end_matches('/').to_string(),
+        name: get("LOC_OIDC_NAME").unwrap_or_else(|| "single sign-on".to_string()),
+    }))
 }
 
 fn parse_port(m: &HashMap<String, String>, key: &str, default: u16) -> anyhow::Result<u16> {
@@ -148,12 +214,37 @@ mod tests {
         }
     }
     #[test]
+    fn oidc_off_unless_configured() {
+        let c = Config::from_map(&HashMap::new()).unwrap();
+        assert!(c.oidc.is_none() && c.password_login);
+    }
+    #[test]
+    fn oidc_settings() {
+        let full = [
+            ("LOC_OIDC_ISSUER", "https://idp.example/x"),
+            ("LOC_OIDC_CLIENT_ID", "orca"),
+            ("LOC_OIDC_CLIENT_SECRET", "s3cret"),
+            ("LOC_PUBLIC_URL", "https://orca.example/"),
+        ];
+        let c = Config::from_map(&m(&full)).unwrap();
+        let o = c.oidc.unwrap();
+        assert_eq!(o.public_url, "https://orca.example");
+        assert!(c.password_login && c.registration_open);
+        assert!(!format!("{:?}", o.client_secret).contains("s3cret"));
+        assert!(Config::from_map(&m(&full[..3])).is_err());
+        let mut off = full.to_vec();
+        off.push(("LOC_PASSWORD_LOGIN", "off"));
+        assert!(!Config::from_map(&m(&off)).unwrap().password_login);
+        assert!(Config::from_map(&m(&[("LOC_PASSWORD_LOGIN", "off")])).is_err());
+    }
+    #[test]
     fn bad_values_rejected() {
         for (k, v) in [
             ("LOC_TLS", "maybe"),
             ("LOC_REGISTRATION", "x"),
             ("LOC_PORT", "abc"),
             ("LOC_CLIENT_IP_SOURCE", "Forwarded-For"),
+            ("LOC_PASSWORD_LOGIN", "maybe"),
         ] {
             assert!(Config::from_map(&m(&[(k, v)])).is_err(), "{k}={v}");
         }

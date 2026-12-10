@@ -153,6 +153,86 @@ pub fn create_user(
     }
 }
 
+/// The account of an OpenID Connect identity, created on its first sign-in.
+/// An existing account is never linked by its name.
+pub fn sign_in_external(
+    db: &Db,
+    now_ms: i64,
+    issuer: &str,
+    subject: &str,
+    preferred_username: Option<&str>,
+    display_name: Option<&str>,
+) -> Result<User, AccountError> {
+    let linked = |conn: &rusqlite::Connection| {
+        conn.query_row(
+            "SELECT u.id, u.username, u.display_name, u.role FROM oidc_identities i
+             JOIN users u ON u.id = i.user_id WHERE i.issuer=? AND i.subject=?",
+            params![issuer, subject],
+            User::from_row,
+        )
+        .optional()
+    };
+    if let Some(user) = linked(&lock(db))? {
+        return Ok(user);
+    }
+    let (_, hash) = generate_password()?;
+    let base = username_base(preferred_username);
+    let conn = lock(db);
+    let tx = conn.unchecked_transaction()?;
+    if let Some(user) = linked(&tx)? {
+        return Ok(user);
+    }
+    let taken = |name: &str| -> rusqlite::Result<bool> {
+        tx.query_row("SELECT 1 FROM users WHERE username=?", [name], |_| Ok(()))
+            .optional()
+            .map(|r| r.is_some())
+    };
+    let mut username = base.clone();
+    while taken(&username)? {
+        username = format!("{base}-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
+    }
+    let display_name = display_name
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .unwrap_or(&username)
+        .to_string();
+    let id = uuid::Uuid::new_v4().to_string();
+    tx.execute(
+        "INSERT INTO users(id, username, display_name, password_hash, created_at) VALUES(?,?,?,?,?)",
+        params![id, username, display_name, hash, now_ms],
+    )?;
+    tx.execute(
+        "INSERT INTO oidc_identities(issuer, subject, user_id, created_at) VALUES(?,?,?,?)",
+        params![issuer, subject, id, now_ms],
+    )?;
+    tx.commit()?;
+    Ok(User {
+        id,
+        username,
+        display_name,
+        role: Role::User,
+    })
+}
+
+/// A valid username made from a provider's preferred one (the part before any `@`).
+fn username_base(preferred: Option<&str>) -> String {
+    let name: String = preferred
+        .unwrap_or("")
+        .split('@')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| matches!(c, 'a'..='z' | '0'..='9' | '_' | '.' | '-'))
+        .take(25)
+        .collect();
+    if valid_username(&name) {
+        name
+    } else {
+        "user".to_string()
+    }
+}
+
 /// An account whose password `verify_login` has just checked. It keeps the
 /// stored hash the check was made against, so that what the sign-in does next
 /// can depend on that hash still being the account's (see
@@ -472,6 +552,61 @@ pub fn revoke_sessions(db: &Db, username: &str) -> Result<usize, AccountError> {
 mod tests {
     use super::*;
     use crate::db::open_in_memory;
+
+    #[test]
+    fn external_identity_gets_its_own_account() {
+        let db = open_in_memory();
+        create_user(&db, 1, "duck", "Duck", PW).unwrap();
+        let first = sign_in_external(
+            &db,
+            2,
+            "https://idp",
+            "sub-1",
+            Some("Duck@idp"),
+            Some("Donald"),
+        )
+        .unwrap();
+        assert!(first.username.starts_with("duck-"));
+        assert!(valid_username(&first.username));
+        assert_eq!(first.display_name, "Donald");
+        assert_eq!(first.role, Role::User);
+        let again =
+            sign_in_external(&db, 3, "https://idp", "sub-1", Some("renamed"), None).unwrap();
+        assert_eq!(again.id, first.id);
+        let other_issuer =
+            sign_in_external(&db, 4, "https://other", "sub-1", Some("duck"), None).unwrap();
+        assert!(![first.username.as_str(), "duck"].contains(&other_issuer.username.as_str()));
+        let password_user = verify_login(&db, "duck", PW).unwrap();
+        assert_ne!(password_user.user.id, first.id);
+    }
+
+    #[test]
+    fn external_usernames_are_valid() {
+        assert_eq!(username_base(Some("Ann.Lee@example.org")), "ann.lee");
+        assert_eq!(username_base(Some("x")), "user");
+        assert_eq!(username_base(None), "user");
+        assert_eq!(username_base(Some(&"a".repeat(40))).len(), 25);
+    }
+
+    #[test]
+    fn suffixed_usernames_fit() {
+        let db = open_in_memory();
+        let base = "a".repeat(40);
+        sign_in_external(&db, 1, "https://idp", "sub-1", Some(&base), None).unwrap();
+        let u = sign_in_external(&db, 2, "https://idp", "sub-2", Some(&base), None).unwrap();
+        assert_eq!(u.username.len(), 32);
+        assert!(valid_username(&u.username));
+    }
+
+    #[test]
+    fn deleting_an_account_drops_its_identity() {
+        let db = open_in_memory();
+        let u = sign_in_external(&db, 1, "https://idp", "sub-1", Some("ann"), None).unwrap();
+        delete_user(&db, &u.username).unwrap();
+        let again = sign_in_external(&db, 2, "https://idp", "sub-1", Some("ann"), None).unwrap();
+        assert_ne!(again.id, u.id);
+        assert_eq!(again.username, "ann");
+    }
 
     const PW: &str = "correct horse";
 

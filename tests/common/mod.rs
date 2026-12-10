@@ -33,6 +33,8 @@ pub fn test_app() -> (Router, AppState, Arc<AtomicI64>) {
         https: false,
         login_limiter: Default::default(),
         mfa_key: Arc::new(TEST_KEY),
+        password_login: true,
+        oidc: None,
     };
     (build_router(state.clone()), state, t)
 }

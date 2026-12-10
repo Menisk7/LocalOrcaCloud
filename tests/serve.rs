@@ -13,6 +13,8 @@ fn cfg(dir: &std::path::Path, tls: TlsMode) -> Config {
         hostnames_defaulted: false,
         registration_open: true,
         client_ip_source: axum_client_ip::ClientIpSource::ConnectInfo,
+        password_login: true,
+        oidc: None,
     }
 }
 

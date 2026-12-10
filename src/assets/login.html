@@ -32,7 +32,8 @@
   .submit:hover { background: var(--teal-dark); }
   .submit:disabled { opacity: .6; cursor: default; }
   #error { color: var(--err); min-height: 1.4em; margin-top: 12px; font-size: 14px; }
-  #notice { text-align: center; }
+  #notice, #sso-note, .or { text-align: center; }
+  .or { color: var(--muted); margin: 14px 0 0; font-size: 13px; }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -41,6 +42,11 @@
   <h1>LocalOrcaCloud</h1>
   <p id="notice" hidden>Open this from OrcaSlicer's Login button.</p>
   <div id="app">
+    <div id="sso" hidden>
+      <button class="submit" id="sso-go" type="button">Sign in</button>
+      <p id="sso-note" hidden>Continue signing in in your browser.</p>
+      <p class="or" id="sso-or">or with a password</p>
+    </div>
     <div class="tabs">
       <button type="button" id="tab-signin" class="active">Sign in</button>
       <button type="button" id="tab-signup">Create account</button>
@@ -68,6 +74,7 @@
   var cfg = null;
   var mode = "signin";
   var registrationOpen = true;
+  var sso = null;
   var $ = function (id) { return document.getElementById(id); };
   var MESSAGES = {
     bad_credentials: "Wrong username or password.",
@@ -108,16 +115,35 @@
 
   $("username").addEventListener("input", hideTotp);
 
+  function startSso() {
+    if (!sso || !cfg) { return; }
+    var url = location.origin + "/orcaslicer-login/oidc/start?code_challenge=" + encodeURIComponent(cfg.code_challenge) +
+      "&state=" + encodeURIComponent(cfg.state) + "&redirect_uri=" + encodeURIComponent(cfg.redirect_uri || "");
+    window.wx.postMessage(JSON.stringify({ command: "thirdparty_login", data: { url: url } }));
+    $("sso-note").hidden = false;
+  }
+  $("sso-go").onclick = startSso;
+
   fetch("/orcaslicer-login/api/config").then(function (r) { return r.json(); }).then(function (c) {
     registrationOpen = !!c.registration_open;
     $("tab-signup").hidden = !registrationOpen;
+    if (c.oidc) {
+      sso = c.oidc;
+      $("sso").hidden = false;
+      $("sso-go").textContent = "Sign in with " + sso;
+    }
+    if (c.password_login === false) {
+      document.querySelector(".tabs").hidden = true;
+      $("form").hidden = true;
+      $("sso-or").hidden = true;
+    }
   }).catch(function () {});
 
   window.addEventListener("message", function (e) {
     var d = e.data;
     if (typeof d === "string") { try { d = JSON.parse(d); } catch (x) { return; } }
     if (d && d.action === "login_config" && d.pkce) {
-      cfg = { code_challenge: d.pkce.code_challenge, state: d.pkce.state };
+      cfg = { code_challenge: d.pkce.code_challenge, state: d.pkce.state, redirect_uri: d.pkce.redirect_uri };
     }
   });
 

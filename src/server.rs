@@ -168,6 +168,18 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
         );
     }
     let mfa_key = Arc::new(mfa_key);
+    let oidc = match &cfg.oidc {
+        Some(o) => {
+            info!(
+                "sign-in through {} ({}), password sign-in {}",
+                o.name,
+                o.issuer,
+                if cfg.password_login { "on" } else { "off" }
+            );
+            Some(Arc::new(crate::oidc::Oidc::new(o.clone())?))
+        }
+        None => None,
+    };
     let state = AppState {
         db,
         secret,
@@ -176,6 +188,8 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
         https: cfg.tls == TlsMode::Internal,
         login_limiter: Default::default(),
         mfa_key,
+        password_login: cfg.password_login,
+        oidc,
     };
     let app = build_router(state).layer(
         TraceLayer::new_for_http()
