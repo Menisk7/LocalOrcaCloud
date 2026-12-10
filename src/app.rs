@@ -1,6 +1,6 @@
 //! Shared HTTP state, router assembly and the bearer-token extractor.
 
-use crate::{clock::Clock, db::Db, oidc::Oidc, routes, tokens, totp};
+use crate::{clock::Clock, db::Db, oidc::Oidc, plugins, routes, tokens, totp};
 use axum::{
     Json, Router,
     extract::FromRequestParts,
@@ -25,6 +25,8 @@ pub struct AppState {
     pub password_login: bool,
     /// Set when sign-in through an OpenID Connect provider is configured.
     pub oidc: Option<Arc<Oidc>>,
+    /// GitHub plugin support; `None` when `LOC_PLUGINS=off`.
+    pub plugins: Option<Arc<plugins::Plugins>>,
 }
 
 pub fn build_router(state: AppState) -> Router {

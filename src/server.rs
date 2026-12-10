@@ -4,7 +4,7 @@ use crate::{
     app::{AppState, build_router},
     clock,
     config::{Config, TlsMode},
-    db, tls, tokens, totp, twostep,
+    db, plugins, tls, tokens, totp, twostep,
 };
 use axum::{
     Router,
@@ -180,6 +180,13 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
         }
         None => None,
     };
+    let plugins = match cfg.plugins.clone() {
+        Some(settings) => Some(Arc::new(plugins::Plugins::new(
+            settings,
+            cfg.data_dir.join("plugin-cache"),
+        )?)),
+        None => None,
+    };
     let state = AppState {
         db,
         secret,
@@ -190,6 +197,7 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
         mfa_key,
         password_login: cfg.password_login,
         oidc,
+        plugins,
     };
     let app = build_router(state).layer(
         TraceLayer::new_for_http()

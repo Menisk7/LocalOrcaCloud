@@ -35,6 +35,27 @@ pub fn test_app() -> (Router, AppState, Arc<AtomicI64>) {
         mfa_key: Arc::new(TEST_KEY),
         password_login: true,
         oidc: None,
+        plugins: None,
+    };
+    (build_router(state.clone()), state, t)
+}
+
+/// Like `test_app`, with the plugin feature on against a fake GitHub at
+/// `github_api` and a cache under `cache_dir`.
+pub fn test_app_with_plugins(
+    github_api: &str,
+    cache_dir: &std::path::Path,
+) -> (Router, AppState, Arc<AtomicI64>) {
+    let (_, state, t) = test_app();
+    let settings = localorcacloud::config::PluginSettings {
+        check_interval_s: 86_400,
+        github_token: None,
+        github_api: github_api.to_string(),
+    };
+    let plugins = localorcacloud::plugins::Plugins::new(settings, cache_dir.to_path_buf()).unwrap();
+    let state = AppState {
+        plugins: Some(Arc::new(plugins)),
+        ..state
     };
     (build_router(state.clone()), state, t)
 }

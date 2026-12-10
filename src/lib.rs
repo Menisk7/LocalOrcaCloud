@@ -5,6 +5,7 @@ pub mod clock;
 pub mod config;
 pub mod db;
 pub mod oidc;
+pub mod plugins;
 pub mod proxy;
 pub mod routes;
 pub mod server;

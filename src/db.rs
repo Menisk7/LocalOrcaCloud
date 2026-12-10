@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 pub type Db = Arc<Mutex<Connection>>;
 
 /// Schema version stamped into `PRAGMA user_version` once migrations have run.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS users(
@@ -154,6 +154,44 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
            created_at INTEGER NOT NULL,
            PRIMARY KEY(issuer, subject));",
     )?;
+    // GitHub plugins (version 4). A source is one watched repository, shared
+    // by every account that subscribed to it. `id` is a UUID v5 of the
+    // repository. `assets`, `changelog` and `built` hold JSON text;
+    // `built` lists `[{version, sha, file}]`, newest first. `import_name` is
+    // the Python import name of a plugin built from source. The remaining
+    // columns are filled in by the checker. `plugin_http_cache` keeps GitHub
+    // answers with their ETag so unchanged ones cost no rate limit.
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS plugin_sources(
+           id TEXT PRIMARY KEY,
+           owner TEXT NOT NULL,
+           repo TEXT NOT NULL,
+           kind TEXT NOT NULL,
+           name TEXT NOT NULL,
+           description TEXT,
+           author TEXT,
+           latest_version TEXT,
+           latest_ref TEXT,
+           assets TEXT,
+           changelog TEXT,
+           import_name TEXT,
+           built TEXT,
+           checked_at INTEGER,
+           error TEXT,
+           created_at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS plugin_subscriptions(
+           user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
+           source_id TEXT NOT NULL REFERENCES plugin_sources ON DELETE CASCADE,
+           added_at INTEGER NOT NULL,
+           downloaded_version TEXT,
+           downloaded_at INTEGER,
+           PRIMARY KEY(user_id, source_id));
+         CREATE TABLE IF NOT EXISTS plugin_http_cache(
+           url TEXT PRIMARY KEY,
+           etag TEXT NOT NULL,
+           body BLOB NOT NULL,
+           fetched_at INTEGER NOT NULL);",
+    )?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()
 }
@@ -289,7 +327,7 @@ PRAGMA user_version = 1;
         let db = open_in_memory();
         let c = db.lock().unwrap();
         assert_eq!(version(&c), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 3);
+        assert_eq!(SCHEMA_VERSION, 4);
         assert!(has(&c, "oidc_identities", "subject"));
         assert!(has(&c, "users", "role"));
         assert!(has(&c, "web_sessions", "elevated_until"));
@@ -388,6 +426,58 @@ PRAGMA user_version = 2;
             )
             .unwrap();
         assert_eq!(kept, ("admin".to_string(), 1));
+    }
+
+    #[test]
+    fn upgrades_v2_to_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("loc.db");
+        // A finished version 2 file: the v1 schema plus everything v2 added.
+        {
+            let conn = Connection::open(&p).unwrap();
+            conn.execute_batch(V1_SCHEMA).unwrap();
+            conn.execute_batch(EARLY_V2_CHANGES).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE web_sessions ADD COLUMN unlock_epoch INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE web_handoffs ADD COLUMN desktop_session TEXT;
+                 ALTER TABLE web_sessions ADD COLUMN desktop_session TEXT;
+                 INSERT INTO users(id,username,display_name,password_hash,created_at) VALUES('u1','duck','Duck','h',1);",
+            )
+            .unwrap();
+            assert_eq!(version(&conn), 2);
+        }
+        for _ in 0..2 {
+            let db = open(&p).unwrap();
+            let c = db.lock().unwrap();
+            assert_eq!(version(&c), SCHEMA_VERSION);
+            assert!(has(&c, "plugin_sources", "import_name"));
+            assert!(has(&c, "plugin_sources", "built"));
+            assert!(has(&c, "plugin_subscriptions", "downloaded_version"));
+            assert!(has(&c, "plugin_http_cache", "etag"));
+            let n: i64 = c
+                .query_row("SELECT count(*) FROM users WHERE id='u1'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 1);
+        }
+    }
+
+    #[test]
+    fn plugin_subscriptions_cascade() {
+        let db = open_in_memory();
+        let c = db.lock().unwrap();
+        c.execute_batch(
+            "INSERT INTO users(id,username,display_name,password_hash,created_at) VALUES('u','n','N','h',1);
+             INSERT INTO plugin_sources(id,owner,repo,kind,name,created_at) VALUES('s','o','r','wheel','r',1);
+             INSERT INTO plugin_subscriptions(user_id,source_id,added_at) VALUES('u','s',1);",
+        )
+        .unwrap();
+        c.execute("DELETE FROM plugin_sources", []).unwrap();
+        let n: i64 = c
+            .query_row("SELECT count(*) FROM plugin_subscriptions", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(n, 0);
     }
 
     #[test]

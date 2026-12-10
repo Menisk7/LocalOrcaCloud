@@ -15,6 +15,7 @@ fn cfg(dir: &std::path::Path, tls: TlsMode) -> Config {
         client_ip_source: axum_client_ip::ClientIpSource::ConnectInfo,
         password_login: true,
         oidc: None,
+        plugins: None,
     }
 }
 
