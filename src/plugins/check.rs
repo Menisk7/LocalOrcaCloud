@@ -521,11 +521,29 @@ pub async fn check_due(p: &Plugins, db: &Db, clock: &Clock) -> usize {
 
 /// The background task: every 10 minutes, one `check_due` round.
 pub async fn run_loop(p: Arc<Plugins>, db: Db, clock: Clock) {
-    let mut every = tokio::time::interval(WAKE);
-    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    run_rounds(WAKE, move || {
+        let (p, db, clock) = (p.clone(), db.clone(), clock.clone());
+        async move {
+            check_due(&p, &db, &clock).await;
+        }
+    })
+    .await
+}
+
+/// Runs `round()` every `every`, the first one at once. Each round is its
+/// own task, so one that panics is logged and the next still runs.
+async fn run_rounds<F, Fut>(every: Duration, mut round: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let mut ticks = tokio::time::interval(every);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        every.tick().await;
-        check_due(&p, &db, &clock).await;
+        ticks.tick().await;
+        if let Err(e) = tokio::spawn(round()).await {
+            tracing::error!("a round of plugin checks failed: {e}");
+        }
     }
 }
 
@@ -554,5 +572,34 @@ mod tests {
         is_send(check_source(&p, &db, 0, "id"));
         is_send(check_due(&p, &db, &clock));
         is_send(run_loop(p.clone(), db.clone(), clock.clone()));
+    }
+
+    /// A round that panics is logged and the next round still runs.
+    #[tokio::test]
+    async fn panicking_round_does_not_end_the_loop() {
+        use std::sync::atomic::AtomicUsize;
+        let rounds = Arc::new(AtomicUsize::new(0));
+        let counted = rounds.clone();
+        let task = tokio::spawn(run_rounds(Duration::from_millis(10), move || {
+            let n = counted.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    panic!("first round fails");
+                }
+            }
+        }));
+        let waited = tokio::time::timeout(Duration::from_secs(5), async {
+            while rounds.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(!task.is_finished(), "the loop ended");
+        task.abort();
+        assert!(
+            waited.is_ok(),
+            "only {} rounds ran",
+            rounds.load(Ordering::SeqCst)
+        );
     }
 }
