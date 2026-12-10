@@ -66,7 +66,17 @@ const OS_TOKENS: &[(&str, &[&str])] = &[
         &["windows", "win32", "win_amd64", "win_arm64", "win"],
     ),
     ("macosx", &["macosx", "macos", "darwin", "osx", "mac"]),
-    ("linux", &["manylinux", "musllinux", "linux"]),
+    (
+        "linux",
+        &[
+            "manylinux",
+            "manylinux1",
+            "manylinux2010",
+            "manylinux2014",
+            "musllinux",
+            "linux",
+        ],
+    ),
 ];
 
 const ARCH_TOKENS: &[(&str, &[&str])] = &[
@@ -166,6 +176,23 @@ mod tests {
         assert_eq!(
             pick_asset(&v, Some("linux"), Some("x86_64")).unwrap().name,
             "foo-1.0-py3-none-any.whl"
+        );
+    }
+
+    #[test]
+    fn legacy_manylinux_tags_match_linux() {
+        let v = vec![
+            a("foo-1.0-cp311-cp311-manylinux2014_x86_64.whl"),
+            a("foo-1.0-cp311-cp311-manylinux2014_aarch64.whl"),
+            a("foo-1.0-cp311-cp311-win_amd64.whl"),
+        ];
+        assert_eq!(
+            pick_asset(&v, Some("linux"), Some("x86_64")).unwrap().name,
+            "foo-1.0-cp311-cp311-manylinux2014_x86_64.whl"
+        );
+        assert_eq!(
+            pick_asset(&v, Some("linux"), Some("arm64")).unwrap().name,
+            "foo-1.0-cp311-cp311-manylinux2014_aarch64.whl"
         );
     }
 
