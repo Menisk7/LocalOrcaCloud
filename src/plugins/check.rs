@@ -1,0 +1,558 @@
+//! Checking watched repositories on GitHub, adding them to an account's
+//! list and taking them off it, and the background round that re-checks
+//! them.
+//!
+//! A check looks at the repository afresh each time: when the latest
+//! release has a `.whl` or `.py` file it is a release plugin, else when the
+//! default branch has a `pyproject.toml` with a version it is built from
+//! source. A source plugin is only rebuilt when that version changes. A
+//! failed check keeps everything the last good one found and records why it
+//! failed.
+
+use super::Plugins;
+use super::github::{self, GhError};
+use super::repo::{self, RepoError, RepoRef};
+use super::store::{self, Built, ChangelogEntry, Kind, Source, Subscription};
+use super::version::strip_v;
+use super::wheel::{self, Project, WheelError};
+use crate::clock::Clock;
+use crate::db::{self, Db};
+use rusqlite::Connection;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use tracing::warn;
+
+/// Why a repository is refused when it has neither kind of plugin.
+pub const UNUSABLE: &str =
+    "no release with a .whl or .py file, and no pyproject.toml with a version";
+/// Most plugins one account can have.
+pub const MAX_PER_ACCOUNT: usize = 50;
+/// Built wheels kept per plugin, so a PC one version behind can still
+/// install.
+const KEEP_BUILT: usize = 2;
+/// How often the background round looks for repositories that are due.
+const WAKE: Duration = Duration::from_secs(10 * 60);
+
+/// Why a check failed. The text is stored as the plugin's error and shown
+/// in the pane.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CheckError {
+    #[error("{0}")]
+    Github(#[from] GhError),
+    /// Neither kind of plugin, or its wheel could not be built.
+    #[error("{0}")]
+    Unusable(String),
+    /// No watched repository has this id.
+    #[error("no such plugin")]
+    UnknownSource,
+    #[error("the server could not store the plugin: {0}")]
+    Internal(String),
+}
+
+impl From<rusqlite::Error> for CheckError {
+    fn from(e: rusqlite::Error) -> CheckError {
+        CheckError::Internal(e.to_string())
+    }
+}
+
+/// Why a repository could not be added. The text is shown in the pane.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AddError {
+    #[error("{}", RepoError::Invalid)]
+    BadRepo,
+    #[error("{0}")]
+    Unusable(String),
+    #[error("{0}")]
+    Github(GhError),
+    #[error("an account can have at most 50 plugins")]
+    TooMany,
+    #[error("this plugin is already in your list")]
+    Already,
+    #[error("the server could not store the plugin: {0}")]
+    Internal(String),
+}
+
+impl From<CheckError> for AddError {
+    fn from(e: CheckError) -> AddError {
+        match e {
+            CheckError::Github(g) => AddError::Github(g),
+            CheckError::Unusable(why) => AddError::Unusable(why),
+            CheckError::UnknownSource => AddError::Internal(e.to_string()),
+            CheckError::Internal(why) => AddError::Internal(why),
+        }
+    }
+}
+
+impl From<rusqlite::Error> for AddError {
+    fn from(e: rusqlite::Error) -> AddError {
+        AddError::Internal(e.to_string())
+    }
+}
+
+/// Where the wheel `b` of plugin `id` is kept.
+pub fn wheel_path(p: &Plugins, id: &str, b: &Built) -> PathBuf {
+    p.cache_dir.join(id).join(b.cache_name())
+}
+
+/// What a good look at GitHub found.
+struct Found {
+    source: Source,
+    /// A wheel written for this check.
+    new_file: Option<PathBuf>,
+    /// Wheels no longer kept, to delete once the new state is stored.
+    dropped: Vec<PathBuf>,
+}
+
+fn installable(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.ends_with(".whl") || n.ends_with(".py")
+}
+
+fn unusable() -> CheckError {
+    CheckError::Unusable(UNUSABLE.into())
+}
+
+/// Asks GitHub what `prev`'s repository offers now, building a wheel when a
+/// source plugin has a new version. Stores nothing in the database.
+async fn look(p: &Plugins, db: &Db, now_ms: i64, prev: &Source) -> Result<Found, CheckError> {
+    let r = RepoRef {
+        owner: prev.owner.clone(),
+        repo: prev.repo.clone(),
+    };
+    let info = github::repo_info(p, db, now_ms, &r).await?;
+    let releases = github::releases(p, db, now_ms, &r).await?;
+    let mut next = Source {
+        name: Some(info.name),
+        description: info.description,
+        author: Some(info.owner_login),
+        ..prev.clone()
+    };
+    let unchanged = |source| Found {
+        source,
+        new_file: None,
+        dropped: Vec::new(),
+    };
+
+    if let Some(latest) = releases
+        .first()
+        .filter(|rel| rel.assets.iter().any(|a| installable(&a.name)))
+    {
+        next.kind = Some(Kind::Release);
+        next.latest_version = Some(strip_v(&latest.tag).to_string());
+        next.latest_ref = Some(latest.tag.clone());
+        next.assets = latest.assets.clone();
+        next.changelog = releases
+            .iter()
+            .map(|rel| ChangelogEntry {
+                version: strip_v(&rel.tag).to_string(),
+                text: rel.body.clone(),
+                created_s: rel.published_s,
+            })
+            .collect();
+        return Ok(unchanged(next));
+    }
+
+    let sha = github::head_sha(p, db, now_ms, &r, &info.default_branch).await?;
+    let text = github::file_at(p, db, now_ms, &r, "pyproject.toml", &sha)
+        .await?
+        .ok_or_else(unusable)?;
+    let project = wheel::parse_pyproject(&text).map_err(|e| match e {
+        WheelError::NoProject => unusable(),
+        e => CheckError::Unusable(e.to_string()),
+    })?;
+    next.kind = Some(Kind::Source);
+    next.latest_version = Some(project.version.clone());
+    next.assets = Vec::new();
+    next.changelog = Vec::new();
+
+    // No version bump, no update: keep serving the wheel built for it.
+    if let Some(i) = next.built.iter().position(|b| b.version == project.version) {
+        let b = next.built.remove(i);
+        next.latest_ref = Some(b.sha.clone());
+        next.built.insert(0, b);
+        return Ok(unchanged(next));
+    }
+
+    let (b, import_name, path) = build(p, db, now_ms, &prev.id, &r, &sha, project).await?;
+    next.latest_ref = Some(sha);
+    next.import_name = Some(import_name);
+    next.built.insert(0, b);
+    let gone = next.built.split_off(KEEP_BUILT.min(next.built.len()));
+    let kept: Vec<PathBuf> = next
+        .built
+        .iter()
+        .map(|b| wheel_path(p, &prev.id, b))
+        .collect();
+    let dropped = gone
+        .iter()
+        .map(|b| wheel_path(p, &prev.id, b))
+        .filter(|path| !kept.contains(path))
+        .collect();
+    Ok(Found {
+        source: next,
+        new_file: Some(path),
+        dropped,
+    })
+}
+
+/// Downloads commit `sha` of `r`, builds its wheel and writes it to the
+/// cache of plugin `id`. Returns the entry for `built`, the import name and
+/// the file written.
+pub(super) async fn build(
+    p: &Plugins,
+    db: &Db,
+    now_ms: i64,
+    id: &str,
+    r: &RepoRef,
+    sha: &str,
+    project: Project,
+) -> Result<(Built, String, PathBuf), CheckError> {
+    let tarball = github::tarball(p, db, now_ms, r, sha).await?;
+    let dir = p.cache_dir.join(id);
+    let sha = sha.to_string();
+    tokio::task::spawn_blocking(move || {
+        let w = wheel::build_wheel(&project, &tarball)
+            .map_err(|e| CheckError::Unusable(e.to_string()))?;
+        let b = Built {
+            version: project.version,
+            sha,
+            file: w.file_name,
+        };
+        let path = dir.join(b.cache_name());
+        write_private(&dir, &path, &w.bytes)
+            .map_err(|e| CheckError::Internal(format!("writing the wheel: {e}")))?;
+        Ok((b, w.import_name, path))
+    })
+    .await
+    .map_err(|e| CheckError::Internal(e.to_string()))?
+}
+
+/// Writes `bytes` to `path` (0600) inside `dir` (0700) through a temporary
+/// file, so a reader never sees half a wheel.
+fn write_private(dir: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let tmp = dir.join(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| {
+            f.write_all(bytes)?;
+            f.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+fn remove_quietly(path: &Path) {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            warn!("could not delete {}: {e}", path.display())
+        }
+        _ => {}
+    }
+}
+
+/// Deletes `<cache>/<id>/` and everything in it.
+fn remove_cache_dir(p: &Plugins, id: &str) {
+    // Ids come from the database; never let one name a path elsewhere.
+    if uuid::Uuid::try_parse(id).is_err() {
+        return;
+    }
+    let dir = p.cache_dir.join(id);
+    match std::fs::remove_dir_all(&dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            warn!("could not delete {}: {e}", dir.display())
+        }
+        _ => {}
+    }
+}
+
+/// Checks the watched repository `id` now and stores the result. On failure
+/// everything the last good check found is kept; the error and the time are
+/// recorded.
+pub async fn check_source(p: &Plugins, db: &Db, now_ms: i64, id: &str) -> Result<(), CheckError> {
+    let prev = store::source_in(&db::lock(db), id)?.ok_or(CheckError::UnknownSource)?;
+    let now_s = now_ms.div_euclid(1000);
+    let result = match look(p, db, now_ms, &prev).await {
+        Ok(found) => store_found(p, db, now_s, found),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = &result {
+        let conn = db::lock(db);
+        if let Err(db_err) = store::save_error_in(&conn, id, now_s, &e.to_string()) {
+            warn!("could not record the failed check of plugin {id}: {db_err}");
+        }
+    }
+    result
+}
+
+fn store_found(p: &Plugins, db: &Db, now_s: i64, mut found: Found) -> Result<(), CheckError> {
+    found.source.checked_at = Some(now_s);
+    found.source.error = None;
+    let saved = store::save_checked_in(&db::lock(db), &found.source);
+    match saved {
+        Ok(true) => {
+            for path in &found.dropped {
+                remove_quietly(path);
+            }
+            Ok(())
+        }
+        // Taken off every list while it was being checked.
+        Ok(false) => {
+            if let Some(path) = &found.new_file {
+                remove_quietly(path);
+                let _ = std::fs::remove_dir(p.cache_dir.join(&found.source.id));
+            }
+            Err(CheckError::UnknownSource)
+        }
+        Err(e) => {
+            if let Some(path) = &found.new_file {
+                remove_quietly(path);
+            }
+            Err(e.into())
+        }
+    }
+}
+
+/// Refuses an add the account cannot make, before anything else happens.
+fn may_add(conn: &Connection, user_id: &str, id: &str) -> Result<(), AddError> {
+    if store::subscription_in(conn, user_id, id)?.is_some() {
+        return Err(AddError::Already);
+    }
+    if store::count_for_user(conn, user_id)? >= MAX_PER_ACCOUNT {
+        return Err(AddError::TooMany);
+    }
+    Ok(())
+}
+
+fn subscribe_now(
+    conn: &Connection,
+    now_s: i64,
+    user_id: &str,
+    id: &str,
+) -> Result<Subscription, AddError> {
+    store::subscribe_in(conn, now_s, user_id, id)?;
+    store::subscription_in(conn, user_id, id)?
+        .ok_or_else(|| AddError::Internal("the plugin was removed meanwhile".into()))
+}
+
+/// Adds the repository named by `input` (`owner/repo` or a github.com
+/// address) to the account's list. A repository another account already
+/// has is added without asking GitHub; a new one is checked first and
+/// refused, leaving nothing behind, when that check fails.
+pub async fn add_repo(
+    p: &Plugins,
+    db: &Db,
+    now_ms: i64,
+    user_id: &str,
+    input: &str,
+) -> Result<Subscription, AddError> {
+    let r = repo::parse_repo(input).map_err(|_| AddError::BadRepo)?;
+    let id = repo::plugin_id(&r);
+    let now_s = now_ms.div_euclid(1000);
+    let stored = {
+        let conn = db::lock(db);
+        may_add(&conn, user_id, &id)?;
+        match store::source_in(&conn, &id)? {
+            Some(s) if s.kind.is_some() => return subscribe_now(&conn, now_s, user_id, &id),
+            other => other.is_some(),
+        }
+    };
+    if stored {
+        return add_unreadable(p, db, now_ms, user_id, &id).await;
+    }
+
+    let found = match look(p, db, now_ms, &Source::unchecked(&id, &r.owner, &r.repo)).await {
+        Ok(found) => found,
+        Err(e) => {
+            tidy_after_add(p, db, &id, &r, None);
+            return Err(e.into());
+        }
+    };
+    let mut source = found.source;
+    source.checked_at = Some(now_s);
+    let added = {
+        let conn = db::lock(db);
+        (|| -> Result<Subscription, AddError> {
+            let tx = conn.unchecked_transaction()?;
+            may_add(&tx, user_id, &id)?;
+            // Another account may have added it meanwhile; theirs is kept.
+            store::insert_in(&tx, &source, now_s)?;
+            let sub = subscribe_now(&tx, now_s, user_id, &id)?;
+            tx.commit()?;
+            Ok(sub)
+        })()
+    };
+    tidy_after_add(p, db, &id, &r, found.new_file.as_deref());
+    added
+}
+
+/// A stored repository whose kind this version cannot read: check it again
+/// before adding it, and drop it if that fails and nobody has it.
+async fn add_unreadable(
+    p: &Plugins,
+    db: &Db,
+    now_ms: i64,
+    user_id: &str,
+    id: &str,
+) -> Result<Subscription, AddError> {
+    let checked = check_source(p, db, now_ms, id).await;
+    let conn = db::lock(db);
+    let readable = store::source_in(&conn, id)?.is_some_and(|s| s.kind.is_some());
+    if checked.is_ok() && readable {
+        let tx = conn.unchecked_transaction()?;
+        may_add(&tx, user_id, id)?;
+        let sub = subscribe_now(&tx, now_ms.div_euclid(1000), user_id, id)?;
+        tx.commit()?;
+        return Ok(sub);
+    }
+    let dropped = store::drop_if_unwatched_in(&conn, id)?;
+    drop(conn);
+    if dropped {
+        remove_cache_dir(p, id);
+    }
+    Err(match checked {
+        Err(e) => e.into(),
+        Ok(()) => AddError::Unusable(UNUSABLE.into()),
+    })
+}
+
+/// After an add: deletes the wheel it wrote unless the stored plugin uses
+/// it, and when no plugin is stored for `id`, the stored GitHub answers
+/// and the empty cache directory as well.
+fn tidy_after_add(p: &Plugins, db: &Db, id: &str, r: &RepoRef, new_file: Option<&Path>) {
+    let conn = db::lock(db);
+    let row = store::source_in(&conn, id).ok().flatten();
+    if let Some(path) = new_file {
+        let used = row
+            .as_ref()
+            .is_some_and(|s| s.built.iter().any(|b| wheel_path(p, id, b) == path));
+        if !used {
+            remove_quietly(path);
+        }
+    }
+    if row.is_none() {
+        if let Err(e) = store::forget_answers_in(&conn, &r.owner, &r.repo) {
+            warn!(
+                "could not delete stored GitHub answers for {}/{}: {e}",
+                r.owner, r.repo
+            );
+        }
+        let _ = std::fs::remove_dir(p.cache_dir.join(id));
+    }
+}
+
+/// Drops `id` with its files if no account has it. `true` when dropped.
+fn drop_if_unwatched(p: &Plugins, db: &Db, id: &str) -> bool {
+    let dropped = store::drop_if_unwatched_in(&db::lock(db), id);
+    match dropped {
+        Ok(true) => {
+            remove_cache_dir(p, id);
+            true
+        }
+        Ok(false) => false,
+        Err(e) => {
+            warn!("could not drop plugin {id}: {e}");
+            false
+        }
+    }
+}
+
+/// Takes `ids` off the account's list and returns those that were not on
+/// it. A repository nobody has any more is dropped with its cache files and
+/// stored GitHub answers.
+pub fn remove(p: &Plugins, db: &Db, user_id: &str, ids: &[String]) -> Vec<String> {
+    let not_subscribed = store::unsubscribe(db, user_id, ids);
+    for id in ids.iter().filter(|id| !not_subscribed.contains(id)) {
+        drop_if_unwatched(p, db, id);
+    }
+    not_subscribed
+}
+
+/// Drops every repository no account has (for example after an account
+/// was deleted). Returns how many.
+fn prune(p: &Plugins, db: &Db) -> usize {
+    let ids = store::unwatched_ids_in(&db::lock(db)).unwrap_or_else(|e| {
+        warn!("could not list unused plugins: {e}");
+        Vec::new()
+    });
+    ids.iter().filter(|id| drop_if_unwatched(p, db, id)).count()
+}
+
+/// One round: drops repositories nobody has, then checks the due ones one
+/// after another, stopping once GitHub's request limit is reached. Returns
+/// how many checks were made.
+pub async fn check_due(p: &Plugins, db: &Db, clock: &Clock) -> usize {
+    prune(p, db);
+    let ids = store::due_ids(db, clock().div_euclid(1000), p.settings.check_interval_s);
+    let mut checked = 0;
+    for id in ids {
+        let now_ms = clock();
+        if p.rate_limited_until_s.load(Ordering::SeqCst) > now_ms.div_euclid(1000) {
+            break;
+        }
+        match check_source(p, db, now_ms, &id).await {
+            Ok(()) => checked += 1,
+            Err(CheckError::UnknownSource) => {}
+            Err(CheckError::Github(GhError::RateLimited { .. })) => {
+                checked += 1;
+                break;
+            }
+            Err(e) => {
+                checked += 1;
+                warn!("checking plugin {id} failed: {e}");
+            }
+        }
+    }
+    checked
+}
+
+/// The background task: every 10 minutes, one `check_due` round.
+pub async fn run_loop(p: Arc<Plugins>, db: Db, clock: Clock) {
+    let mut every = tokio::time::interval(WAKE);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        check_due(&p, &db, &clock).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::PluginSettings;
+
+    fn is_send<T: Send>(_: T) {}
+
+    /// Handlers and the background task need futures that can move between
+    /// threads, which also means no database lock is held across an await.
+    #[test]
+    fn futures_are_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = PluginSettings {
+            check_interval_s: 86_400,
+            github_token: None,
+            github_api: "http://192.0.2.1:9".into(),
+        };
+        let p = Arc::new(Plugins::new(settings, dir.path().join("plugin-cache")).unwrap());
+        let db = db::open_in_memory();
+        let clock = crate::clock::system();
+        // Built, never polled.
+        is_send(add_repo(&p, &db, 0, "u", "mallard/pond"));
+        is_send(check_source(&p, &db, 0, "id"));
+        is_send(check_due(&p, &db, &clock));
+        is_send(run_loop(p.clone(), db.clone(), clock.clone()));
+    }
+}

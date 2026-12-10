@@ -187,10 +187,15 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
         )?)),
         None => None,
     };
+    let clock = clock::system();
+    // The background checker starts once the listeners are up.
+    let checker = plugins
+        .clone()
+        .map(|p| plugins::check::run_loop(p, db.clone(), clock.clone()));
     let state = AppState {
         db,
         secret,
-        clock: clock::system(),
+        clock,
         registration_open: cfg.registration_open,
         https: cfg.tls == TlsMode::Internal,
         login_limiter: Default::default(),
@@ -293,6 +298,10 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
     let _ = handle;
     for key in ["orca_api_url", "orca_auth_url", "orca_cloud_url"] {
         info!("OrcaSlicer.conf: \"{key}\": \"{scheme}://{first}:{port}\"");
+    }
+    if let Some(checker) = checker {
+        info!("checking GitHub plugins in the background");
+        tokio::spawn(checker);
     }
     if let Some(tx) = ready {
         let _ = tx.send((port, ca_port));
