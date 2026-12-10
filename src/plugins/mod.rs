@@ -2,6 +2,7 @@
 //! the slicer downloads what it published.
 
 pub mod assets;
+pub mod github;
 pub mod repo;
 pub mod version;
 pub mod wheel;
@@ -10,6 +11,7 @@ use crate::config::PluginSettings;
 use anyhow::Context;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicI64;
 use std::time::Duration;
 
 /// Everything the plugin feature needs at run time. Present in `AppState`
@@ -20,6 +22,9 @@ pub struct Plugins {
     pub cache_dir: PathBuf,
     /// Client for every call to GitHub.
     pub http: reqwest::Client,
+    /// Unix seconds before which no request goes to GitHub, because GitHub
+    /// said its request limit is used up; 0 when it never did.
+    pub rate_limited_until_s: AtomicI64,
 }
 
 impl Plugins {
@@ -42,6 +47,7 @@ impl Plugins {
             settings,
             cache_dir,
             http,
+            rate_limited_until_s: AtomicI64::new(0),
         })
     }
 }
