@@ -1,6 +1,10 @@
 //! GitHub-hosted OrcaSlicer plugins: accounts subscribe to a repository and
 //! the slicer downloads what it published.
 
+pub mod assets;
+pub mod repo;
+pub mod version;
+
 use crate::config::PluginSettings;
 use anyhow::Context;
 use std::os::unix::fs::DirBuilderExt;
