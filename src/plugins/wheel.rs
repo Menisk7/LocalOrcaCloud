@@ -27,6 +27,12 @@ pub enum WheelError {
     TooLarge,
     #[error("the source download could not be read")]
     BadArchive,
+    #[error("pyproject.toml has an unusable {0}")]
+    BadMetadata(String),
+    #[error(
+        "pyproject.toml asks setuptools to find packages automatically, which is not supported; list them in [tool.setuptools] packages"
+    )]
+    UnsupportedLayout,
 }
 
 /// The parts of `pyproject.toml` the wheel needs.
@@ -78,6 +84,17 @@ pub fn parse_pyproject(text: &str) -> Result<Project, WheelError> {
         .ok_or(WheelError::NoProject)?
         .trim()
         .to_string();
+    let bad = |why: &str| WheelError::BadMetadata(why.to_string());
+    if !name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        || !name.ends_with(|c: char| c.is_ascii_alphanumeric())
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(bad(
+            "name: only letters, digits, '.', '_' and '-' are allowed",
+        ));
+    }
     let version = project
         .get("version")
         .and_then(|v| v.as_str())
@@ -85,6 +102,21 @@ pub fn parse_pyproject(text: &str) -> Result<Project, WheelError> {
         .ok_or(WheelError::DynamicVersion)?
         .trim()
         .to_string();
+    if version.len() > 64
+        || !version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '!'))
+    {
+        return Err(bad("version: not a plain version number"));
+    }
+    if doc
+        .get("tool")
+        .and_then(|t| t.get("setuptools"))
+        .and_then(|s| s.get("packages"))
+        .is_some_and(|p| p.is_table())
+    {
+        return Err(WheelError::UnsupportedLayout);
+    }
     let str_list = |v: Option<&toml::Value>| -> Option<Vec<String>> {
         v.and_then(|v| v.as_array()).map(|a| {
             a.iter()
@@ -92,6 +124,18 @@ pub fn parse_pyproject(text: &str) -> Result<Project, WheelError> {
                 .collect()
         })
     };
+    let clean = |s: &str| s.len() <= 200 && !s.chars().any(char::is_control);
+    let requires_python = project
+        .get("requires-python")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    if requires_python.as_deref().is_some_and(|s| !clean(s)) {
+        return Err(bad("requires-python: control characters or too long"));
+    }
+    let dependencies = str_list(project.get("dependencies")).unwrap_or_default();
+    if dependencies.iter().any(|d| !clean(d)) {
+        return Err(bad("dependencies: control characters or too long"));
+    }
     Ok(Project {
         name,
         version,
@@ -99,11 +143,8 @@ pub fn parse_pyproject(text: &str) -> Result<Project, WheelError> {
             .get("description")
             .and_then(|v| v.as_str())
             .map(str::to_string),
-        requires_python: project
-            .get("requires-python")
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
-        dependencies: str_list(project.get("dependencies")).unwrap_or_default(),
+        requires_python,
+        dependencies,
         packages: str_list(
             doc.get("tool")
                 .and_then(|t| t.get("setuptools"))
@@ -164,7 +205,10 @@ fn match_path(rel: &str, names: &[String]) -> Option<Wanted> {
 
 fn is_compiled(path: &str) -> bool {
     let ext = path.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
-    matches!(ext, "c" | "cc" | "cpp" | "cxx" | "pyx" | "so" | "pyd")
+    matches!(
+        ext,
+        "c" | "cc" | "cpp" | "cxx" | "pyx" | "so" | "dylib" | "pyd"
+    )
 }
 
 pub fn build_wheel(project: &Project, tarball_gz: &[u8]) -> Result<BuiltWheel, WheelError> {
@@ -227,6 +271,14 @@ pub fn build_wheel(project: &Project, tarball_gz: &[u8]) -> Result<BuiltWheel, W
             continue;
         }
         let rel = parts[1..].join("/");
+        if rel == "setup.py" && kind.is_file() {
+            let mut text = Vec::new();
+            entry.read_to_end(&mut text).map_err(err)?;
+            if String::from_utf8_lossy(&text).contains("ext_modules") {
+                return Err(WheelError::NeedsCompiling);
+            }
+            continue;
+        }
         let Some(wanted) = match_path(&rel, &names) else {
             continue;
         };
@@ -241,15 +293,13 @@ pub fn build_wheel(project: &Project, tarball_gz: &[u8]) -> Result<BuiltWheel, W
         {
             continue;
         }
-        if is_compiled(&wanted.wheel_path) {
-            return Err(WheelError::NeedsCompiling);
-        }
         let mut data = Vec::with_capacity(entry.size().min(1 << 20) as usize);
         entry.read_to_end(&mut data).map_err(err)?;
         found.insert((wanted.in_src, wanted.wheel_path), data);
     }
 
-    // Prefer the archive root over `src/`, per package name.
+    // Per name: a package directory counts only with an `__init__.py`; a
+    // single-file module counts as is. The archive root wins over `src/`.
     let top_of = |p: &str| -> String {
         let first = p.split('/').next().unwrap_or(p);
         first.strip_suffix(".py").unwrap_or(first).to_string()
@@ -257,18 +307,25 @@ pub fn build_wheel(project: &Project, tarball_gz: &[u8]) -> Result<BuiltWheel, W
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut tops: Vec<String> = Vec::new();
     for n in &names {
-        let at_root = found.keys().any(|(s, p)| !s && top_of(p) == *n);
-        for ((in_src, path), data) in &found {
-            if top_of(path) == *n && *in_src != at_root {
+        let init = format!("{n}/__init__.py");
+        let module = format!("{n}.py");
+        let Some(in_src) = [false, true].into_iter().find(|s| {
+            found.contains_key(&(*s, init.clone())) || found.contains_key(&(*s, module.clone()))
+        }) else {
+            continue;
+        };
+        for ((s, path), data) in &found {
+            if *s == in_src && top_of(path) == *n {
                 files.insert(path.clone(), data.clone());
             }
         }
-        if files.keys().any(|p| top_of(p) == *n) {
-            tops.push(n.clone());
-        }
+        tops.push(n.clone());
     }
     if files.is_empty() {
         return Err(WheelError::NoPackage);
+    }
+    if files.keys().any(|p| is_compiled(p)) {
+        return Err(WheelError::NeedsCompiling);
     }
     let normalized = normalize_dist_name(&project.name);
     let import_name = if tops.contains(&normalized) {
@@ -605,5 +662,67 @@ packages = ["orcaslicer_plugin_spoolman"]
         ]);
         assert!(tgz.len() < 1024 * 1024);
         assert_eq!(build_wheel(&p, &tgz).err(), Some(WheelError::TooLarge));
+    }
+
+    fn bad_meta(r: Result<Project, WheelError>) -> bool {
+        matches!(r, Err(WheelError::BadMetadata(_)))
+    }
+
+    #[test]
+    fn rejects_unsafe_metadata() {
+        let mk = |name: &str, version: &str, extra: &str| {
+            format!("[project]\nname = {name}\nversion = {version}\n{extra}\n")
+        };
+        assert!(bad_meta(parse_pyproject(&mk("\"x\"", "\"../../x\"", ""))));
+        assert!(bad_meta(parse_pyproject(&mk("\"a/b\"", "\"1.0\"", ""))));
+        assert!(bad_meta(parse_pyproject(&mk("\"x\"", "\"1.0-beta\"", ""))));
+        assert!(bad_meta(parse_pyproject(&mk(
+            "\"x\"",
+            "\"1.0\"",
+            "dependencies = [\"requests\\nX-Evil: 1\"]"
+        ))));
+        assert!(bad_meta(parse_pyproject(&mk(
+            "\"x\"",
+            "\"1.0\"",
+            "requires-python = \">=3\\r\\nX: 1\""
+        ))));
+        assert!(parse_pyproject(&mk("\"x-y.z\"", "\"1.0.post1+local\"", "")).is_ok());
+    }
+
+    #[test]
+    fn refuses_automatic_package_discovery() {
+        let t = "[project]\nname = \"x\"\nversion = \"1.0\"\n[tool.setuptools.packages.find]\nwhere = [\"src\"]\n";
+        assert_eq!(parse_pyproject(t), Err(WheelError::UnsupportedLayout));
+    }
+
+    #[test]
+    fn refuses_more_compiled_code() {
+        let p = project("my-plugin");
+        let tgz = tarball(&[
+            ("t/my_plugin/__init__.py", Item::File(b"a")),
+            ("t/my_plugin/a.dylib", Item::File(b"x")),
+        ]);
+        assert_eq!(
+            build_wheel(&p, &tgz).err(),
+            Some(WheelError::NeedsCompiling)
+        );
+        let tgz = tarball(&[
+            ("t/my_plugin/__init__.py", Item::File(b"a")),
+            (
+                "t/setup.py",
+                Item::File(b"setup(ext_modules=[Extension('a', ['a.c'])])"),
+            ),
+        ]);
+        assert_eq!(
+            build_wheel(&p, &tgz).err(),
+            Some(WheelError::NeedsCompiling)
+        );
+    }
+
+    #[test]
+    fn package_dir_needs_init() {
+        let p = project("my-plugin");
+        let tgz = tarball(&[("t/my_plugin/README.md", Item::File(b"docs"))]);
+        assert_eq!(build_wheel(&p, &tgz).err(), Some(WheelError::NoPackage));
     }
 }
