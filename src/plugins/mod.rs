@@ -4,6 +4,7 @@
 pub mod assets;
 pub mod repo;
 pub mod version;
+pub mod wheel;
 
 use crate::config::PluginSettings;
 use anyhow::Context;
