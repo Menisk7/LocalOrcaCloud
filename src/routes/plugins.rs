@@ -23,11 +23,17 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// How long a link to a built wheel works.
 const LINK_VALID_S: i64 = 15 * 60;
+/// Most different plugin versions in one download request; OrcaSlicer asks
+/// for one.
+const MAX_DOWNLOAD_ITEMS: usize = 50;
+/// Most old release versions looked up on GitHub for one download request,
+/// so a single request cannot use up the request limit all accounts share.
+const MAX_OLD_LOOKUPS: usize = 5;
 
 const OS_NOT_FOUND: &str = "requested os not found";
 const VERSION_NOT_FOUND: &str = "requested version not found";
@@ -274,6 +280,25 @@ struct DownloadItem {
     version: Option<String>,
 }
 
+/// The different `(plugin id, version)` pairs asked for, in order; version
+/// `None` is the latest.
+fn distinct_items(items: Vec<DownloadItem>) -> Vec<(String, Option<String>)> {
+    let mut seen = HashSet::new();
+    items
+        .into_iter()
+        .map(|i| {
+            let version = i
+                .version
+                .as_deref()
+                .map(strip_v)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string);
+            (i.plugin_id, version)
+        })
+        .filter(|item| seen.insert(item.clone()))
+        .collect()
+}
+
 /// What one requested plugin came to.
 enum Outcome {
     /// The link and the version it serves.
@@ -304,6 +329,10 @@ async fn download(
     let Ok(req) = serde_json::from_slice::<DownloadBody>(&body) else {
         return failed(StatusCode::BAD_REQUEST);
     };
+    let items = distinct_items(req.data);
+    if items.len() > MAX_DOWNLOAD_ITEMS {
+        return failed(StatusCode::BAD_REQUEST);
+    }
     let (os, arch) = platform(&uri);
     // HTTP/2 names the host in the URI instead of a `Host` header.
     if let Some(host) = uri
@@ -318,24 +347,17 @@ async fn download(
         Err(r) => return r,
     };
     let (mut data, mut not_found, mut unauthorised) = (Vec::new(), Vec::new(), Vec::new());
-    for item in req.data {
-        let id = item.plugin_id;
-        let wanted = item
-            .version
-            .as_deref()
-            .map(strip_v)
-            .filter(|v| !v.is_empty());
+    let mut ask = Ask {
+        p: &p,
+        st: &st,
+        os: os.as_deref(),
+        arch: arch.as_deref(),
+        base: &base,
+        lookups_left: MAX_OLD_LOOKUPS,
+    };
+    for (id, wanted) in items {
         let outcome = match subs.iter().find(|s| s.source.id == id) {
-            Some(sub) => {
-                let ask = Ask {
-                    p: &p,
-                    st: &st,
-                    os: os.as_deref(),
-                    arch: arch.as_deref(),
-                    base: &base,
-                };
-                ask.link_for(&sub.source, wanted).await
-            }
+            Some(sub) => ask.link_for(&sub.source, wanted.as_deref()).await,
             None => {
                 let (db, id) = (st.db.clone(), id.clone());
                 match app::blocking(move || store::source(&db, &id).is_some()).await {
@@ -379,11 +401,13 @@ struct Ask<'a> {
     os: Option<&'a str>,
     arch: Option<&'a str>,
     base: &'a str,
+    /// Old release versions that may still be looked up on GitHub.
+    lookups_left: usize,
 }
 
 impl Ask<'_> {
     /// The link for version `wanted` (latest when `None`) of `s`.
-    async fn link_for(&self, s: &Source, wanted: Option<&str>) -> Outcome {
+    async fn link_for(&mut self, s: &Source, wanted: Option<&str>) -> Outcome {
         let latest = s.latest_version.as_deref();
         match s.kind {
             None => Outcome::NotFound(PLUGIN_NOT_FOUND),
@@ -423,12 +447,14 @@ impl Ask<'_> {
     }
 
     /// The files of the release of `version`, tagged `v<version>` or
-    /// `<version>`. `None` when there is none or GitHub cannot say.
+    /// `<version>`. `None` when there is none, GitHub cannot say, or this
+    /// request has used up its lookups.
     async fn older_release(
-        &self,
+        &mut self,
         s: &Source,
         version: &str,
     ) -> Option<Vec<crate::plugins::assets::Asset>> {
+        self.lookups_left = self.lookups_left.checked_sub(1)?;
         let r = RepoRef {
             owner: s.owner.clone(),
             repo: s.repo.clone(),

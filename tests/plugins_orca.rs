@@ -815,3 +815,85 @@ async fn subscribe_from_project_respects_the_limit() {
         check::MAX_PER_ACCOUNT
     );
 }
+
+/// POSTs a download request for these `(plugin id, version)` items.
+async fn download_items(e: &Env, token: &str, items: &[(&str, &str)]) -> (StatusCode, Value) {
+    let data: Vec<Value> = items
+        .iter()
+        .map(|(id, version)| json!({"plugin_id": id, "version": version}))
+        .collect();
+    let uri = "/api/v1/plugins/download?os=linux&arch=x86_64";
+    let req = authed("POST", uri, token, Some(json!({"data": data})));
+    let (s, _, v) = call(&e.app, req).await;
+    (s, v)
+}
+
+#[tokio::test]
+async fn too_many_download_items_refused() {
+    let e = Env::new().await;
+    e.add("mallard", BAMBOO).await;
+    let id = id_of(BAMBOO);
+    let before = e.fake.requests().len();
+    let versions: Vec<String> = (0..51).map(|i| format!("0.1.{i}")).collect();
+    let items: Vec<(&str, &str)> = versions.iter().map(|v| (id.as_str(), v.as_str())).collect();
+
+    let (s, v) = download_items(&e, &e.mallard, &items).await;
+    assert_eq!(
+        (s, v),
+        (StatusCode::BAD_REQUEST, json!({"status": "failed"}))
+    );
+    assert_eq!(e.fake.requests().len(), before, "{:?}", e.fake.hits());
+
+    // Fifty are still answered, each one.
+    let (s, v) = download_items(&e, &e.mallard, &items[..50]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["not_found"].as_array().unwrap().len(), 50);
+}
+
+#[tokio::test]
+async fn duplicate_download_items_count_once() {
+    let e = Env::new().await;
+    e.add("mallard", BAMBOO).await;
+    let id = id_of(BAMBOO);
+
+    let (s, v) = download_items(&e, &e.mallard, &[(id.as_str(), "0.2.79"); 60]).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let url = e.fake.asset_url(
+        BAMBOO.0,
+        BAMBOO.1,
+        "v0.2.79",
+        "bamboo_network_linux_x86_64.whl",
+    );
+    assert_eq!(v, ok_link(&id, &url));
+    let tags = format!("/repos/{}/{}/releases/tags/", BAMBOO.0, BAMBOO.1);
+    assert_eq!(e.fake.hit_count(&tags), 1);
+}
+
+#[tokio::test]
+async fn old_version_lookups_are_limited_per_request() {
+    let e = Env::new().await;
+    e.add("mallard", BAMBOO).await;
+    let id = id_of(BAMBOO);
+    let tags = format!("/repos/{}/{}/releases/tags/", BAMBOO.0, BAMBOO.1);
+
+    // Seven versions that do not exist, then one that does, past the limit;
+    // the latest one needs no lookup and is still served.
+    let old = [
+        "0.1.0", "0.1.1", "0.1.2", "0.1.3", "0.1.4", "0.1.5", "0.1.6", "0.2.79",
+    ];
+    let mut items: Vec<(&str, &str)> = old.iter().map(|v| (id.as_str(), *v)).collect();
+    items.push((id.as_str(), "0.2.80"));
+    let (s, v) = download_items(&e, &e.mallard, &items).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(e.fake.hit_count(&tags), 5 * 2, "{:?}", e.fake.hits());
+    let missing = v["not_found"].as_array().unwrap();
+    assert_eq!(missing.len(), 8);
+    for m in missing {
+        assert_eq!(m["reason"], "requested version not found");
+    }
+    assert_eq!(v["data"].as_array().unwrap().len(), 1, "{v}");
+
+    // The limit is per request.
+    let (_, v) = download_items(&e, &e.mallard, &[(id.as_str(), "0.2.79")]).await;
+    assert_eq!(v["data"].as_array().unwrap().len(), 1, "{v}");
+}
