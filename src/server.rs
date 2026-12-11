@@ -137,6 +137,16 @@ async fn renew_daily(dir: PathBuf, hostnames: Vec<String>, cfg: RustlsConfig) {
     }
 }
 
+/// The request path as the log shows it: the token of a link to a built
+/// plugin is enough to download the file, so it is left out.
+fn log_path(path: &str) -> &str {
+    if path.starts_with("/plugin-files/") {
+        "/plugin-files/…"
+    } else {
+        path
+    }
+}
+
 async fn shutdown_signal() {
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
@@ -212,7 +222,7 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
         TraceLayer::new_for_http()
             .make_span_with(|req: &axum::http::Request<_>| {
                 // path only: the query string may carry codes or tokens
-                info_span!("request", method = %req.method(), path = %req.uri().path())
+                info_span!("request", method = %req.method(), path = %log_path(req.uri().path()))
             })
             .on_response(DefaultOnResponse::new().level(Level::INFO)),
     );
@@ -315,4 +325,18 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
     }
     info!("server stopped");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_hides_plugin_file_tokens() {
+        assert_eq!(log_path("/plugin-files/cGF5.bWFj"), "/plugin-files/…");
+        assert_eq!(log_path("/plugin-files/a/b"), "/plugin-files/…");
+        for path in ["/", "/plugin-files", "/api/v1/plugins/download", "/p/x"] {
+            assert_eq!(log_path(path), path);
+        }
+    }
 }

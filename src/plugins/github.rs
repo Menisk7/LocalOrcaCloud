@@ -426,6 +426,20 @@ async fn send(
     req.send().await.map_err(unreachable)
 }
 
+/// What went wrong, for the log, without the address: the one a source
+/// download is redirected to can carry a token.
+fn describe(e: reqwest::Error) -> String {
+    let e = e.without_url();
+    let mut detail = e.to_string();
+    let mut source = std::error::Error::source(&e);
+    while let Some(s) = source {
+        detail.push_str(": ");
+        detail.push_str(&s.to_string());
+        source = s.source();
+    }
+    detail
+}
+
 fn unreachable(e: reqwest::Error) -> GhError {
     let why = if e.is_timeout() {
         "the request timed out"
@@ -434,14 +448,7 @@ fn unreachable(e: reqwest::Error) -> GhError {
     } else {
         "the request failed"
     };
-    let mut detail = e.to_string();
-    let mut source = std::error::Error::source(&e);
-    while let Some(s) = source {
-        detail.push_str(": ");
-        detail.push_str(&s.to_string());
-        source = s.source();
-    }
-    tracing::warn!("GitHub request failed: {detail}");
+    tracing::warn!("GitHub request failed: {}", describe(e));
     GhError::Unreachable(why.into())
 }
 
@@ -665,5 +672,30 @@ mod tests {
             read_capped(resp(101), 100, "big").await,
             Err(GhError::Bad("big".into()))
         );
+    }
+
+    #[tokio::test]
+    async fn logged_errors_have_no_address() {
+        // A port nothing listens on any more.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = closed.local_addr().unwrap();
+        drop(closed);
+        let dir = tempfile::tempdir().unwrap();
+        let p = plugins(&dir, "http://192.0.2.1");
+        let e = p
+            .http
+            .get(format!(
+                "http://{addr}/teal/pond/legacy.tar.gz?token=s3cret"
+            ))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("s3cret"), "{e}");
+        let logged = describe(e);
+        assert!(
+            !logged.contains("s3cret") && !logged.contains("legacy.tar.gz"),
+            "{logged}"
+        );
+        assert!(logged.contains("error sending request: "), "{logged}");
     }
 }
