@@ -312,10 +312,10 @@
   let search = "", typeFilter = "all", sortBy = "updated";
 
   function shell(active, body) {
-    const ri = (k, title, extra = "") => `<a class="ri ${active === k ? "on" : ""}" href="/app/${k}" data-nav title="${title}">${icon(k)}${extra}</a>`;
+    const ri = (k, title, extra = "", label = title) => `<a class="ri ${active === k ? "on" : ""}" href="/app/${k}" data-nav title="${title}" aria-label="${label}">${icon(k)}${extra}</a>`;
     root.innerHTML = `<div class="layout"><nav class="rail">
         <div class="avatar" title="${esc(me.display_name)}">${esc((me.display_name || "?")[0])}</div>
-        ${ri("profiles", "Profiles")}${ri("bundles", "Bundles")}${ri("plugins", "Plugins", `<span data-upd="badge">${updBadge()}</span>`)}${ri("printers", "Printers")}
+        ${ri("profiles", "Profiles")}${ri("bundles", "Bundles")}${ri("plugins", "Plugins", `<span data-upd="badge">${updBadge()}</span>`, updLabel())}${ri("printers", "Printers")}
         <div class="spacer"></div>${me.role === "admin" ? ri("admin", "Management") : ""}${ri("settings", "Settings")}
         <button class="ri out" id="signout" title="Sign out">${icon("signout")}</button>
       </nav><div class="content">${body}</div></div>`;
@@ -341,11 +341,17 @@
     const n = Number(me.plugin_updates) || 0;
     return n ? `<span class="ri-n" title="${n === 1 ? "1 plugin update" : n + " plugin updates"} available">${n}</span>` : "";
   };
+  // The icon's accessible name, which would otherwise be only the number on the badge.
+  const updLabel = () => {
+    const n = Number(me.plugin_updates) || 0;
+    return n ? `Plugins, ${n === 1 ? "1 update" : n + " updates"} available` : "Plugins";
+  };
   // Redraws both in place, so that the rest of the page (a half-typed address, the focus) stays as it is.
   function paintUpdates() {
     root.querySelectorAll("[data-upd]").forEach(el => {
       el.innerHTML = el.dataset.upd === "pill" ? updPill() : updBadge();
       bindNav(el);
+      if (el.dataset.upd === "badge") el.closest(".ri").setAttribute("aria-label", updLabel());
     });
   }
 
@@ -642,7 +648,7 @@
 
   function renderSettings() {
     const theme = store.get("loc_theme") || "system";
-    shell("settings", `<div class="top"><div class="titles"><h1 style="font-size:24px">User settings</h1>
+    shell("settings", `<div class="top"><div class="titles"><div class="trow"><h1 style="font-size:24px">User settings</h1><span data-upd="pill">${updPill()}</span></div>
       <p class="sub">Update your profile, preferences, and security details.</p></div></div>
       <div class="grid2"><div>
         <div class="card sect"><div class="label">PROFILE</div>
@@ -989,7 +995,7 @@
   }
 
   async function renderAdmin() {
-    shell("admin", `<div class="top"><div class="titles"><h1>Server management</h1>
+    shell("admin", `<div class="top"><div class="titles"><div class="trow"><h1>Server management</h1><span data-upd="pill">${updPill()}</span></div>
       <p class="sub">Sign-ups and accounts on this LocalOrcaCloud server.</p></div>
       <button class="iconbtn" id="adm-refresh" title="Refresh">${icon("refresh")}</button></div>
       <div id="adm"><div class="placeholder">Loading…</div></div>`);
@@ -1115,7 +1121,7 @@
     if (!why) toast("Checked");
   }
   async function removePlugin(p) {
-    const done = await dialog({title: `Remove ${p.name || p.repo}?`, text: "It is taken off your account's plugin list and gets no more updates from here.",
+    const done = await dialog({title: `Remove ${p.name || p.repo}?`, text: "It is taken off your account's plugin list and gets no more updates from here. Copies already installed stay on each PC until you delete them in OrcaSlicer's Plugins window.",
       submit: "Remove", danger: true,
       onSubmit: async (v, setError) => {
         const r = await dialogPost(pluginUrl(p.id), {}, "DELETE");
