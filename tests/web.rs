@@ -274,9 +274,35 @@ async fn pane_page_has_two_step_and_admin_ui() {
     .unwrap();
     assert!(body.contains("TWO-STEP VERIFICATION"));
     assert!(body.contains("/web/api/2fa/setup"));
-    // The page loads nothing from elsewhere; the only URL-like text allowed is the SVG namespace.
-    let rest = body.replace("http://www.w3.org/2000/svg", "");
+    // The page loads nothing from elsewhere; the only URL-like texts allowed are the SVG namespace
+    // and the example in the plugin form.
+    let rest = body
+        .replace("http://www.w3.org/2000/svg", "")
+        .replace("placeholder=\"https://github.com/owner/repo\"", "");
     assert!(!rest.contains("http://") && !rest.contains("https://"));
+}
+
+#[tokio::test]
+async fn cloud_page_has_plugin_ui() {
+    let (app, _, _) = test_app();
+    let resp = tower::ServiceExt::oneshot(
+        app.clone(),
+        Request::get("/app/plugins").body(Body::empty()).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = String::from_utf8(
+        http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("id=\"plugin-add\""));
+    assert!(body.contains("class=\"upd-pill\""));
+    assert!(body.contains("/web/api/plugins"));
 }
 
 #[tokio::test]

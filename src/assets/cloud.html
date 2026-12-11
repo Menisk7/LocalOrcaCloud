@@ -11,6 +11,7 @@
     --line: #e5e9ed; --code: #1f4fd1; --danger: #d64545; --danger-soft: #fdeeee;
     --t-printer: #14a89b; --t-printer-bg: #e6f6f4; --t-process: #5b6673; --t-process-bg: #eef1f4;
     --t-filament: #d9822b; --t-filament-bg: #fdf1e5; --shadow: 0 1px 2px rgba(16,24,40,.04);
+    --upd: #f5c518; --upd-text: #2a2100;  /* the same in both themes */
   }
   :root[data-theme=dark] {
     --accent: #2cc3b4; --accent-soft: #143a37; --accent-line: #22766e;
@@ -30,12 +31,15 @@
           position: sticky; top: 0; height: 100vh; }
   .avatar { width: 38px; height: 38px; border-radius: 50%; background: var(--accent); color: #fff;
             display: grid; place-items: center; font-weight: 700; text-transform: uppercase; margin-bottom: 22px; }
-  .ri { width: 46px; height: 46px; border-radius: 12px; display: grid; place-items: center;
+  .ri { position: relative; width: 46px; height: 46px; border-radius: 12px; display: grid; place-items: center;
         color: var(--muted); border: 0; background: none; cursor: pointer; text-decoration: none; }
   .ri:hover { background: var(--bg); color: var(--text); }
   .ri.on { background: var(--accent-soft); color: var(--accent); }
   .ri.out { border: 1px solid var(--line); background: var(--card); }
   .rail .spacer { flex: 1; }
+  .ri [data-upd] { display: contents; }  /* the empty slot must not take a grid row and push the icon up */
+  .ri-n { position: absolute; top: 3px; right: 3px; min-width: 17px; height: 17px; padding: 0 4px; border-radius: 999px;
+          background: var(--upd); color: var(--upd-text); font-size: 10.5px; line-height: 17px; font-weight: 700; text-align: center; }
   svg.i { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8;
           stroke-linecap: round; stroke-linejoin: round; }
   .content { flex: 1; min-width: 0; padding: 36px 40px 28px; display: flex; flex-direction: column; }
@@ -43,6 +47,13 @@
   .top .titles { flex: 1; }
   h1 { font-size: 30px; line-height: 1.2; margin: 0 0 6px; letter-spacing: -.01em; font-weight: 700; }
   .sub { color: var(--muted); margin: 0 0 22px; }
+  .trow { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 14px; margin-bottom: 6px; }
+  .trow h1 { margin: 0; }
+  .upd-pill, .upd-tag { background: var(--upd); color: var(--upd-text); border-radius: 999px; font-weight: 600; white-space: nowrap; }
+  .upd-pill { font-size: 12.5px; padding: 3px 12px; text-decoration: none; }
+  .upd-pill:hover { text-decoration: underline; }
+  .upd-pill:focus-visible, .ri:focus-visible, .plg a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .upd-tag { font-size: 11.5px; padding: 1px 9px; }
   .iconbtn { width: 36px; height: 36px; border-radius: 10px; border: 0; background: none;
              color: var(--muted); display: grid; place-items: center; cursor: pointer; }
   .iconbtn:hover { background: var(--card); color: var(--text); }
@@ -169,7 +180,26 @@
   .menu button.dng { color: var(--danger); }
   .menu button.dng:hover { background: var(--danger-soft); }
   .dlg .segs { margin: 4px 0 10px; }
+  /* plugins */
+  #plugin-add { display: flex; gap: 10px; }
+  #plugin-add input { flex: 1; min-width: 0; }
+  .addcard .msg:empty { display: none; }
+  .addcard .msg { margin-top: 10px; }
+  #plg-list { display: flex; flex-direction: column; gap: 14px; }
+  .plg { display: flex; align-items: flex-start; gap: 16px; padding: 18px 20px; }
+  .plg .tile { width: 38px; height: 38px; border-radius: 11px; color: var(--accent); background: var(--accent-soft); }
+  .plg .tx { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .plg .nm { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; }
+  .plg .nm b { font-size: 15.5px; }
+  .plg a { color: var(--muted); font-size: 13px; text-underline-offset: 3px; }
+  .plg a:hover { color: var(--text); }
+  .plg .desc { margin-top: 6px; }
+  .plg .facts { display: flex; flex-wrap: wrap; gap: 2px 18px; margin-top: 8px; color: var(--muted); font-size: 13px; }
+  .plg .hint { margin-top: 4px; color: var(--muted); font-size: 13px; }
+  .plg .msg { margin-top: 8px; }
+  .plg .acts { display: flex; gap: 8px; flex: none; }
   @media (max-width: 900px) {
+    .plg { flex-wrap: wrap; } .plg .tx { flex-basis: calc(100% - 54px); } .plg .acts { margin-left: 54px; }
     .split, .grid2 { grid-template-columns: 1fr; } .content { padding: 24px 18px; }
     .detail, .listcard { min-height: 0; } h1 { font-size: 24px; }
   }
@@ -282,21 +312,42 @@
   let search = "", typeFilter = "all", sortBy = "updated";
 
   function shell(active, body) {
-    const ri = (k, title) => `<a class="ri ${active === k ? "on" : ""}" href="/app/${k}" data-nav title="${title}">${icon(k)}</a>`;
+    const ri = (k, title, extra = "") => `<a class="ri ${active === k ? "on" : ""}" href="/app/${k}" data-nav title="${title}">${icon(k)}${extra}</a>`;
     root.innerHTML = `<div class="layout"><nav class="rail">
         <div class="avatar" title="${esc(me.display_name)}">${esc((me.display_name || "?")[0])}</div>
-        ${ri("profiles", "Profiles")}${ri("bundles", "Bundles")}${ri("plugins", "Plugins")}${ri("printers", "Printers")}
+        ${ri("profiles", "Profiles")}${ri("bundles", "Bundles")}${ri("plugins", "Plugins", `<span data-upd="badge">${updBadge()}</span>`)}${ri("printers", "Printers")}
         <div class="spacer"></div>${me.role === "admin" ? ri("admin", "Management") : ""}${ri("settings", "Settings")}
         <button class="ri out" id="signout" title="Sign out">${icon("signout")}</button>
       </nav><div class="content">${body}</div></div>`;
-    root.querySelectorAll("[data-nav]").forEach(a => a.onclick = e => {
-      e.preventDefault(); history.pushState(null, "", a.getAttribute("href")); route();
-    });
+    bindNav(root);
     document.getElementById("signout").onclick = signOut;
-    root.querySelector("[data-refresh]")?.addEventListener("click", async () => { await loadProfiles(); route(); toast("Refreshed"); });
+    root.querySelector("[data-refresh]")?.addEventListener("click", async () => {
+      await Promise.all([loadProfiles(), refreshMe()]); route(); toast("Refreshed");
+    });
   }
-  const header = (title, sub) => `<div class="top"><div class="titles"><h1>${esc(title)}</h1><p class="sub">${esc(sub)}</p></div>
+  const bindNav = el => el.querySelectorAll("[data-nav]").forEach(a => a.onclick = e => {
+    e.preventDefault(); history.pushState(null, "", a.getAttribute("href")); route();
+  });
+  const header = (title, sub) => `<div class="top"><div class="titles">
+      <div class="trow"><h1>${esc(title)}</h1><span data-upd="pill">${updPill()}</span></div><p class="sub">${esc(sub)}</p></div>
     <button class="iconbtn" data-refresh title="Refresh">${icon("refresh")}</button></div>`;
+
+  // ---- plugin updates: the pill beside the page title and the count on the rail icon ----
+  const updPill = () => {
+    const n = Number(me.plugin_updates) || 0;
+    return n ? `<a class="upd-pill" href="/app/plugins" data-nav>${n === 1 ? "1 update" : n + " updates"} available</a>` : "";
+  };
+  const updBadge = () => {
+    const n = Number(me.plugin_updates) || 0;
+    return n ? `<span class="ri-n" title="${n === 1 ? "1 plugin update" : n + " plugin updates"} available">${n}</span>` : "";
+  };
+  // Redraws both in place, so that the rest of the page (a half-typed address, the focus) stays as it is.
+  function paintUpdates() {
+    root.querySelectorAll("[data-upd]").forEach(el => {
+      el.innerHTML = el.dataset.upd === "pill" ? updPill() : updBadge();
+      bindNav(el);
+    });
+  }
 
   // Ends this pane's session and the OrcaSlicer session it was opened from.
   // The pane has no way to tell OrcaSlicer "sign out"; the only message it
@@ -946,6 +997,152 @@
     if ((await loadAdmin()) && onAdminPage()) paintAdmin();
   }
 
+  // ---- plugins: GitHub repositories on this account ----
+  // plg is the last list the server sent, null before the first; false when it could not be loaded.
+  let plg = null, plgSeq = 0, plgAdding = false;
+  const plgBusy = new Set(), plgNotes = new Map();  // by plugin id: a running check, and why the last one was refused
+  const onPluginsPage = () => location.pathname.split("/")[2] === "plugins";
+  const pluginUrl = (id, tail = "") => "/web/api/plugins/" + encodeURIComponent(id) + tail;
+  // The server's reasons are lower-case fragments. A first word like "pyproject.toml" keeps its case.
+  const sentence = t => String(t || "").replace(/^[a-z]+(?= )/, w => w[0].toUpperCase() + w.slice(1)).replace(/[\w)]$/, "$&.");
+  const pluginError = async r => sentence((await r.json().catch(() => ({}))).message) || GENERIC;
+  // "" when it worked, the reason when it did not, null when the session ended.
+  async function pluginCall(path, body) {
+    try {
+      const r = await dialogPost(path, body);
+      return r.ok ? "" : await pluginError(r);
+    } catch (e) { return e === SESSION_ENDED ? null : GENERIC; }
+  }
+  function ago(s) {
+    const m = Math.floor((Date.now() / 1000 - s) / 60);
+    const say = (n, unit) => `${n} ${unit}${n === 1 ? "" : "s"} ago`;
+    return m < 1 ? "just now" : m < 60 ? say(m, "minute") : m < 1440 ? say(Math.floor(m / 60), "hour") : say(Math.floor(m / 1440), "day");
+  }
+
+  // Only the newest load counts, as on the management page.
+  async function loadPlugins() {
+    const mine = ++plgSeq;
+    const r = await api("/web/api/plugins").catch(() => null);
+    if (mine !== plgSeq) return;
+    if (r && r.status === 401) return toHandoff();
+    const o = r && r.ok ? await r.json().catch(() => null) : null;
+    if (mine !== plgSeq) return;
+    plg = o && Array.isArray(o.data) ? o.data : false;
+  }
+  // After anything that changed the list: the list, and `me` for the pill and the badge.
+  async function reloadPlugins(focusId) {
+    await Promise.all([loadPlugins(), refreshMe().catch(() => {})]);
+    paintUpdates();
+    if (!onPluginsPage()) return;
+    if (!me.plugins_enabled) return renderPlugins();
+    paintPlugins();
+    refocus(focusId);
+  }
+  // Redrawing or disabling a control drops the focus: this puts it back, unless it has moved somewhere else.
+  function refocus(id) {
+    if (id && !openDialog && document.activeElement === document.body) document.getElementById(id)?.focus();
+  }
+
+  function pluginCard(p) {
+    const kind = {release: "Release", source: "Built from source"}[p.kind], busy = plgBusy.has(p.id);
+    const name = p.name || p.repo, note = plgNotes.get(p.id), error = sentence(p.error);
+    return `<div class="card plg" data-id="${esc(p.id)}"><div class="tile">${icon("plugins")}</div>
+      <div class="tx"><div class="nm"><b>${esc(name)}</b>${kind ? `<span class="pill">${kind}</span>` : ""}${p.update_available ? `<span class="upd-tag">Update available</span>` : ""}</div>
+        <a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.owner)}/${esc(p.repo)}</a>
+        ${p.description ? `<div class="desc">${esc(p.description)}</div>` : ""}
+        <div class="facts">${p.latest_version ? `<span>Latest ${esc(p.latest_version)}</span>` : ""}${p.installed_version ? `<span>Installed ${esc(p.installed_version)}</span>` : ""}
+          ${p.checked_at ? `<span title="${esc(fmt(p.checked_at))}">Checked ${ago(p.checked_at)}</span>` : ""}</div>
+        ${p.installed_version ? "" : `<div class="hint">Not installed yet: in OrcaSlicer open the Plugins window, press Refresh and turn it on.</div>`}
+        ${error ? `<div class="msg bad">${esc(error)}</div>` : ""}${note && note !== error ? `<div class="msg bad" role="alert">${esc(note)}</div>` : ""}</div>
+      <div class="acts"><button class="btn" id="plg-check-${esc(p.id)}" data-check aria-label="Check ${esc(name)} now" ${busy ? "disabled" : ""}>${busy ? "Checking…" : "Check now"}</button>
+        <button class="btn danger" data-remove aria-label="Remove ${esc(name)}">Remove</button></div></div>`;
+  }
+  function paintPlugins() {
+    const box = document.getElementById("plg-list");
+    if (!box) return;
+    box.innerHTML = plg === null ? `<div class="placeholder">Loading…</div>`
+      : plg === false ? `<div class="card empty"><b>Could not load your plugins.</b>Check the server, then refresh.</div>`
+      : plg.length ? plg.map(pluginCard).join("")
+      : `<div class="card empty">No plugins yet. Add a GitHub repository above.</div>`;
+    box.querySelectorAll(".plg").forEach(el => {
+      const p = plg.find(x => x.id === el.dataset.id);
+      el.querySelector("[data-check]").onclick = () => checkPlugin(p);
+      el.querySelector("[data-remove]").onclick = () => removePlugin(p);
+    });
+  }
+
+  // The add form is drawn once per visit; an add that is still running when the page is opened again is shown as running.
+  function paintAdding() {
+    const f = document.getElementById("plugin-add");
+    if (!f) return;
+    const b = f.querySelector("button");
+    f.querySelector("input").disabled = b.disabled = plgAdding;
+    b.textContent = plgAdding ? "Adding…" : "Add";
+  }
+  function addMessage(text) {
+    const m = document.getElementById("plugin-msg");
+    if (m) m.textContent = text;
+  }
+  async function addPlugin(repo) {
+    if (plgAdding) return;
+    addMessage("");
+    if (!repo) return addMessage("Enter a GitHub repository.");
+    if (!store.get("loc_plugin_warned")) {
+      const agreed = await dialog({title: "Before you add a plugin",
+        text: "A plugin is code that runs on your PC with your rights. Future versions come from the repository's owner. Only add plugins you trust.",
+        submit: "Add plugin", onSubmit: async () => true});
+      if (!agreed) return;
+      store.set("loc_plugin_warned", "1");
+    }
+    plgAdding = true; paintAdding();
+    const why = await pluginCall("/web/api/plugins", {repo});
+    plgAdding = false; paintAdding();
+    if (why === null) return;
+    const input = document.getElementById("plugin-repo");
+    if (why) { addMessage(why); if (input) input.value = repo; return refocus("plugin-repo"); }
+    if (input) input.value = "";
+    await reloadPlugins("plugin-repo");
+    toast("Plugin added");
+  }
+  async function checkPlugin(p) {
+    if (plgBusy.has(p.id)) return;
+    plgBusy.add(p.id); plgNotes.delete(p.id); paintPlugins();
+    const why = await pluginCall(pluginUrl(p.id, "/check"));
+    plgBusy.delete(p.id);
+    if (why === null) return;
+    if (why) plgNotes.set(p.id, why);
+    await reloadPlugins("plg-check-" + p.id);
+    if (!why) toast("Checked");
+  }
+  async function removePlugin(p) {
+    const done = await dialog({title: `Remove ${p.name || p.repo}?`, text: "It is taken off your account's plugin list and gets no more updates from here.",
+      submit: "Remove", danger: true,
+      onSubmit: async (v, setError) => {
+        const r = await dialogPost(pluginUrl(p.id), {}, "DELETE");
+        if (r.ok || r.status === 404) return true;
+        setError(await pluginError(r)); return false;
+      }});
+    if (!done) return;
+    plgNotes.delete(p.id);
+    await reloadPlugins("plugin-repo");
+    toast("Plugin removed");
+  }
+
+  async function renderPlugins() {
+    const head = header("Plugins", "GitHub plugins for OrcaSlicer, synced to your account.");
+    if (!me.plugins_enabled) return shell("plugins", head + `<div class="card empty">Plugins are turned off on this server.</div>`);
+    shell("plugins", head + `<div class="card sect addcard"><div class="label">ADD A PLUGIN</div>
+        <form class="form" id="plugin-add" novalidate><input id="plugin-repo" placeholder="https://github.com/owner/repo" aria-label="GitHub repository"
+          autocomplete="off" autocapitalize="off" spellcheck="false"><button class="btn primary" type="submit">Add</button></form>
+        <div class="msg bad" id="plugin-msg" role="alert"></div></div>
+      <div id="plg-list"></div>`);
+    document.getElementById("plugin-add").onsubmit = e => { e.preventDefault(); addPlugin(document.getElementById("plugin-repo").value.trim()); };
+    paintAdding();
+    plgNotes.clear();
+    paintPlugins();
+    await reloadPlugins();
+  }
+
   async function route() {
     openDialog?.close(null, false);
     clearInterval(admTick);
@@ -970,8 +1167,7 @@
     if (seg === "settings" || seg === "account") return renderSettings();
     if (seg === "bundles") return tabsPage("bundles", "Bundles", "Share, discover and subscribe to preset bundles.",
       ["Shared", "Subscribed", "Explore"], "No bundles here", "LocalOrcaCloud doesn't host shared bundles. Import bundles in OrcaSlicer with File → Import.");
-    if (seg === "plugins") return tabsPage("plugins", "Plugins", "Share, discover and subscribe to plugins.",
-      ["Shared", "Subscribed", "Plugin Hub"], "No plugins here", "LocalOrcaCloud doesn't host a plugin hub. Plugins installed in OrcaSlicer keep working.");
+    if (seg === "plugins") return renderPlugins();
     if (seg === "printers") return tabsPage("printers", "Printers", "Printers linked to your account.",
       ["My printers"], "No cloud printers", "Connect printers in OrcaSlicer's Device tab; they work without the cloud.");
     history.replaceState(null, "", "/app/profiles"); renderProfiles();
