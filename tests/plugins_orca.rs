@@ -897,3 +897,30 @@ async fn old_version_lookups_are_limited_per_request() {
     let (_, v) = download_items(&e, &e.mallard, &[(id.as_str(), "0.2.79")]).await;
     assert_eq!(v["data"].as_array().unwrap().len(), 1, "{v}");
 }
+
+#[tokio::test]
+async fn version_with_leading_v() {
+    let e = Env::new().await;
+    e.fake.add_source_repo(
+        SPOOLMAN.0,
+        SPOOLMAN.1,
+        &SPOOLMAN_PYPROJECT.replace("1.0.0", "v1.0.0"),
+        spoolman_files("one"),
+    );
+    e.add("teal", SPOOLMAN).await;
+    let id = id_of(SPOOLMAN);
+    let (_, v) = e.get("/api/v1/plugins/subscriptions", &e.teal).await;
+    assert_eq!(v["data"][0]["version"], "1.0.0");
+    for version in [None, Some("1.0.0"), Some("v1.0.0")] {
+        let link = e.link(&e.teal, &id, version).await;
+        let (s, h, body) = e.fetch(&link).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(
+            h["content-disposition"]
+                .to_str()
+                .unwrap()
+                .contains(SPOOLMAN_WHEEL)
+        );
+        assert_eq!(body, e.cached_wheel("1.0.0"));
+    }
+}

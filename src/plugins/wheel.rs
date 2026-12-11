@@ -1,6 +1,7 @@
 //! Builds a pure-Python wheel (PEP 427) from a GitHub source tarball, for
 //! plugin repositories that publish no release assets.
 
+use super::version::strip_v;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
@@ -33,6 +34,10 @@ pub enum WheelError {
         "pyproject.toml asks setuptools to find packages automatically, which is not supported; list them in [tool.setuptools] packages"
     )]
     UnsupportedLayout,
+    #[error("the plugin has a file name that cannot be packaged")]
+    BadFileName,
+    #[error("the package {0:?} listed in pyproject.toml was not found in the repository")]
+    MissingPackage(String),
 }
 
 /// The parts of `pyproject.toml` the wheel needs.
@@ -99,9 +104,9 @@ pub fn parse_pyproject(text: &str) -> Result<Project, WheelError> {
         .get("version")
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
-        .ok_or(WheelError::DynamicVersion)?
-        .trim()
-        .to_string();
+        .ok_or(WheelError::DynamicVersion)?;
+    // Versions are compared and asked for without the `v`, as release tags are.
+    let version = strip_v(version.trim()).to_string();
     if version.len() > 64
         || !version
             .chars()
@@ -300,38 +305,60 @@ pub fn build_wheel(project: &Project, tarball_gz: &[u8]) -> Result<BuiltWheel, W
 
     // Per name: a package directory counts only with an `__init__.py`; a
     // single-file module counts as is. The archive root wins over `src/`.
-    let top_of = |p: &str| -> String {
-        let first = p.split('/').next().unwrap_or(p);
-        first.strip_suffix(".py").unwrap_or(first).to_string()
-    };
-    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut tops: Vec<String> = Vec::new();
+    let mut tops: BTreeMap<&str, bool> = BTreeMap::new();
     for n in &names {
         let init = format!("{n}/__init__.py");
         let module = format!("{n}.py");
-        let Some(in_src) = [false, true].into_iter().find(|s| {
+        if let Some(in_src) = [false, true].into_iter().find(|s| {
             found.contains_key(&(*s, init.clone())) || found.contains_key(&(*s, module.clone()))
-        }) else {
-            continue;
-        };
-        for ((s, path), data) in &found {
-            if *s == in_src && top_of(path) == *n {
-                files.insert(path.clone(), data.clone());
-            }
+        }) {
+            tops.insert(n, in_src);
         }
-        tops.push(n.clone());
     }
+    // Every listed package must be there, a nested one with at least a file:
+    // a wheel without it would only fail on the PC.
+    let is_there = |package: &str| {
+        let top = package.split('.').next().unwrap_or("");
+        let Some(&in_src) = tops.get(top) else {
+            return false;
+        };
+        let dir = format!("{}/", package.replace('.', "/"));
+        top == package
+            || found
+                .keys()
+                .any(|(s, path)| *s == in_src && path.starts_with(&dir))
+    };
+    if let Some(missing) = project.packages.iter().flatten().find(|p| !is_there(p)) {
+        return Err(WheelError::MissingPackage(
+            missing.chars().take(100).collect(),
+        ));
+    }
+    let mut files: BTreeMap<String, Vec<u8>> = found
+        .into_iter()
+        .filter(|((in_src, path), _)| {
+            let first = path.split('/').next().unwrap_or(path);
+            tops.get(first.strip_suffix(".py").unwrap_or(first)) == Some(in_src)
+        })
+        .map(|((_, path), data)| (path, data))
+        .collect();
     if files.is_empty() {
         return Err(WheelError::NoPackage);
+    }
+    // RECORD is comma-separated with one file per line.
+    if files
+        .keys()
+        .any(|p| p.contains([',', '"']) || p.chars().any(char::is_control))
+    {
+        return Err(WheelError::BadFileName);
     }
     if files.keys().any(|p| is_compiled(p)) {
         return Err(WheelError::NeedsCompiling);
     }
     let normalized = normalize_dist_name(&project.name);
-    let import_name = if tops.contains(&normalized) {
+    let import_name = if tops.contains_key(normalized.as_str()) {
         normalized.clone()
     } else {
-        tops[0].clone()
+        tops.keys().next().map_or("", |n| *n).to_string()
     };
 
     let dist_info = format!("{normalized}-{}.dist-info", project.version);
@@ -724,5 +751,78 @@ packages = ["orcaslicer_plugin_spoolman"]
         let p = project("my-plugin");
         let tgz = tarball(&[("t/my_plugin/README.md", Item::File(b"docs"))]);
         assert_eq!(build_wheel(&p, &tgz).err(), Some(WheelError::NoPackage));
+    }
+
+    #[test]
+    fn leading_v_is_not_part_of_the_version() {
+        let version = |v: &str| {
+            parse_pyproject(&format!("[project]\nname = \"x\"\nversion = \"{v}\"\n"))
+                .map(|p| p.version)
+        };
+        assert_eq!(version("v1.0.0").as_deref(), Ok("1.0.0"));
+        assert_eq!(version(" V2.1 ").as_deref(), Ok("2.1"));
+        assert_eq!(version("1.0.0").as_deref(), Ok("1.0.0"));
+    }
+
+    #[test]
+    fn refuses_unsafe_file_names() {
+        let p = project("my-plugin");
+        for bad in [
+            "a,b.py",
+            "a\"b.py",
+            "a\nb.py",
+            "a\rb.py",
+            "a\u{7f}b.py",
+            "a,b/c.py",
+        ] {
+            let path = format!("t/my_plugin/{bad}");
+            let tgz = tarball(&[
+                ("t/my_plugin/__init__.py", Item::File(b"a")),
+                (&path, Item::File(b"x")),
+            ]);
+            assert_eq!(
+                build_wheel(&p, &tgz)
+                    .err()
+                    .map(|e| e.to_string())
+                    .as_deref(),
+                Some("the plugin has a file name that cannot be packaged"),
+                "{bad:?}"
+            );
+        }
+        // Files that are not packaged may be named anything.
+        let tgz = tarball(&[
+            ("t/my_plugin/__init__.py", Item::File(b"a")),
+            ("t/docs/a,b.md", Item::File(b"x")),
+        ]);
+        assert!(build_wheel(&p, &tgz).is_ok());
+    }
+
+    #[test]
+    fn refuses_when_a_listed_package_is_missing() {
+        let mut p = project("my-plugin");
+        let files = [
+            ("t/my_plugin/__init__.py", Item::File(b"a")),
+            ("t/src/helpers/__init__.py", Item::File(b"b")),
+            ("t/src/helpers/deep/m.py", Item::File(b"c")),
+        ];
+        let tgz = tarball(&files);
+        let build = |packages: &[&str]| {
+            p.packages = Some(packages.iter().map(|s| s.to_string()).collect());
+            build_wheel(&p, &tgz).map(|w| zip_names(&w.bytes).len())
+        };
+        let mut build = build;
+        assert_eq!(build(&["my_plugin", "helpers", "helpers.deep"]), Ok(6));
+        for (packages, missing) in [
+            (vec!["my_plugin", "extra"], "extra"),
+            (vec!["my_plugin", "my_plugin.gone"], "my_plugin.gone"),
+            (vec!["nowhere"], "nowhere"),
+        ] {
+            assert_eq!(
+                build(&packages).err().map(|e| e.to_string()),
+                Some(format!(
+                    "the package {missing:?} listed in pyproject.toml was not found in the repository"
+                ))
+            );
+        }
     }
 }
