@@ -235,6 +235,21 @@ async fn debug_mode_from_switching_on_to_restart() {
         assert!(!log.contains(hidden), "{hidden:?} was printed:\n{log}");
     }
 
+    // The container's health check opens the port and hangs up, every 30
+    // seconds: not a word about that.
+    let ok = command(dir.path(), s.port, s.ca_port)
+        .arg("healthcheck")
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let log = s.text();
+    assert!(!log.contains("tls handshake eof"), "{log}");
+    assert!(
+        log.contains("TLS handshake failed: received fatal alert"),
+        "{log}"
+    );
+
     // Off again, then what a restart does.
     assert!(s.debug(&["off"]).0);
     s.expect("DEBUG MODE IS OFF").await;

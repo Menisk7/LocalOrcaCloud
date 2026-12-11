@@ -60,6 +60,7 @@ where
             match (&result, addr) {
                 (Ok(_), Some(addr)) => reporter.handshake_done(addr.ip(), name),
                 (Ok(_), None) => {}
+                (Err(e), Some(addr)) if debug::is_health_check(addr.ip(), e) => {}
                 (Err(e), addr) => {
                     let peer = addr.map(|a| a.to_string()).unwrap_or_default();
                     warn!(peer = %peer, "TLS handshake failed: {e}");

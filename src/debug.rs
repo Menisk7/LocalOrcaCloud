@@ -376,7 +376,8 @@ impl Reporter {
                 | Alert::DecryptError
                 | Alert::AccessDenied,
             )) => {
-                let (what, fix) = self.refused_certificate(ip, name);
+                let unknown_ca = matches!(tls, Some(TlsError::AlertReceived(Alert::UnknownCA)));
+                let (what, fix) = self.refused_certificate(ip, name, unknown_ca);
                 problem(&what, &fix);
             }
             Some(TlsError::AlertReceived(Alert::CertificateExpired)) => {
@@ -400,8 +401,7 @@ impl Reporter {
                 "The server needs TLS 1.2 or newer: update the program or the system on the PC.",
             ),
             Some(other) => problem(&format!("the secure connection failed: {other}"), ""),
-            // The container's own health check only opens the port.
-            None if ip.is_loopback() => {}
+            None if is_health_check(ip, e) => {}
             None => self.step(
                 &who,
                 if e.kind() == ErrorKind::TimedOut {
@@ -418,7 +418,14 @@ impl Reporter {
 
     /// Why a PC refused the certificate, as far as the server can tell, and
     /// what to do about it.
-    fn refused_certificate(&self, ip: IpAddr, name: Option<&str>) -> (String, String) {
+    /// `unknown_ca`: the PC said it is the CA it does not know, not just that
+    /// something about the certificate is wrong.
+    fn refused_certificate(
+        &self,
+        ip: IpAddr,
+        name: Option<&str>,
+        unknown_ca: bool,
+    ) -> (String, String) {
         if let Some(wrong) = self.wrong_name(name) {
             return wrong;
         }
@@ -463,15 +470,32 @@ impl Reporter {
                  there, or the PC still has the one from before the server made a new CA (the \
                  server cannot tell which)"
                     .into(),
-                format!(
-                    "Install ca.crt on the PC again (step 2 of the README) and restart \
-                     OrcaSlicer.{right_one} If the PC already has exactly that one, the address \
-                     it uses may be missing from LOC_HOSTNAMES ({}).",
-                    names.join(", ")
-                ),
+                {
+                    let address = if unknown_ca {
+                        String::new()
+                    } else {
+                        format!(
+                            " If the PC already has exactly that one, the address it uses may be \
+                             missing from LOC_HOSTNAMES ({}).",
+                            names.join(", ")
+                        )
+                    };
+                    format!(
+                        "Install ca.crt on the PC again (step 2 of the README) and restart \
+                         OrcaSlicer. macOS needs it in the keychain and in /etc/ssl/cert.pem (a \
+                         macOS update can undo the second), Linux with Flathub in the file \
+                         SSL_CERT_FILE names (step 3).{right_one}{address}"
+                    )
+                },
             ),
         }
     }
+}
+
+/// Whether a failed handshake was only the container's own health check,
+/// which opens the port from inside the container and hangs up.
+pub fn is_health_check(ip: IpAddr, e: &std::io::Error) -> bool {
+    ip.is_loopback() && e.kind() == ErrorKind::UnexpectedEof
 }
 
 /// Follows the level an admin set with `localorcacloud debug`.
@@ -775,6 +799,13 @@ mod tests {
                 "{never}"
             );
             assert!(never.contains("Fix: Install ca.crt"), "{never}");
+            // macOS and Flathub need it in a second place, whether or not the
+            // sign-in window was opened.
+            assert!(never.contains("/etc/ssl/cert.pem"), "{never}");
+            assert!(never.contains("SSL_CERT_FILE"), "{never}");
+            // `UnknownCA` is about the CA alone, never about the address.
+            let address = never.contains("LOC_HOSTNAMES");
+            assert_eq!(address, a != Alert::UnknownCA, "{never}");
         }
 
         r.got_through(PC, "/orcaslicer-login");
