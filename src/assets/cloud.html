@@ -198,6 +198,14 @@
   .plg .hint { margin-top: 4px; color: var(--muted); font-size: 13px; }
   .plg .msg { margin-top: 8px; }
   .plg .acts { display: flex; gap: 8px; flex: none; }
+  .vpick { display: flex; align-items: center; gap: 8px; margin: 10px 0 8px; font-size: 13.5px; }
+  .vlist { max-height: 260px; overflow-y: auto; border: 1px solid var(--line); border-radius: 10px; margin-bottom: 6px; }
+  .vlist label { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--line); cursor: pointer; font-size: 14px; }
+  .vlist label:last-child { border-bottom: 0; }
+  .vlist label:hover { background: var(--accent-soft); }
+  .vlist .when { margin-left: auto; color: var(--muted); font-size: 12px; }
+  .vlist .empty { padding: 10px 12px; color: var(--muted); font-size: 13px; }
+  .pill.pre { color: var(--upd-text); background: var(--upd); }
   @media (max-width: 900px) {
     .plg { flex-wrap: wrap; } .plg .tx { flex-basis: calc(100% - 54px); } .plg .acts { margin-left: 54px; }
     .split, .grid2 { grid-template-columns: 1fr; } .content { padding: 24px 18px; }
@@ -1053,14 +1061,15 @@
     const kind = {release: "Release", source: "Built from source"}[p.kind], busy = plgBusy.has(p.id);
     const name = p.name || p.repo, note = plgNotes.get(p.id), error = sentence(p.error);
     return `<div class="card plg" data-id="${esc(p.id)}"><div class="tile">${icon("plugins")}</div>
-      <div class="tx"><div class="nm"><b>${esc(name)}</b>${kind ? `<span class="pill">${kind}</span>` : ""}${p.update_available ? `<span class="upd-tag">Update available</span>` : ""}</div>
+      <div class="tx"><div class="nm"><b>${esc(name)}</b>${kind ? `<span class="pill">${kind}</span>` : ""}${p.prereleases ? `<span class="pill pre">Pre-releases</span>` : ""}${p.update_available ? `<span class="upd-tag">Update available</span>` : ""}</div>
         <a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.owner)}/${esc(p.repo)}</a>
         ${p.description ? `<div class="desc">${esc(p.description)}</div>` : ""}
-        <div class="facts">${p.latest_version ? `<span>Latest ${esc(p.latest_version)}</span>` : ""}${p.installed_version ? `<span>Installed ${esc(p.installed_version)}</span>` : ""}
+        <div class="facts">${p.chosen_version ? `<span>Version ${esc(p.chosen_version)} (picked)</span>${p.newest_version ? `<span>Newest ${esc(p.newest_version)}</span>` : ""}`
+            : p.latest_version ? `<span>Latest ${esc(p.latest_version)}</span>` : ""}${p.installed_version ? `<span>Installed ${esc(p.installed_version)}</span>` : ""}
           ${p.checked_at ? `<span title="${esc(fmt(p.checked_at))}">Checked ${ago(p.checked_at)}</span>` : ""}</div>
         ${p.installed_version ? "" : `<div class="hint">Not installed yet: in OrcaSlicer open the Plugins window, press Refresh and turn it on.</div>`}
         ${error ? `<div class="msg bad">${esc(error)}</div>` : ""}${note && note !== error ? `<div class="msg bad" role="alert">${esc(note)}</div>` : ""}</div>
-      <div class="acts"><button class="btn" id="plg-check-${esc(p.id)}" data-check aria-label="Check ${esc(name)} now" ${busy ? "disabled" : ""}>${busy ? "Checking…" : "Check now"}</button>
+      <div class="acts">${p.has_versions ? `<button class="btn" id="plg-ver-${esc(p.id)}" data-version aria-label="Choose the version of ${esc(name)}">Version</button>` : ""}<button class="btn" id="plg-check-${esc(p.id)}" data-check aria-label="Check ${esc(name)} now" ${busy ? "disabled" : ""}>${busy ? "Checking…" : "Check now"}</button>
         <button class="btn danger" data-remove aria-label="Remove ${esc(name)}">Remove</button></div></div>`;
   }
   function paintPlugins() {
@@ -1073,6 +1082,8 @@
     box.querySelectorAll(".plg").forEach(el => {
       const p = plg.find(x => x.id === el.dataset.id);
       el.querySelector("[data-check]").onclick = () => checkPlugin(p);
+      const ver = el.querySelector("[data-version]");
+      if (ver) ver.onclick = () => changeVersion(p);
       el.querySelector("[data-remove]").onclick = () => removePlugin(p);
     });
   }
@@ -1101,14 +1112,83 @@
       store.set("loc_plugin_warned", "1");
     }
     plgAdding = true; paintAdding();
-    const why = await pluginCall("/web/api/plugins", {repo});
-    plgAdding = false; paintAdding();
-    if (why === null) return;
     const input = document.getElementById("plugin-repo");
-    if (why) { addMessage(why); if (input) input.value = repo; return refocus("plugin-repo"); }
+    const failed = why => { addMessage(why); if (input) input.value = repo; refocus("plugin-repo"); };
+    // The versions first; a repository without releases to choose from is added right away.
+    let list = null;
+    try {
+      const r = await api("/web/api/plugins/versions?repo=" + encodeURIComponent(repo));
+      if (r.status === 401) { plgAdding = false; paintAdding(); return toHandoff(); }
+      if (!r.ok) { plgAdding = false; paintAdding(); return failed(await pluginError(r)); }
+      list = await r.json();
+    } catch (e) { plgAdding = false; paintAdding(); return failed(GENERIC); }
+    let added = null;
+    if (list.kind === "release" && list.versions.length) {
+      plgAdding = false; paintAdding();
+      added = await versionDialog(list, {title: "Add " + repo, submit: "Add plugin", prereleases: !list.newest,
+        onPick: async (version, prereleases, setError) => {
+          const r = await dialogPost("/web/api/plugins", {repo, version, prereleases});
+          if (r.ok) return await r.json();
+          setError(await pluginError(r)); return false;
+        }});
+      if (!added) return refocus("plugin-repo");
+    } else {
+      const r = await dialogPost("/web/api/plugins", {repo}).catch(e => e);
+      plgAdding = false; paintAdding();
+      if (r === SESSION_ENDED) return;
+      if (!(r instanceof Response)) return failed(GENERIC);
+      if (!r.ok) return failed(await pluginError(r));
+      added = await r.json().catch(() => ({}));
+    }
     if (input) input.value = "";
     await reloadPlugins("plugin-repo");
-    toast("Plugin added");
+    toast(added && added.note ? "Plugin added. " + sentence(added.note) : "Plugin added");
+  }
+
+  // The version window: which version the account's PCs get, and whether pre-releases count.
+  // `list` is {versions: [{version, prerelease, published_s}], newest, newest_any}.
+  function versionDialog(list, {title, submit, prereleases, chosen = null, onPick}) {
+    const day = s => s ? new Date(s * 1000).toLocaleDateString() : "";
+    const rows = pre => {
+      const vs = list.versions.filter(v => pre || !v.prerelease);
+      const newest = vs.length ? vs[0].version : null;
+      if (!vs.length) return `<div class="empty">This plugin only publishes pre-releases. Tick "Include pre-releases" to see them.</div>`;
+      return `<label><input type="radio" name="vpick" value="" ${chosen ? "" : "checked"}>
+          <span><b>Newest</b> (${esc(newest)}), and every update after it</span></label>` +
+        vs.map(v => `<label><input type="radio" name="vpick" value="${esc(v.version)}" ${chosen === v.version ? "checked" : ""}>
+          <span>${esc(v.version)}</span>${v.prerelease ? `<span class="pill pre">Pre-release</span>` : ""}<span class="when">${esc(day(v.published_s))}</span></label>`).join("");
+    };
+    const shown = dialog({title, submit,
+      text: "Pick the version your PCs get. A picked version stays until the plugin's author publishes a newer one; then it follows the newest again.",
+      html: `<label class="vpick"><input type="checkbox" id="vd-pre" ${prereleases ? "checked" : ""}> Include pre-releases (test versions, may be unfinished)</label>
+        <div class="vlist" id="vd-list" role="radiogroup" aria-label="Versions">${rows(prereleases)}</div>`,
+      onSubmit: async (values, setError) => {
+        const pre = document.getElementById("vd-pre").checked;
+        const pick = document.querySelector("#vd-list input[name=vpick]:checked");
+        if (!pick) { setError("Tick \"Include pre-releases\" to pick one of its versions."); return false; }
+        return onPick(pick.value || null, pre, setError);
+      }});
+    const box = document.getElementById("vd-pre");
+    if (box) box.onchange = () => { chosen = null; document.getElementById("vd-list").innerHTML = rows(box.checked); };
+    return shown;
+  }
+
+  async function changeVersion(p) {
+    const r = await api(pluginUrl(p.id, "/version")).catch(() => null);
+    if (r && r.status === 401) return toHandoff();
+    if (!r || !r.ok) { plgNotes.set(p.id, r ? await pluginError(r) : GENERIC); return paintPlugins(); }
+    const list = await r.json();
+    const done = await versionDialog(list, {title: "Version of " + (p.name || p.repo), submit: "Save",
+      prereleases: list.prereleases, chosen: list.chosen_version,
+      onPick: async (version, prereleases, setError) => {
+        const res = await dialogPost(pluginUrl(p.id, "/version"), {version, prereleases});
+        if (res.ok) return true;
+        setError(await pluginError(res)); return false;
+      }});
+    if (!done) return;
+    plgNotes.delete(p.id);
+    await reloadPlugins("plg-ver-" + p.id);
+    toast("Version saved");
   }
   async function checkPlugin(p) {
     if (plgBusy.has(p.id)) return;
