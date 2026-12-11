@@ -15,6 +15,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
+use std::path::Path;
+use tokio::sync::OwnedSemaphorePermit;
 
 /// Keeps these MACs apart from anything else signed with the same secret.
 const DOMAIN: &[u8] = b"localorcacloud plugin-file link\n";
@@ -68,35 +70,40 @@ pub async fn wheel_bytes(
     b: &Built,
 ) -> Option<Vec<u8>> {
     let path = check::wheel_path(p, &s.id, b);
-    let read = {
-        let path = path.clone();
-        tokio::task::spawn_blocking(move || std::fs::read(path))
-            .await
-            .ok()?
-    };
-    match read {
-        Ok(bytes) => return Some(bytes),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            tracing::warn!("could not read {}: {e}", path.display());
-            return None;
-        }
+    if let Some(bytes) = read_if_there(&path).await? {
+        return Some(bytes);
     }
-    match rebuild(p, db, now_ms, s, b).await {
-        Ok(()) => {}
-        Err(e) => {
-            tracing::warn!(
-                "could not rebuild version {} of plugin {}: {e}",
-                b.version,
-                s.id
-            );
-            return None;
-        }
+    let turn = p.build_permit().await;
+    // Another request may have built it while this one waited.
+    if let Some(bytes) = read_if_there(&path).await? {
+        return Some(bytes);
     }
-    tokio::task::spawn_blocking(move || std::fs::read(path))
+    if let Err(e) = rebuild(p, db, now_ms, turn, s, b).await {
+        tracing::warn!(
+            "could not rebuild version {} of plugin {}: {e}",
+            b.version,
+            s.id
+        );
+        return None;
+    }
+    read_if_there(&path).await?
+}
+
+/// The file at `path`: `Some(None)` when there is none, `None` (logged) when
+/// it cannot be read.
+async fn read_if_there(path: &Path) -> Option<Option<Vec<u8>>> {
+    let file = path.to_path_buf();
+    match tokio::task::spawn_blocking(move || std::fs::read(file))
         .await
         .ok()?
-        .ok()
+    {
+        Ok(bytes) => Some(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(e) => {
+            tracing::warn!("could not read {}: {e}", path.display());
+            None
+        }
+    }
 }
 
 /// Builds wheel `b` again from commit `b.sha` into its cache file.
@@ -104,6 +111,7 @@ async fn rebuild(
     p: &Plugins,
     db: &Db,
     now_ms: i64,
+    turn: OwnedSemaphorePermit,
     s: &Source,
     b: &Built,
 ) -> Result<(), CheckError> {
@@ -116,7 +124,7 @@ async fn rebuild(
         .ok_or_else(|| CheckError::Unusable("pyproject.toml is gone from that commit".into()))?;
     let project = wheel::parse_pyproject(&text)
         .map_err(|e: WheelError| CheckError::Unusable(e.to_string()))?;
-    let (built, _, path) = check::build(p, db, now_ms, &s.id, &r, &b.sha, project).await?;
+    let (built, _, path) = check::build(p, db, now_ms, turn, &s.id, &r, &b.sha, project).await?;
     if built.cache_name() != b.cache_name() {
         // A different version at that commit: not the file asked for.
         let _ = std::fs::remove_file(path);

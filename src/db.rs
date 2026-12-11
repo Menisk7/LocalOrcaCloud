@@ -160,7 +160,8 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     // `built` lists `[{version, sha, file}]`, newest first. `import_name` is
     // the Python import name of a plugin built from source. The remaining
     // columns are filled in by the checker. `plugin_http_cache` keeps GitHub
-    // answers with their ETag so unchanged ones cost no rate limit.
+    // answers with their ETag, so unchanged ones are not sent again; with
+    // LOC_GITHUB_TOKEN they also do not count against GitHub's request limit.
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS plugin_sources(
            id TEXT PRIMARY KEY,

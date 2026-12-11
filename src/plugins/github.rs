@@ -2,9 +2,11 @@
 //!
 //! Answers other than source downloads are kept with their ETag in
 //! `plugin_http_cache`; asking again sends `If-None-Match`, and GitHub's `304`
-//! (which costs no request limit) returns the stored answer. Once GitHub says
-//! its request limit is used up, no request goes out until the reset time it
-//! named.
+//! returns the stored answer. A `304` is free only for requests that carry a
+//! token (`LOC_GITHUB_TOKEN`); without one it counts against the request limit
+//! like any other answer, and only saves the transfer. Once GitHub says its
+//! request limit is used up, no request goes out until the reset time it
+//! named. How many requests are left is noted from every answer.
 //!
 //! Every function takes `(p, db, now_ms, …)`, also where one of them is not
 //! needed, so callers never have to think about which.
@@ -29,8 +31,9 @@ const API_VERSION: &str = "2022-11-28";
 const MAX_TARBALL: usize = 50 * 1024 * 1024;
 const TARBALL_TOO_LARGE: &str = "the source download is larger than 50 MB";
 /// Largest other answer accepted (JSON, a file's text).
-const MAX_ANSWER: usize = 10 * 1024 * 1024;
-const ANSWER_TOO_LARGE: &str = "GitHub's answer is larger than 10 MB";
+const ANSWER: (usize, &str) = (10 * 1024 * 1024, "GitHub's answer is larger than 10 MB");
+/// Largest file read from a repository.
+const MAX_FILE: usize = 1024 * 1024;
 
 /// Why a GitHub call failed. The text is shown in the pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +77,8 @@ pub struct RepoInfo {
     pub description: Option<String>,
     pub owner_login: String,
     pub default_branch: String,
+    /// Only seen with a token that may see it.
+    pub private: bool,
 }
 
 /// A published release (never a draft or a pre-release).
@@ -93,6 +98,8 @@ struct RepoJson {
     description: Option<String>,
     owner: OwnerJson,
     default_branch: String,
+    #[serde(default)]
+    private: bool,
 }
 
 #[derive(Deserialize)]
@@ -159,7 +166,7 @@ pub async fn repo_info(
     r: &RepoRef,
 ) -> Result<RepoInfo, GhError> {
     let url = api_url(p, &["repos", &r.owner, &r.repo], None)?;
-    let body = get_cached(p, db, now_ms, url, ACCEPT_JSON)
+    let body = get_cached(p, db, now_ms, url, ACCEPT_JSON, ANSWER)
         .await?
         .ok_or(GhError::NotFound)?;
     let j: RepoJson = parse_json(&body)?;
@@ -168,6 +175,7 @@ pub async fn repo_info(
         description: j.description,
         owner_login: j.owner.login,
         default_branch: j.default_branch,
+        private: j.private,
     })
 }
 
@@ -184,7 +192,7 @@ pub async fn releases(
         &["repos", &r.owner, &r.repo, "releases"],
         Some(("per_page", "10")),
     )?;
-    let body = get_cached(p, db, now_ms, url, ACCEPT_JSON)
+    let body = get_cached(p, db, now_ms, url, ACCEPT_JSON, ANSWER)
         .await?
         .ok_or(GhError::NotFound)?;
     let list: Vec<ReleaseJson> = parse_json(&body)?;
@@ -213,7 +221,7 @@ pub async fn release_by_tag(
         &["repos", &r.owner, &r.repo, "releases", "tags", tag],
         None,
     )?;
-    let Some(body) = get_cached(p, db, now_ms, url, ACCEPT_JSON).await? else {
+    let Some(body) = get_cached(p, db, now_ms, url, ACCEPT_JSON, ANSWER).await? else {
         return Ok(None);
     };
     let rel: ReleaseJson = parse_json(&body)?;
@@ -231,7 +239,7 @@ pub async fn head_sha(
     let mut segments = vec!["repos", &r.owner, &r.repo, "commits"];
     segments.extend(branch.split('/'));
     let url = api_url(p, &segments, None)?;
-    let body = get_cached(p, db, now_ms, url, ACCEPT_SHA)
+    let body = get_cached(p, db, now_ms, url, ACCEPT_SHA, ANSWER)
         .await?
         .ok_or(GhError::NotFound)?;
     let sha = std::str::from_utf8(&body).unwrap_or("").trim();
@@ -242,7 +250,7 @@ pub async fn head_sha(
 }
 
 /// The text of the file at `path` in commit `sha`; `None` when it does not
-/// exist there.
+/// exist there. Refused past 1 MB.
 pub async fn file_at(
     p: &Plugins,
     db: &Db,
@@ -254,7 +262,9 @@ pub async fn file_at(
     let mut segments = vec!["repos", &r.owner, &r.repo, "contents"];
     segments.extend(path.split('/').filter(|s| !s.is_empty()));
     let url = api_url(p, &segments, Some(("ref", sha)))?;
-    let Some(body) = get_cached(p, db, now_ms, url, ACCEPT_RAW).await? else {
+    let too_large = format!("{path} is too large");
+    let max = (MAX_FILE, too_large.as_str());
+    let Some(body) = get_cached(p, db, now_ms, url, ACCEPT_RAW, max).await? else {
         return Ok(None);
     };
     String::from_utf8(body)
@@ -299,13 +309,15 @@ fn parse_json<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, GhError>
         .map_err(|_| GhError::Bad("GitHub sent an answer that could not be read".into()))
 }
 
-/// A GET through the ETag cache. `Ok(None)` on 404.
+/// A GET through the ETag cache, refusing an answer past `max` bytes with
+/// `too_large`. `Ok(None)` on 404.
 async fn get_cached(
     p: &Plugins,
     db: &Db,
     now_ms: i64,
     url: Url,
     accept: &str,
+    (max, too_large): (usize, &str),
 ) -> Result<Option<Vec<u8>>, GhError> {
     check_limit(p, now_ms)?;
     let now_s = now_ms.div_euclid(1000);
@@ -345,7 +357,7 @@ async fn get_cached(
                 .get(ETAG)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
-            let body = read_capped(resp, MAX_ANSWER, ANSWER_TOO_LARGE).await?;
+            let body = read_capped(resp, max, too_large).await?;
             if let Some(etag) = etag {
                 let stored = body.clone();
                 with_db(db, move |c| {
@@ -396,7 +408,7 @@ async fn with_db<T: Send + 'static>(
 }
 
 /// Refuses, without a request, while GitHub's request limit is used up.
-fn check_limit(p: &Plugins, now_ms: i64) -> Result<(), GhError> {
+pub fn check_limit(p: &Plugins, now_ms: i64) -> Result<(), GhError> {
     let until = p.rate_limited_until_s.load(Ordering::SeqCst);
     if now_ms.div_euclid(1000) < until {
         return Err(GhError::RateLimited { reset_s: until });
@@ -423,7 +435,22 @@ async fn send(
     if let Some(etag) = etag {
         req = req.header(IF_NONE_MATCH, etag);
     }
-    req.send().await.map_err(unreachable)
+    let resp = req.send().await.map_err(unreachable)?;
+    note_quota(p, now_ms.div_euclid(1000), resp.headers());
+    Ok(resp)
+}
+
+fn header_number(h: &HeaderMap, name: &str) -> Option<i64> {
+    h.get(name)?.to_str().ok()?.trim().parse().ok()
+}
+
+/// Notes how many requests GitHub says are left. The download host sends no
+/// such headers, which changes nothing.
+fn note_quota(p: &Plugins, now_s: i64, h: &HeaderMap) {
+    if let Some(remaining) = header_number(h, "x-ratelimit-remaining") {
+        let reset_s = header_number(h, "x-ratelimit-reset").unwrap_or(now_s + 60);
+        p.note_quota(remaining, reset_s);
+    }
 }
 
 /// What went wrong, for the log, without the address: the one a source
@@ -496,7 +523,7 @@ fn rate_limit_reset(status: StatusCode, h: &HeaderMap, now_s: i64) -> Option<i64
     if status != StatusCode::FORBIDDEN && status != StatusCode::TOO_MANY_REQUESTS {
         return None;
     }
-    let num = |name: &str| h.get(name)?.to_str().ok()?.trim().parse::<i64>().ok();
+    let num = |name: &str| header_number(h, name);
     if num("x-ratelimit-remaining") == Some(0) {
         return Some(
             num("x-ratelimit-reset")

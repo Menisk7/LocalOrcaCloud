@@ -9,12 +9,12 @@
 //! failed check keeps everything the last good one found and records why it
 //! failed.
 
-use super::Plugins;
 use super::github::{self, GhError};
 use super::repo::{self, RepoError, RepoRef};
 use super::store::{self, Built, ChangelogEntry, Kind, Source, Subscription};
 use super::version::strip_v;
 use super::wheel::{self, Project, WheelError};
+use super::{ADD_COST, OverBudget, Plugins};
 use crate::clock::Clock;
 use crate::db::{self, Db};
 use rusqlite::Connection;
@@ -22,13 +22,16 @@ use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tracing::warn;
+use tokio::sync::OwnedSemaphorePermit;
+use tracing::{debug, warn};
 
 /// Why a repository is refused when it has neither kind of plugin.
 pub const UNUSABLE: &str =
     "no release with a .whl or .py file, and no pyproject.toml with a version";
+/// Why a repository is refused that not everyone can see: its wheels would be
+/// handed to every account that adds it.
+const PRIVATE: &str = "only public repositories can be added";
 /// Most plugins one account can have.
 pub const MAX_PER_ACCOUNT: usize = 50;
 /// Built wheels kept per plugin, so a PC one version behind can still
@@ -36,6 +39,9 @@ pub const MAX_PER_ACCOUNT: usize = 50;
 const KEEP_BUILT: usize = 2;
 /// How often the background round looks for repositories that are due.
 const WAKE: Duration = Duration::from_secs(10 * 60);
+/// Longest wait before the round asks again about a plugin when GitHub could
+/// not be reached; the check interval when that is shorter.
+const RETRY_S: i64 = 3600;
 
 /// Why a check failed. The text is stored as the plugin's error and shown
 /// in the pane.
@@ -68,10 +74,12 @@ pub enum AddError {
     Unusable(String),
     #[error("{0}")]
     Github(GhError),
-    #[error("an account can have at most 50 plugins")]
+    #[error("an account can have at most {} plugins", MAX_PER_ACCOUNT)]
     TooMany,
     #[error("this plugin is already in your list")]
     Already,
+    #[error("{0}")]
+    OverBudget(#[from] OverBudget),
     #[error("the server could not store the plugin: {0}")]
     Internal(String),
 }
@@ -101,6 +109,8 @@ pub fn wheel_path(p: &Plugins, id: &str, b: &Built) -> PathBuf {
 /// What a good look at GitHub found.
 struct Found {
     source: Source,
+    /// The default branch's commit, when its files were looked at.
+    head: Option<String>,
     /// A wheel written for this check.
     new_file: Option<PathBuf>,
     /// Wheels no longer kept, to delete once the new state is stored.
@@ -124,6 +134,9 @@ async fn look(p: &Plugins, db: &Db, now_ms: i64, prev: &Source) -> Result<Found,
         repo: prev.repo.clone(),
     };
     let info = github::repo_info(p, db, now_ms, &r).await?;
+    if info.private {
+        return Err(CheckError::Unusable(PRIVATE.into()));
+    }
     let releases = github::releases(p, db, now_ms, &r).await?;
     let mut next = Source {
         name: Some(info.name),
@@ -131,8 +144,9 @@ async fn look(p: &Plugins, db: &Db, now_ms: i64, prev: &Source) -> Result<Found,
         author: Some(info.owner_login),
         ..prev.clone()
     };
-    let unchanged = |source| Found {
+    let unchanged = |source, head| Found {
         source,
+        head,
         new_file: None,
         dropped: Vec::new(),
     };
@@ -153,7 +167,7 @@ async fn look(p: &Plugins, db: &Db, now_ms: i64, prev: &Source) -> Result<Found,
                 created_s: rel.published_s,
             })
             .collect();
-        return Ok(unchanged(next));
+        return Ok(unchanged(next, None));
     }
 
     let sha = github::head_sha(p, db, now_ms, &r, &info.default_branch).await?;
@@ -174,11 +188,12 @@ async fn look(p: &Plugins, db: &Db, now_ms: i64, prev: &Source) -> Result<Found,
         let b = next.built.remove(i);
         next.latest_ref = Some(b.sha.clone());
         next.built.insert(0, b);
-        return Ok(unchanged(next));
+        return Ok(unchanged(next, Some(sha)));
     }
 
-    let (b, import_name, path) = build(p, db, now_ms, &prev.id, &r, &sha, project).await?;
-    next.latest_ref = Some(sha);
+    let turn = p.build_permit().await;
+    let (b, import_name, path) = build(p, db, now_ms, turn, &prev.id, &r, &sha, project).await?;
+    next.latest_ref = Some(sha.clone());
     next.import_name = Some(import_name);
     next.built.insert(0, b);
     let gone = next.built.split_off(KEEP_BUILT.min(next.built.len()));
@@ -194,6 +209,7 @@ async fn look(p: &Plugins, db: &Db, now_ms: i64, prev: &Source) -> Result<Found,
         .collect();
     Ok(Found {
         source: next,
+        head: Some(sha),
         new_file: Some(path),
         dropped,
     })
@@ -201,11 +217,13 @@ async fn look(p: &Plugins, db: &Db, now_ms: i64, prev: &Source) -> Result<Found,
 
 /// Downloads commit `sha` of `r`, builds its wheel and writes it to the
 /// cache of plugin `id`. Returns the entry for `built`, the import name and
-/// the file written.
+/// the file written. `turn` is given back once the wheel is written.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn build(
     p: &Plugins,
     db: &Db,
     now_ms: i64,
+    turn: OwnedSemaphorePermit,
     id: &str,
     r: &RepoRef,
     sha: &str,
@@ -215,6 +233,7 @@ pub(super) async fn build(
     let dir = p.cache_dir.join(id);
     let sha = sha.to_string();
     tokio::task::spawn_blocking(move || {
+        let _turn = turn;
         let w = wheel::build_wheel(&project, &tarball)
             .map_err(|e| CheckError::Unusable(e.to_string()))?;
         let b = Built {
@@ -280,8 +299,9 @@ fn remove_cache_dir(p: &Plugins, id: &str) {
 }
 
 /// Checks the watched repository `id` now and stores the result. On failure
-/// everything the last good check found is kept; the error and the time are
-/// recorded.
+/// everything the last good check found is kept and the error recorded. The
+/// time is recorded too, unless GitHub did not answer: such a check is made up
+/// for soon rather than after the whole interval.
 pub async fn check_source(p: &Plugins, db: &Db, now_ms: i64, id: &str) -> Result<(), CheckError> {
     let prev = store::source_in(&db::lock(db), id)?.ok_or(CheckError::UnknownSource)?;
     let now_s = now_ms.div_euclid(1000);
@@ -289,10 +309,25 @@ pub async fn check_source(p: &Plugins, db: &Db, now_ms: i64, id: &str) -> Result
         Ok(found) => store_found(p, db, now_s, found),
         Err(e) => Err(e),
     };
+    if let Err(CheckError::Github(GhError::Unreachable(_))) = &result {
+        let delay = RETRY_S.min(p.settings.check_interval_s);
+        p.retry_at(id, now_s + delay, now_s);
+    } else {
+        p.clear_retry(id);
+    }
     if let Err(e) = &result {
-        let conn = db::lock(db);
-        if let Err(db_err) = store::save_error_in(&conn, id, now_s, &e.to_string()) {
-            warn!("could not record the failed check of plugin {id}: {db_err}");
+        let checked_s = match e {
+            CheckError::Github(GhError::RateLimited { .. } | GhError::Unreachable(_)) => None,
+            _ => Some(now_s),
+        };
+        let saved = store::save_error_in(&db::lock(db), id, checked_s, &e.to_string());
+        match saved {
+            Ok(true) => {}
+            // Taken off every list while it was being checked.
+            Ok(false) => tidy(p, db, id, &prev.owner, &prev.repo, None),
+            Err(db_err) => {
+                warn!("could not record the failed check of plugin {id}: {db_err}")
+            }
         }
     }
     result
@@ -301,7 +336,20 @@ pub async fn check_source(p: &Plugins, db: &Db, now_ms: i64, id: &str) -> Result
 fn store_found(p: &Plugins, db: &Db, now_s: i64, mut found: Found) -> Result<(), CheckError> {
     found.source.checked_at = Some(now_s);
     found.source.error = None;
-    let saved = store::save_checked_in(&db::lock(db), &found.source);
+    let s = &found.source;
+    let saved = {
+        let conn = db::lock(db);
+        let saved = store::save_checked_in(&conn, s);
+        if let (Ok(true), Some(sha)) = (&saved, &found.head)
+            && let Err(e) = store::forget_old_files_in(&conn, &s.owner, &s.repo, sha)
+        {
+            warn!(
+                "could not delete old GitHub answers for {}/{}: {e}",
+                s.owner, s.repo
+            );
+        }
+        saved
+    };
     match saved {
         Ok(true) => {
             for path in &found.dropped {
@@ -311,10 +359,7 @@ fn store_found(p: &Plugins, db: &Db, now_s: i64, mut found: Found) -> Result<(),
         }
         // Taken off every list while it was being checked.
         Ok(false) => {
-            if let Some(path) = &found.new_file {
-                remove_quietly(path);
-                let _ = std::fs::remove_dir(p.cache_dir.join(&found.source.id));
-            }
+            tidy(p, db, &s.id, &s.owner, &s.repo, found.new_file.as_deref());
             Err(CheckError::UnknownSource)
         }
         Err(e) => {
@@ -351,7 +396,8 @@ fn subscribe_now(
 /// Adds the repository named by `input` (`owner/repo` or a github.com
 /// address) to the account's list. A repository another account already
 /// has is added without asking GitHub; a new one is checked first and
-/// refused, leaving nothing behind, when that check fails.
+/// refused, leaving nothing behind, when that check fails. Only the latter
+/// counts against the account's hourly share of GitHub requests.
 pub async fn add_repo(
     p: &Plugins,
     db: &Db,
@@ -370,6 +416,9 @@ pub async fn add_repo(
             other => other.is_some(),
         }
     };
+    // Nothing is asked of GitHub, or counted, while its limit is used up.
+    github::check_limit(p, now_ms).map_err(AddError::Github)?;
+    p.spend(user_id, ADD_COST, now_ms)?;
     if stored {
         return add_unreadable(p, db, now_ms, user_id, &id).await;
     }
@@ -377,7 +426,7 @@ pub async fn add_repo(
     let found = match look(p, db, now_ms, &Source::unchecked(&id, &r.owner, &r.repo)).await {
         Ok(found) => found,
         Err(e) => {
-            tidy_after_add(p, db, &id, &r, None);
+            tidy(p, db, &id, &r.owner, &r.repo, None);
             return Err(e.into());
         }
     };
@@ -395,7 +444,7 @@ pub async fn add_repo(
             Ok(sub)
         })()
     };
-    tidy_after_add(p, db, &id, &r, found.new_file.as_deref());
+    tidy(p, db, &id, &r.owner, &r.repo, found.new_file.as_deref());
     added
 }
 
@@ -429,10 +478,11 @@ async fn add_unreadable(
     })
 }
 
-/// After an add: deletes the wheel it wrote unless the stored plugin uses
-/// it, and when no plugin is stored for `id`, the stored GitHub answers
-/// and the empty cache directory as well.
-fn tidy_after_add(p: &Plugins, db: &Db, id: &str, r: &RepoRef, new_file: Option<&Path>) {
+/// After an add, or a check during which the plugin was removed: deletes the
+/// wheel it wrote unless the stored plugin uses it, and when no plugin is
+/// stored for `id`, the stored GitHub answers about `owner/repo` and the empty
+/// cache directory as well.
+fn tidy(p: &Plugins, db: &Db, id: &str, owner: &str, repo: &str, new_file: Option<&Path>) {
     let conn = db::lock(db);
     let row = store::source_in(&conn, id).ok().flatten();
     if let Some(path) = new_file {
@@ -444,11 +494,8 @@ fn tidy_after_add(p: &Plugins, db: &Db, id: &str, r: &RepoRef, new_file: Option<
         }
     }
     if row.is_none() {
-        if let Err(e) = store::forget_answers_in(&conn, &r.owner, &r.repo) {
-            warn!(
-                "could not delete stored GitHub answers for {}/{}: {e}",
-                r.owner, r.repo
-            );
+        if let Err(e) = store::forget_answers_in(&conn, owner, repo) {
+            warn!("could not delete stored GitHub answers for {owner}/{repo}: {e}");
         }
         let _ = std::fs::remove_dir(p.cache_dir.join(id));
     }
@@ -492,16 +539,24 @@ fn prune(p: &Plugins, db: &Db) -> usize {
 }
 
 /// One round: drops repositories nobody has, then checks the due ones one
-/// after another, stopping once GitHub's request limit is reached. Returns
-/// how many checks were made.
+/// after another, stopping once GitHub's request limit is reached or nearly
+/// so. Returns how many checks were made.
 pub async fn check_due(p: &Plugins, db: &Db, clock: &Clock) -> usize {
     prune(p, db);
     let ids = store::due_ids(db, clock().div_euclid(1000), p.settings.check_interval_s);
     let mut checked = 0;
     for id in ids {
         let now_ms = clock();
-        if p.rate_limited_until_s.load(Ordering::SeqCst) > now_ms.div_euclid(1000) {
+        let now_s = now_ms.div_euclid(1000);
+        if github::check_limit(p, now_ms).is_err() {
             break;
+        }
+        if let Some(until_s) = p.round_paused_until(now_s) {
+            debug!("plugin checks pause until {until_s}: few GitHub requests are left");
+            break;
+        }
+        if p.waits_for_retry(&id, now_s) {
+            continue;
         }
         match check_source(p, db, now_ms, &id).await {
             Ok(()) => checked += 1,
@@ -577,7 +632,7 @@ mod tests {
     /// A round that panics is logged and the next round still runs.
     #[tokio::test]
     async fn panicking_round_does_not_end_the_loop() {
-        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let rounds = Arc::new(AtomicUsize::new(0));
         let counted = rounds.clone();
         let task = tokio::spawn(run_rounds(Duration::from_millis(10), move || {

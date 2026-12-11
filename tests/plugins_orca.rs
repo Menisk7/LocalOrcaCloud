@@ -899,6 +899,32 @@ async fn old_version_lookups_are_limited_per_request() {
 }
 
 #[tokio::test]
+async fn old_version_lookups_are_limited_per_hour() {
+    let e = Env::new().await;
+    e.add("mallard", BAMBOO).await;
+    let id = id_of(BAMBOO);
+    let tags = format!("/repos/{}/{}/releases/tags/", BAMBOO.0, BAMBOO.1);
+    let old = async || {
+        e.download(&e.mallard, &id, Some("0.2.79"), "os=linux&arch=x86_64")
+            .await
+            .1
+    };
+
+    // 5 for the add, then 2 a lookup: seventeen fit in 40.
+    for _ in 0..17 {
+        assert_eq!(old().await["data"].as_array().unwrap().len(), 1);
+    }
+    assert_eq!(e.fake.hit_count(&tags), 17);
+    assert_eq!(old().await, not_found(&id, "requested version not found"));
+    assert_eq!(e.fake.hit_count(&tags), 17, "no call once over the limit");
+    // The latest version needs no call and keeps working.
+    e.link(&e.mallard, &id, None).await;
+
+    advance(&e.t, 3_600_000);
+    assert_eq!(old().await["data"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn version_with_leading_v() {
     let e = Env::new().await;
     e.fake.add_source_repo(
@@ -923,4 +949,24 @@ async fn version_with_leading_v() {
         );
         assert_eq!(body, e.cached_wheel("1.0.0"));
     }
+}
+
+/// Several PCs asking for a wheel that went missing: it is built once.
+#[tokio::test]
+async fn missing_wheel_is_rebuilt_once() {
+    let e = Env::new().await;
+    e.add("teal", SPOOLMAN).await;
+    let id = id_of(SPOOLMAN);
+    let s = store::source(&e.state.db, &id).unwrap();
+    std::fs::remove_file(check::wheel_path(e.p(), &id, &s.built[0])).unwrap();
+    let link = e.link(&e.teal, &id, None).await;
+    e.fake.slow_tarballs(std::time::Duration::from_millis(200));
+    let before = e.fake.hit_count("/codeload/");
+    let (a, b, c) = tokio::join!(e.fetch(&link), e.fetch(&link), e.fetch(&link));
+    for (s, _, body) in [a, b, c] {
+        assert_eq!(s, StatusCode::OK);
+        assert!(body.starts_with(b"PK"));
+    }
+    assert_eq!(e.fake.hit_count("/codeload/"), before + 1);
+    assert_eq!(e.fake.most_parallel_tarballs(), 1);
 }

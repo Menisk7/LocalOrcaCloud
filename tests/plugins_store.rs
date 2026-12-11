@@ -494,15 +494,13 @@ async fn failed_check_keeps_data() {
     assert_eq!(err, CheckError::Github(GhError::RateLimited { reset_s }));
     let s = store::source(&e.db, &id).unwrap();
     assert_eq!(s.error.as_deref(), Some(err.to_string().as_str()));
-    assert_eq!(s.checked_at, Some(t1 / 1000));
     assert_eq!(
         store::Source {
             error: None,
-            checked_at: good.checked_at,
             ..s.clone()
         },
         good,
-        "everything else kept"
+        "everything else kept, also the time of the last check"
     );
 
     // The next good check takes the new data and clears the error.
@@ -686,7 +684,9 @@ async fn updates_count_counts_older_downloads() {
 
 #[tokio::test]
 async fn limit_50() {
-    let e = Env::new().await;
+    let mut e = Env::new().await;
+    // Without a token so many adds take several hours.
+    e.p.settings.github_token = Some("t0k".into());
     for i in 0..=50 {
         e.fake.add_release_repo(
             "mallard",
@@ -733,12 +733,24 @@ async fn due_ids_respects_interval() {
     );
     assert_eq!(store::due_ids(&e.db, NOW_S + 3600, 3600), vec![id.clone()]);
 
-    // A failed check counts as a check.
+    // A check GitHub did not answer does not count; one that found nothing
+    // usable does.
     e.fake.rate_limit(true, NOW_S + DAY_S + 60);
     check::check_source(&e.p, &e.db, NOW_MS + DAY_MS, &id)
         .await
         .unwrap_err();
-    assert!(store::due_ids(&e.db, NOW_S + DAY_S, DAY_S).is_empty());
+    assert_eq!(
+        store::due_ids(&e.db, NOW_S + DAY_S, DAY_S),
+        vec![id.clone()]
+    );
+    e.fake.rate_limit(false, 0);
+    e.fake
+        .set_releases(BAMBOO.0, BAMBOO.1, vec![("v0.3.0", vec!["plugin.zip"])]);
+    let t = NOW_S + DAY_S + 60;
+    check::check_source(&e.p, &e.db, t * 1000, &id)
+        .await
+        .unwrap_err();
+    assert!(store::due_ids(&e.db, t, DAY_S).is_empty());
 
     // A source nobody has any more is not checked.
     store::unsubscribe(&e.db, &e.mallard, std::slice::from_ref(&id));
@@ -833,22 +845,17 @@ async fn check_due_stops_on_rate_limit() {
         hits + 1,
         "one request, then it stopped"
     );
-    let checked: Vec<Option<i64>> = [&a.id, &b.id]
-        .map(|id| store::source(&e.db, id).unwrap().checked_at)
-        .into_iter()
-        .collect();
-    assert!(
-        checked.contains(&Some(NOW_S + DAY_S)) && checked.contains(&Some(NOW_S)),
-        "{checked:?}"
-    );
+    for id in [&a.id, &b.id] {
+        assert_eq!(store::source(&e.db, id).unwrap().checked_at, Some(NOW_S));
+    }
 
-    // After the reset the other one is checked.
+    // After the reset both are checked.
     e.fake.rate_limit(false, 0);
     t.store(
         (NOW_S + DAY_S + 600) * 1000,
         std::sync::atomic::Ordering::SeqCst,
     );
-    assert_eq!(check::check_due(&e.p, &e.db, &clock).await, 1);
+    assert_eq!(check::check_due(&e.p, &e.db, &clock).await, 2);
     for id in [&a.id, &b.id] {
         assert!(store::source(&e.db, id).unwrap().checked_at.unwrap() >= NOW_S + DAY_S);
     }
@@ -874,4 +881,247 @@ async fn unwatched_source_is_dropped_by_the_round() {
     assert_eq!(store::source(&e.db, &id), None);
     assert!(!e.cache(&id).exists());
     assert_eq!(e.cached_answers(SPOOLMAN), 0);
+}
+
+fn clock_at(s: i64) -> (Arc<AtomicI64>, clock::Clock) {
+    let t = Arc::new(AtomicI64::new(s * 1000));
+    (t.clone(), clock::fixed(t))
+}
+
+#[tokio::test]
+async fn round_leaves_requests_for_users() {
+    let mut e = Env::new().await;
+    add_bamboo(&e.fake);
+    add_spoolman(&e.fake);
+    for repo in [BAMBOO, SPOOLMAN] {
+        e.add(&e.mallard, &format!("{}/{}", repo.0, repo.1))
+            .await
+            .unwrap();
+    }
+    let (t, clock) = clock_at(NOW_S + DAY_S);
+    let reset_s = NOW_S + DAY_S + 1800;
+
+    // GitHub says 14 requests are left: the round stops after that answer.
+    e.fake.quota(14, reset_s);
+    assert_eq!(check::check_due(&e.p, &e.db, &clock).await, 1);
+    let hits = e.fake.hits().len();
+    assert_eq!(check::check_due(&e.p, &e.db, &clock).await, 0);
+    assert_eq!(e.fake.hits().len(), hits, "no background request");
+
+    // What a user asks for still goes out.
+    let id = [BAMBOO, SPOOLMAN]
+        .map(id_of)
+        .into_iter()
+        .find(|id| store::source(&e.db, id).unwrap().checked_at == Some(NOW_S + DAY_S))
+        .unwrap();
+    let now_ms = (NOW_S + DAY_S) * 1000;
+    check::check_source(&e.p, &e.db, now_ms, &id).await.unwrap();
+    assert!(e.fake.hits().len() > hits);
+
+    // From the reset time on the round goes on.
+    t.store(reset_s * 1000, std::sync::atomic::Ordering::SeqCst);
+    e.fake.quota(59, reset_s + 3600);
+    assert_eq!(check::check_due(&e.p, &e.db, &clock).await, 1);
+
+    // Fifteen left is enough.
+    e.p.settings.check_interval_s = 900;
+    t.store((reset_s + 900) * 1000, std::sync::atomic::Ordering::SeqCst);
+    e.fake.quota(15, reset_s + 3600);
+    assert_eq!(check::check_due(&e.p, &e.db, &clock).await, 2);
+}
+
+#[tokio::test]
+async fn unanswered_check_is_tried_again_soon() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for (interval_s, delay_s) in [(DAY_S, 3600), (900, 900)] {
+        let mut e = Env::new().await;
+        e.p.settings.check_interval_s = interval_s;
+        add_bamboo(&e.fake);
+        let id = e
+            .add(&e.mallard, "persano/bamboo-network-plugin")
+            .await
+            .unwrap()
+            .source
+            .id;
+        let start = NOW_S + interval_s;
+        let (t, clock) = clock_at(start);
+
+        e.fake.down(true);
+        assert_eq!(check::check_due(&e.p, &e.db, &clock).await, 1);
+        let s = store::source(&e.db, &id).unwrap();
+        assert_eq!(s.checked_at, Some(NOW_S), "not a check");
+        assert_eq!(
+            s.error.as_deref(),
+            Some("GitHub could not be reached: it answered with status 503")
+        );
+
+        // Not at once, but after the delay rather than the whole interval.
+        t.store((start + delay_s - 1) * 1000, SeqCst);
+        assert_eq!(check::check_due(&e.p, &e.db, &clock).await, 0);
+        t.store((start + delay_s) * 1000, SeqCst);
+        assert_eq!(check::check_due(&e.p, &e.db, &clock).await, 1);
+
+        // Once GitHub answers again the error goes.
+        e.fake.down(false);
+        t.store((start + 2 * delay_s) * 1000, SeqCst);
+        assert_eq!(check::check_due(&e.p, &e.db, &clock).await, 1);
+        let s = store::source(&e.db, &id).unwrap();
+        assert_eq!(s.error, None);
+        assert_eq!(s.checked_at, Some(start + 2 * delay_s));
+        assert_eq!(check::check_due(&e.p, &e.db, &clock).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn builds_run_one_at_a_time() {
+    let e = Env::new().await;
+    for repo in ["one", "two"] {
+        e.fake.add_source_repo(
+            "mallard",
+            repo,
+            &format!("[project]\nname = \"{repo}\"\nversion = \"1.0.0\"\n"),
+            vec![(format!("{repo}/__init__.py").as_str(), "")],
+        );
+    }
+    e.fake.slow_tarballs(std::time::Duration::from_millis(200));
+    let (a, b) = tokio::join!(
+        e.add(&e.mallard, "mallard/one"),
+        e.add(&e.teal, "mallard/two")
+    );
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(e.fake.most_parallel_tarballs(), 1);
+}
+
+#[tokio::test]
+async fn old_commit_answers_are_dropped() {
+    let e = Env::new().await;
+    add_spoolman(&e.fake);
+    let id = e
+        .add(&e.teal, "teal/orcaslicer-plugin-spoolman")
+        .await
+        .unwrap()
+        .source
+        .id;
+    // Another repository's rows are its own.
+    e.fake.add_source_repo(
+        "teal",
+        "orcaslicer-plugin-spoolman2",
+        &SPOOLMAN_PYPROJECT.replace("name = \"orcaslicer-plugin-spoolman", "name = \"spoolman2"),
+        vec![("spoolman2/__init__.py", "")],
+    );
+    e.add(&e.teal, "teal/orcaslicer-plugin-spoolman2")
+        .await
+        .unwrap();
+    let refs = || -> Vec<String> {
+        let conn = db::lock(&e.db);
+        let mut stmt = conn
+            .prepare(
+                "SELECT url FROM plugin_http_cache
+                 WHERE instr(url, '/teal/orcaslicer-plugin-spoolman/contents/') > 0",
+            )
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    };
+    let all = e.count("SELECT count(*) FROM plugin_http_cache");
+    assert_eq!(refs().len(), 1);
+    for (i, version) in ["1.0.0", "1.0.0", "1.0.1"].iter().enumerate() {
+        let sha = bump_spoolman(&e.fake, version, &format!("commit {i}"));
+        check::check_source(&e.p, &e.db, NOW_MS + 1000, &id)
+            .await
+            .unwrap();
+        let left = refs();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].ends_with(&format!("?ref={sha}")), "{left:?}");
+    }
+    assert_eq!(e.count("SELECT count(*) FROM plugin_http_cache"), all);
+}
+
+#[tokio::test]
+async fn huge_pyproject_refused() {
+    let e = Env::new().await;
+    let padding = "#".repeat(1024 * 1024);
+    e.fake.add_source_repo(
+        "mallard",
+        "huge",
+        &format!("[project]\nname = \"huge\"\nversion = \"1.0.0\"\n{padding}\n"),
+        vec![("huge/__init__.py", "")],
+    );
+    let err = e.add(&e.mallard, "mallard/huge").await.unwrap_err();
+    assert_eq!(err.to_string(), "pyproject.toml is too large");
+    assert_eq!(e.count("SELECT count(*) FROM plugin_sources"), 0);
+}
+
+/// A plugin removed while it is being checked leaves nothing behind,
+/// whether the check went well or not.
+#[tokio::test]
+async fn removed_during_a_check_leaves_nothing() {
+    for usable in [true, false] {
+        let e = Env::new().await;
+        add_spoolman(&e.fake);
+        let id = e
+            .add(&e.teal, "teal/orcaslicer-plugin-spoolman")
+            .await
+            .unwrap()
+            .source
+            .id;
+        if usable {
+            bump_spoolman(&e.fake, "1.0.1", "two");
+        } else {
+            e.fake.bump_source(
+                SPOOLMAN.0,
+                SPOOLMAN.1,
+                "[project]\nname = \"x\"\n",
+                spoolman_files("two"),
+            );
+        }
+        e.fake
+            .hold("/repos/teal/orcaslicer-plugin-spoolman/commits/");
+        let (checked, ()) = tokio::join!(
+            check::check_source(&e.p, &e.db, NOW_MS + 1000, &id),
+            async {
+                e.fake.wait_held().await;
+                assert!(check::remove(&e.p, &e.db, &e.teal, std::slice::from_ref(&id)).is_empty());
+                assert_eq!(e.cached_answers(SPOOLMAN), 0);
+                e.fake.release();
+            }
+        );
+        assert!(checked.is_err());
+        assert_eq!(store::source(&e.db, &id), None);
+        assert_eq!(e.cached_answers(SPOOLMAN), 0, "usable: {usable}");
+        assert!(!e.cache(&id).exists());
+    }
+}
+
+#[tokio::test]
+async fn private_repositories_refused() {
+    const PRIVATE: &str = "only public repositories can be added";
+    let e = Env::new().await;
+    add_bamboo(&e.fake);
+    add_spoolman(&e.fake);
+    e.fake.set_private(SPOOLMAN.0, SPOOLMAN.1);
+    assert_eq!(
+        e.add(&e.mallard, "teal/orcaslicer-plugin-spoolman")
+            .await
+            .unwrap_err(),
+        AddError::Unusable(PRIVATE.into())
+    );
+    assert_eq!(e.count("SELECT count(*) FROM plugin_sources"), 0);
+
+    // One that becomes private later keeps what it had, with the reason.
+    let id = e
+        .add(&e.mallard, "persano/bamboo-network-plugin")
+        .await
+        .unwrap()
+        .source
+        .id;
+    e.fake.set_private(BAMBOO.0, BAMBOO.1);
+    assert_eq!(
+        check::check_source(&e.p, &e.db, NOW_MS + 1000, &id).await,
+        Err(CheckError::Unusable(PRIVATE.into()))
+    );
+    let s = store::source(&e.db, &id).unwrap();
+    assert_eq!(s.error.as_deref(), Some(PRIVATE));
+    assert_eq!(s.latest_version.as_deref(), Some("0.2.80"));
 }

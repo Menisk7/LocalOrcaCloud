@@ -13,7 +13,7 @@ use crate::plugins::github::GhError;
 use crate::plugins::repo::{self, RepoRef};
 use crate::plugins::store::{self, Kind, Source, Subscription};
 use crate::plugins::version::{is_newer, strip_v};
-use crate::plugins::{Plugins, files, github};
+use crate::plugins::{CHECK_COST, OLD_VERSION_COST, OverBudget, Plugins, files, github};
 use crate::routes::web::WebUser;
 use axum::{
     Json, Router,
@@ -355,6 +355,7 @@ async fn download(
     let mut ask = Ask {
         p: &p,
         st: &st,
+        user_id: &user.user_id,
         os: os.as_deref(),
         arch: arch.as_deref(),
         base: &base,
@@ -403,6 +404,7 @@ async fn download(
 struct Ask<'a> {
     p: &'a Plugins,
     st: &'a AppState,
+    user_id: &'a str,
     os: Option<&'a str>,
     arch: Option<&'a str>,
     base: &'a str,
@@ -453,13 +455,16 @@ impl Ask<'_> {
 
     /// The files of the release of `version`, tagged `v<version>` or
     /// `<version>`. `None` when there is none, GitHub cannot say, or this
-    /// request has used up its lookups.
+    /// request or the account's hour has used up its lookups.
     async fn older_release(
         &mut self,
         s: &Source,
         version: &str,
     ) -> Option<Vec<crate::plugins::assets::Asset>> {
         self.lookups_left = self.lookups_left.checked_sub(1)?;
+        let now_ms = (self.st.clock)();
+        github::check_limit(self.p, now_ms).ok()?;
+        self.p.spend(self.user_id, OLD_VERSION_COST, now_ms).ok()?;
         let r = RepoRef {
             owner: s.owner.clone(),
             repo: s.repo.clone(),
@@ -577,6 +582,14 @@ fn github_err(e: &GhError) -> Response {
     }
 }
 
+fn too_many_requests(e: &OverBudget) -> Response {
+    pane_err(
+        StatusCode::TOO_MANY_REQUESTS,
+        "too_many_requests",
+        &e.to_string(),
+    )
+}
+
 fn pane_row(sub: &Subscription) -> Value {
     let s = &sub.source;
     let update = match (&s.latest_version, &sub.downloaded_version) {
@@ -646,7 +659,7 @@ async fn pane_add(State(st): State<AppState>, WebUser(u): WebUser, body: Bytes) 
         Err(AddError::TooMany) => pane_err(
             StatusCode::BAD_REQUEST,
             "too_many",
-            "you can add up to 50 plugins",
+            &AddError::TooMany.to_string(),
         ),
         Err(AddError::Already) => pane_err(
             StatusCode::CONFLICT,
@@ -656,6 +669,7 @@ async fn pane_add(State(st): State<AppState>, WebUser(u): WebUser, body: Bytes) 
         Err(AddError::Unusable(why)) => {
             pane_err(StatusCode::UNPROCESSABLE_ENTITY, "unusable", &why)
         }
+        Err(AddError::OverBudget(e)) => too_many_requests(&e),
         Err(AddError::Github(e)) => github_err(&e),
         Err(AddError::Internal(e)) => {
             tracing::error!("adding a plugin failed: {e}");
@@ -694,6 +708,13 @@ async fn pane_check(
             "too_soon",
             "this plugin was checked less than a minute ago",
         );
+    }
+    // While GitHub's limit is used up the check below makes no request.
+    if github::check_limit(&p, now_ms).is_ok()
+        && let Err(e) = p.spend(&u.id, CHECK_COST, now_ms)
+    {
+        p.forget_manual_check(&id);
+        return too_many_requests(&e);
     }
     match check::check_source(&p, &st.db, now_ms, &id).await {
         Ok(()) => {}

@@ -25,6 +25,8 @@ use sha1::{Digest, Sha1};
 use sha2::Sha256;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+use tokio::sync::watch;
 
 /// The default branch of every fake repository.
 pub const DEFAULT_BRANCH: &str = "main";
@@ -122,6 +124,7 @@ struct FakeRepo {
     owner: String,
     name: String,
     description: Option<String>,
+    private: bool,
     releases: Vec<FakeRelease>,
     /// Current commit of the default branch.
     head: String,
@@ -134,16 +137,27 @@ struct Inner {
     url: String,
     repos: HashMap<(String, String), FakeRepo>,
     rate_limit_reset: Option<i64>,
+    /// `(remaining, reset_s)` sent with every `/repos/` answer.
+    quota: Option<(i64, i64)>,
+    down: bool,
     hits: Vec<Hit>,
+    /// Requests that reached a [`FakeGithub::hold`].
+    held: usize,
+    tarball_delay: Duration,
+    tarballs_now: usize,
+    tarballs_most: usize,
 }
 
 type Shared = Arc<Mutex<Inner>>;
+/// Path prefix of the requests that have to wait.
+type Hold = Arc<watch::Sender<Option<String>>>;
 
 /// The running fake. Dropping it stops the server.
 pub struct FakeGithub {
     /// Base URL to use as `github_api`, e.g. `http://127.0.0.1:41234`.
     pub url: String,
     inner: Shared,
+    hold: Hold,
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -191,8 +205,15 @@ impl FakeGithub {
             url: url.clone(),
             repos: HashMap::new(),
             rate_limit_reset: None,
+            quota: None,
+            down: false,
             hits: Vec::new(),
+            held: 0,
+            tarball_delay: Duration::ZERO,
+            tarballs_now: 0,
+            tarballs_most: 0,
         }));
+        let hold = Arc::new(watch::Sender::new(None));
         let app = Router::new()
             .route("/repos/{owner}/{repo}", get(repo_json))
             .route("/repos/{owner}/{repo}/releases", get(releases_json))
@@ -209,12 +230,20 @@ impl FakeGithub {
             .route("/codeload/{owner}/{repo}/legacy.tar.gz/{sha}", get(tarball))
             .route("/dl/{owner}/{repo}/{tag}/{name}", get(download))
             .fallback(|| async { not_found() })
-            .layer(middleware::from_fn_with_state(inner.clone(), record))
+            .layer(middleware::from_fn_with_state(
+                (inner.clone(), hold.clone()),
+                record,
+            ))
             .with_state(inner.clone());
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        FakeGithub { url, inner, server }
+        FakeGithub {
+            url,
+            inner,
+            hold,
+            server,
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -236,6 +265,7 @@ impl FakeGithub {
             owner: owner.to_string(),
             name: repo.to_string(),
             description: Some(format!("{repo}, a plugin for tests")),
+            private: false,
             releases,
             head: head.clone(),
             commits: HashMap::from([(head, files)]),
@@ -316,6 +346,51 @@ impl FakeGithub {
         self.lock().rate_limit_reset = on.then_some(reset_s);
     }
 
+    /// Makes the repository private, as its owner could. (GitHub shows one
+    /// only to a token that may see it.)
+    pub fn set_private(&self, owner: &str, repo: &str) {
+        self.with_repo(owner, repo, |r| r.private = true);
+    }
+
+    /// Sends `x-ratelimit-remaining` and `x-ratelimit-reset` with every
+    /// `/repos/...` answer from now on.
+    pub fn quota(&self, remaining: i64, reset_s: i64) {
+        self.lock().quota = Some((remaining, reset_s));
+    }
+
+    /// While `on`, every `/repos/...` request answers `503`.
+    pub fn down(&self, on: bool) {
+        self.lock().down = on;
+    }
+
+    /// Requests whose path starts with `path_prefix` wait, before they are
+    /// answered, until [`FakeGithub::release`].
+    pub fn hold(&self, path_prefix: &str) {
+        self.hold.send_replace(Some(path_prefix.to_string()));
+    }
+
+    /// Returns once a request is waiting.
+    pub async fn wait_held(&self) {
+        while self.lock().held == 0 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// Lets the waiting requests go on.
+    pub fn release(&self) {
+        self.hold.send_replace(None);
+    }
+
+    /// Makes every source download take this long.
+    pub fn slow_tarballs(&self, delay: Duration) {
+        self.lock().tarball_delay = delay;
+    }
+
+    /// The most source downloads that ever ran at the same time.
+    pub fn most_parallel_tarballs(&self) -> usize {
+        self.lock().tarballs_most
+    }
+
     /// The current head SHA of the default branch.
     pub fn head_sha(&self, owner: &str, repo: &str) -> String {
         self.with_repo(owner, repo, |r| r.head.clone())
@@ -369,9 +444,10 @@ fn not_found() -> Response {
         .into_response()
 }
 
-/// Records each request, applies the rate limit, and adds ETags (answering
-/// `304` to a matching `If-None-Match`) to successful `/repos/` answers.
-async fn record(State(inner): State<Shared>, req: Request, next: Next) -> Response {
+/// Records each request, applies the hold, the outage and the rate limit, and
+/// adds ETags (answering `304` to a matching `If-None-Match`) to successful
+/// `/repos/` answers.
+async fn record(State((inner, hold)): State<(Shared, Hold)>, req: Request, next: Next) -> Response {
     let method = req.method().to_string();
     let path = req
         .uri()
@@ -380,8 +456,18 @@ async fn record(State(inner): State<Shared>, req: Request, next: Next) -> Respon
         .unwrap_or_default();
     let headers = req.headers().clone();
     let api = path.starts_with("/repos/");
-    let limited = inner.lock().unwrap().rate_limit_reset;
-    let resp = match limited {
+    let holds = |h: &Option<String>| h.as_ref().is_some_and(|p| path.starts_with(p));
+    let mut held = hold.subscribe();
+    if holds(&held.borrow()) {
+        inner.lock().unwrap().held += 1;
+    }
+    let _ = held.wait_for(|h| !holds(h)).await;
+    let (limited, down, quota) = {
+        let g = inner.lock().unwrap();
+        (g.rate_limit_reset, g.down, g.quota)
+    };
+    let mut resp = match limited {
+        _ if api && down => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Some(reset) if api => rate_limited(reset),
         _ => {
             let resp = next.run(req).await;
@@ -392,6 +478,11 @@ async fn record(State(inner): State<Shared>, req: Request, next: Next) -> Respon
             }
         }
     };
+    if let (true, Some((remaining, reset))) = (api, quota) {
+        let h = resp.headers_mut();
+        h.insert("x-ratelimit-remaining", HeaderValue::from(remaining));
+        h.insert("x-ratelimit-reset", HeaderValue::from(reset));
+    }
     inner.lock().unwrap().hits.push(Hit {
         method,
         path,
@@ -497,6 +588,7 @@ async fn repo_json(
             "name": r.name,
             "full_name": format!("{}/{}", r.owner, r.name),
             "description": r.description,
+            "private": r.private,
             "owner": {"login": r.owner},
             "default_branch": DEFAULT_BRANCH,
             "html_url": format!("https://github.com/{}/{}", r.owner, r.name),
@@ -636,6 +728,14 @@ async fn tarball(
     State(inner): State<Shared>,
     Path((owner, repo, sha)): Path<(String, String, String)>,
 ) -> Response {
+    let delay = {
+        let mut g = inner.lock().unwrap();
+        g.tarballs_now += 1;
+        g.tarballs_most = g.tarballs_most.max(g.tarballs_now);
+        g.tarball_delay
+    };
+    tokio::time::sleep(delay).await;
+    inner.lock().unwrap().tarballs_now -= 1;
     on_repo(&inner, &owner, &repo, |r, _| {
         let Some(files) = r.commits.get(&sha) else {
             return not_found();

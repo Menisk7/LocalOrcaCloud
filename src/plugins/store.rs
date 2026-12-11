@@ -93,9 +93,10 @@ pub struct Source {
     pub import_name: Option<String>,
     /// Built wheels, newest first, at most two.
     pub built: Vec<Built>,
-    /// Last check, good or failed.
+    /// Last check GitHub answered, good or failed.
     pub checked_at: Option<i64>,
-    /// Why the last check failed; `None` after a good one.
+    /// Why the last check failed, also one GitHub did not answer; `None`
+    /// after a good one.
     pub error: Option<String>,
 }
 
@@ -393,18 +394,21 @@ pub(super) fn save_checked_in(conn: &Connection, s: &Source) -> rusqlite::Result
     Ok(n > 0)
 }
 
-/// Records a failed check, keeping everything else.
+/// Records why a check failed, keeping everything else, and when it was:
+/// `None` when GitHub did not answer, which is not a check. `false` when the
+/// row is gone.
 pub(super) fn save_error_in(
     conn: &Connection,
     id: &str,
-    now_s: i64,
+    checked_s: Option<i64>,
     error: &str,
-) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE plugin_sources SET checked_at = ?2, error = ?3 WHERE id = ?1",
-        params![id, now_s, error],
+) -> rusqlite::Result<bool> {
+    let n = conn.execute(
+        "UPDATE plugin_sources SET checked_at = coalesce(?2, checked_at), error = ?3 \
+         WHERE id = ?1",
+        params![id, checked_s, error],
     )?;
-    Ok(())
+    Ok(n > 0)
 }
 
 /// Deletes the repository `id` if no account has it, with its stored
@@ -453,6 +457,23 @@ pub(super) fn forget_answers_in(
          WHERE instr(lower(url), ?1 || '/') > 0 \
             OR (length(url) >= length(?1) AND substr(lower(url), -length(?1)) = ?1)",
         [base],
+    )
+}
+
+/// Deletes the stored files of `owner/repo` from commits other than `sha`:
+/// each commit has its own URL, so those are not asked for again.
+pub(super) fn forget_old_files_in(
+    conn: &Connection,
+    owner: &str,
+    repo: &str,
+    sha: &str,
+) -> rusqlite::Result<usize> {
+    let files = format!("/repos/{owner}/{repo}/contents/").to_ascii_lowercase();
+    conn.execute(
+        "DELETE FROM plugin_http_cache \
+         WHERE instr(lower(url), ?1) > 0 AND instr(url, '?ref=') > 0 \
+           AND substr(url, instr(url, '?ref=') + 5) <> ?2",
+        params![files, sha],
     )
 }
 
