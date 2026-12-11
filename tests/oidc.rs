@@ -300,3 +300,49 @@ async fn oidc_routes_absent_unless_configured() {
         assert_eq!(call(&app, get_req(&uri)).await.0.as_u16(), 404, "{uri}");
     }
 }
+
+/// Debug mode follows a single sign-on and says why one failed.
+#[tokio::test]
+async fn debug_mode_explains_single_sign_on() {
+    use localorcacloud::debug::{Level, Reporter, observe};
+    let provider = mock_provider().await;
+    let (_, state, _) = test_app();
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = lines.clone();
+    let reporter = Arc::new(Reporter::new(move |_, line| {
+        sink.lock().unwrap().push(line.to_string())
+    }));
+    reporter.set_level(Level::Steps);
+    let app = app_with(&state, &provider.issuer, true)
+        .layer(axum::middleware::from_fn_with_state(reporter, observe));
+    let expect = |what: &str| {
+        let got = std::mem::take(&mut *lines.lock().unwrap()).join("\n");
+        assert!(got.contains(what), "{what:?} is not in:\n{got}");
+    };
+
+    sign_in_once(&app, &provider).await;
+    expect("went to");
+    let provider_state = start_at_provider(&app, &provider, Some("someone-elses-nonce")).await;
+    let callback =
+        format!("/orcaslicer-login/oidc/callback?code=provider-code&state={provider_state}");
+    call_raw(&app, get_req(&callback)).await;
+    expect("PROBLEM: single sign-on with");
+    call_raw(
+        &app,
+        get_req("/orcaslicer-login/oidc/callback?code=c&state=unknown"),
+    )
+    .await;
+    expect("single sign-on came back expired or unknown");
+    let provider_state = start_at_provider(&app, &provider, None).await;
+    call_raw(
+        &app,
+        get_req(&format!(
+            "/orcaslicer-login/oidc/callback?state={provider_state}"
+        )),
+    )
+    .await;
+    expect("did not sign the person in");
+    lines.lock().unwrap().clear();
+    sign_in_once(&app, &provider).await;
+    expect("signed in through single sign-on");
+}

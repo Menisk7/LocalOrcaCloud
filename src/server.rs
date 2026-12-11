@@ -275,6 +275,14 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
         hostnames: hostnames.clone(),
         tls_dir: (cfg.tls == TlsMode::Internal).then(|| tls_dir.clone()),
         port,
+        sign_in: cfg.oidc.as_ref().map(|o| {
+            format!(
+                "single sign-on through {} ({}), password sign-in {}",
+                o.name,
+                o.issuer,
+                if cfg.password_login { "on" } else { "off" }
+            )
+        }),
     });
     let handle = Handle::<SocketAddr>::new();
     let ctl = handle.control();

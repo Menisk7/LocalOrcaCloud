@@ -101,6 +101,8 @@ pub struct Facts {
     /// Where the certificates are; `None` when `LOC_TLS=off`.
     pub tls_dir: Option<PathBuf>,
     pub port: u16,
+    /// How people sign in, when not only with a password.
+    pub sign_in: Option<String>,
 }
 
 type Out = Box<dyn Fn(bool, &str) + Send + Sync>;
@@ -217,6 +219,9 @@ impl Reporter {
                 f.port,
             ),
         );
+        if let Some(sign_in) = &f.sign_in {
+            self.print(false, &format!("Sign-in: {sign_in}"));
+        }
         if let Some(c) = self.certs() {
             self.print(
                 false,
