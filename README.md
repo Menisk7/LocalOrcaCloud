@@ -264,6 +264,14 @@ page: **[Updating](docs/updating.md)**.
 
 ## Troubleshooting
 
+**Start here:** [debug mode](docs/debug-mode.md) makes the log say in plain
+words which PC has a problem, why, and how to fix it. No restart needed:
+
+```sh
+docker exec localorcacloud /localorcacloud debug 1
+docker logs -f --tail 20 localorcacloud
+```
+
 - **Login window is blank** → the PC doesn't trust the certificate (step 2), or
   OrcaSlicer was still running. `docker compose logs` shows
   `TLS handshake failed: ... UnknownCA` or `CertificateUnknown` with that PC's

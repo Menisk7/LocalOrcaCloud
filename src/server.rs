@@ -4,7 +4,7 @@ use crate::{
     app::{AppState, build_router},
     clock,
     config::{Config, TlsMode},
-    db, plugins, tls, tokens, totp, twostep,
+    db, debug, plugins, settings, tls, tokens, totp, twostep,
 };
 use axum::{
     Router,
@@ -21,7 +21,7 @@ use std::{
     net::{SocketAddr, TcpListener},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use tokio::sync::oneshot;
@@ -31,9 +31,10 @@ use tracing::{Level, info, info_span, warn};
 const GRACE: Duration = Duration::from_secs(10);
 
 /// Wraps the TLS acceptor so a failed handshake is logged with its reason
-/// (an untrusted CA or a protocol mismatch otherwise leaves no trace).
+/// (an untrusted CA or a protocol mismatch otherwise leaves no trace), and
+/// explained in debug mode.
 #[derive(Clone)]
-struct LoggingTls(RustlsAcceptor);
+struct LoggingTls(RustlsAcceptor, Arc<debug::Reporter>);
 
 impl<S> Accept<tokio::net::TcpStream, S> for LoggingTls
 where
@@ -49,14 +50,25 @@ where
     >;
 
     fn accept(&self, stream: tokio::net::TcpStream, service: S) -> Self::Future {
-        let peer = stream
-            .peer_addr()
-            .map(|a| a.to_string())
-            .unwrap_or_default();
+        let addr = stream.peer_addr().ok();
+        let reporter = self.1.clone();
         let fut = self.0.accept(stream, service);
         Box::pin(async move {
-            fut.await
-                .inspect_err(|e| warn!(peer = %peer, "TLS handshake failed: {e}"))
+            let name = Arc::new(OnceLock::new());
+            let result = tls::noting_client_name(name.clone(), fut).await;
+            let name = name.get().map(String::as_str);
+            match (&result, addr) {
+                (Ok(_), Some(addr)) => reporter.handshake_done(addr.ip(), name),
+                (Ok(_), None) => {}
+                (Err(e), addr) => {
+                    let peer = addr.map(|a| a.to_string()).unwrap_or_default();
+                    warn!(peer = %peer, "TLS handshake failed: {e}");
+                    if let Some(addr) = addr {
+                        reporter.handshake_failed(addr.ip(), name, e);
+                    }
+                }
+            }
+            result
         })
     }
 }
@@ -92,6 +104,7 @@ fn ca_router(ca_pem: String, fingerprint: String) -> Router {
             get(move || {
                 let pem = ca_pem.clone();
                 async move {
+                    debug::step(|| "downloaded the CA certificate (ca.crt)".into());
                     (
                         [
                             (
@@ -178,6 +191,10 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
         );
     }
     let mfa_key = Arc::new(mfa_key);
+    // Debug mode never outlives a restart.
+    settings::set_debug_level(&db, debug::Level::Off)?;
+    let reporter = Arc::new(debug::Reporter::default());
+    let debug_watch = debug::watch(reporter.clone(), db.clone());
     let oidc = match &cfg.oidc {
         Some(o) => {
             info!(
@@ -226,7 +243,9 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
             })
             .on_response(DefaultOnResponse::new().level(Level::INFO)),
     );
+    let observe = axum::middleware::from_fn_with_state(reporter.clone(), debug::observe);
     let app = app
+        .layer(observe.clone())
         .layer(axum::middleware::from_fn(crate::proxy::resolve))
         .layer(cfg.client_ip_source.clone().into_extension());
 
@@ -251,6 +270,11 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
     };
     let first = hostnames.first().cloned().unwrap_or_default();
     let (main_l, port) = bind(cfg.port)?;
+    reporter.set_facts(debug::Facts {
+        hostnames: hostnames.clone(),
+        tls_dir: (cfg.tls == TlsMode::Internal).then(|| tls_dir.clone()),
+        port,
+    });
     let handle = Handle::<SocketAddr>::new();
     let ctl = handle.control();
     tokio::spawn({
@@ -288,13 +312,17 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
                 rustls.clone(),
             ));
             let srv = axum_server::from_tcp(main_l)?
-                .acceptor(LoggingTls(RustlsAcceptor::new(rustls)))
+                .acceptor(LoggingTls(RustlsAcceptor::new(rustls), reporter.clone()))
                 .handle(Handle::with_control(ctl.clone()))
                 .serve(app.into_make_service_with_connect_info::<SocketAddr>());
             tasks.spawn(srv);
             let ca_srv = axum_server::from_tcp(ca_l)?
                 .handle(Handle::with_control(ctl.clone()))
-                .serve(ca_router(ca_pem, fp).into_make_service_with_connect_info::<SocketAddr>());
+                .serve(
+                    ca_router(ca_pem, fp)
+                        .layer(observe)
+                        .into_make_service_with_connect_info::<SocketAddr>(),
+                );
             tasks.spawn(ca_srv);
         }
         TlsMode::Off => {
@@ -317,6 +345,7 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
         info!("checking GitHub plugins in the background");
         tokio::spawn(checker);
     }
+    tokio::spawn(debug_watch);
     if let Some(tx) = ready {
         let _ = tx.send((port, ca_port));
     }

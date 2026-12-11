@@ -6,7 +6,7 @@
 use crate::{
     accounts::{self, AccountError},
     app::{AppState, blocking, internal_error},
-    tokens, twostep,
+    debug, tokens, twostep,
 };
 use axum::{
     Json, Router,
@@ -230,6 +230,7 @@ pub fn router() -> Router<AppState> {
 }
 
 async fn page() -> Response {
+    debug::step(|| "opened the sign-in window".into());
     (
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
@@ -318,6 +319,10 @@ fn check_challenge(method: &str, challenge: &str) -> Result<(), Response> {
 }
 
 fn too_many() -> Response {
+    debug::problem(
+        || "too many sign-in or sign-up attempts from this address".into(),
+        "Wait a minute (10 minutes for sign-ups) and try again.",
+    );
     error(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts")
 }
 
@@ -400,15 +405,45 @@ async fn signin(State(state): State<AppState>, req: Request) -> Response {
     .await;
     match result {
         Err(r) => r,
-        Ok(Ok(code)) => code_response(code),
+        Ok(Ok(code)) => {
+            debug::user(&username.to_ascii_lowercase());
+            debug::step(|| {
+                "the password is right; OrcaSlicer itself should now finish signing in".into()
+            });
+            code_response(code)
+        }
         Ok(Err(AccountError::Internal(e))) => {
             tracing::error!("sign-in failed: {e}");
             internal_error()
         }
-        Ok(Err(AccountError::TotpRequired)) => error(StatusCode::UNAUTHORIZED, "totp_required"),
-        Ok(Err(AccountError::BadTotp)) => error(StatusCode::UNAUTHORIZED, "bad_totp"),
-        Ok(Err(AccountError::TotpLocked)) => error(StatusCode::TOO_MANY_REQUESTS, "totp_locked"),
-        Ok(Err(_)) => error(StatusCode::UNAUTHORIZED, "bad_credentials"),
+        Ok(Err(AccountError::TotpRequired)) => {
+            debug::step(|| "the password is right; asking for the two-step code".into());
+            error(StatusCode::UNAUTHORIZED, "totp_required")
+        }
+        Ok(Err(AccountError::BadTotp)) => {
+            debug::problem(
+                || "the two-step code was wrong".into(),
+                "Use a fresh code. If every code is wrong, compare the clock of the phone and \
+                 the server.",
+            );
+            error(StatusCode::UNAUTHORIZED, "bad_totp")
+        }
+        Ok(Err(AccountError::TotpLocked)) => {
+            debug::problem(
+                || "two-step codes are locked after too many wrong ones".into(),
+                "Wait a few minutes and try again.",
+            );
+            error(StatusCode::TOO_MANY_REQUESTS, "totp_locked")
+        }
+        Ok(Err(_)) => {
+            // Without the name: people do type their password into that field.
+            debug::problem(
+                || "signing in failed: wrong username or password".into(),
+                "An admin can set a new password: docker exec localorcacloud /localorcacloud \
+                 admin reset-password <username>",
+            );
+            error(StatusCode::UNAUTHORIZED, "bad_credentials")
+        }
     }
 }
 
@@ -423,7 +458,13 @@ async fn signup(State(state): State<AppState>, req: Request) -> Response {
     };
     match registration_open(&state).await {
         Ok(true) => {}
-        Ok(false) => return error(StatusCode::FORBIDDEN, "registration_closed"),
+        Ok(false) => {
+            debug::problem(
+                || "tried to create an account, but sign-ups are closed".into(),
+                "Open them with: docker exec localorcacloud /localorcacloud admin open-signup",
+            );
+            return error(StatusCode::FORBIDDEN, "registration_closed");
+        }
         Err(r) => return r,
     }
     if let Err(r) = check_challenge(&body.code_challenge_method, &body.code_challenge) {
@@ -446,7 +487,12 @@ async fn signup(State(state): State<AppState>, req: Request) -> Response {
     .await;
     match result {
         Err(r) => r,
-        Ok(Ok(code)) => code_response(code),
+        Ok(Ok(code)) => {
+            debug::step(|| {
+                "created an account; OrcaSlicer itself should now finish signing in".into()
+            });
+            code_response(code)
+        }
         Ok(Err(AccountError::InvalidUsername)) => {
             error(StatusCode::BAD_REQUEST, "invalid_username")
         }

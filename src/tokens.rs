@@ -341,6 +341,26 @@ pub fn verify_access(db: &Db, secret: &[u8], now_ms: i64, jwt: &str) -> Result<S
     }
 }
 
+/// Why `verify_access` turned an access token down, for debug mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// Not signed by this server (or damaged).
+    Foreign,
+    /// Older than an hour; the slicer renews it by itself.
+    Expired,
+    /// Its session was ended on the server.
+    Ended,
+}
+
+/// The reason `verify_access` refuses `jwt`.
+pub fn refusal(secret: &[u8], now_ms: i64, jwt: &str) -> Refusal {
+    match decode_claims(secret, jwt) {
+        None => Refusal::Foreign,
+        Some(c) if c.exp.saturating_mul(1000) < now_ms => Refusal::Expired,
+        Some(_) => Refusal::Ended,
+    }
+}
+
 /// Revokes a live session; false when there was none to revoke.
 pub fn logout(db: &Db, session_id: &str) -> Result<bool, TokenError> {
     let n = lock(db)

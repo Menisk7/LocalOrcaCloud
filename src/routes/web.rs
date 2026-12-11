@@ -5,6 +5,7 @@
 
 use crate::accounts::{self, AccountError, User};
 use crate::app::{AppState, AuthUser, blocking, internal_error};
+use crate::debug;
 use crate::routes::login::{HASH_PERMITS, hash_blocking};
 use crate::twostep::{self, CodeError};
 use crate::{sync, web};
@@ -130,13 +131,22 @@ impl FromRequestParts<AppState> for WebSession {
         if parts.method != axum::http::Method::GET && !has_csrf_header(&parts.headers) {
             return Err(err(StatusCode::FORBIDDEN, "missing_header"));
         }
+        let signed_out =
+            || debug::step(|| "the OrcaCloud tab is not signed in (or not any more)".into());
         let Some(session) = cookie_value(&parts.headers) else {
+            signed_out();
             return Err(err(StatusCode::UNAUTHORIZED, "signed_out"));
         };
         let (db, now) = (st.db.clone(), (st.clock)());
         match blocking(move || web::session(&db, now, &session)).await? {
-            Ok(Some(s)) => Ok(WebSession(s)),
-            Ok(None) => Err(err(StatusCode::UNAUTHORIZED, "signed_out")),
+            Ok(Some(s)) => {
+                debug::user(&s.user.username);
+                Ok(WebSession(s))
+            }
+            Ok(None) => {
+                signed_out();
+                Err(err(StatusCode::UNAUTHORIZED, "signed_out"))
+            }
             Err(_) => Err(internal_error()),
         }
     }
@@ -171,13 +181,23 @@ async fn open_session(State(st): State<AppState>, headers: HeaderMap, body: Byte
     let (db, now) = (st.db.clone(), (st.clock)());
     match blocking(move || web::redeem_handoff(&db, now, &b.token_hash)).await {
         Ok(Ok(Some(session))) => {
+            debug::step(|| "opened the OrcaCloud tab".into());
             let mut r = StatusCode::NO_CONTENT.into_response();
             if let Some(v) = session_cookie(&session, web::SESSION_TTL_MS / 1000, secure) {
                 r.headers_mut().insert(header::SET_COOKIE, v);
             }
             r
         }
-        Ok(Ok(None)) => err(StatusCode::UNAUTHORIZED, "link_expired"),
+        Ok(Ok(None)) => {
+            debug::problem(
+                || {
+                    "the OrcaCloud tab could not sign in: its one-time link was used or expired"
+                        .into()
+                },
+                "Close and open the OrcaCloud tab, or restart OrcaSlicer.",
+            );
+            err(StatusCode::UNAUTHORIZED, "link_expired")
+        }
         Ok(Err(_)) => internal_error(),
         Err(r) => r,
     }

@@ -3,6 +3,7 @@
 use crate::{
     accounts,
     app::{AppState, bearer, blocking, internal_error, unauthorized},
+    debug,
     routes::stubs::unhandled,
     tokens::{self, TokenError},
 };
@@ -47,6 +48,27 @@ fn grant_error(e: &TokenError) -> Response {
     if *e == TokenError::Internal {
         return internal_error();
     }
+    debug::problem(
+        || {
+            match e {
+                TokenError::InvalidGrant => {
+                    "OrcaSlicer could not finish signing in: the code from the sign-in window was \
+                     already used, is over 5 minutes old or belongs to another attempt"
+                }
+                TokenError::RefreshTokenNotFound => {
+                    "OrcaSlicer could not renew its sign-in: it was ended on the server (signed \
+                     out, password reset or account deleted)"
+                }
+                TokenError::RefreshTokenAlreadyUsed => {
+                    "OrcaSlicer renewed its sign-in with an old key, so the server ended that \
+                     sign-in to be safe"
+                }
+                _ => "OrcaSlicer could not sign in",
+            }
+            .into()
+        },
+        "Sign in again in OrcaSlicer.",
+    );
     let description = match e {
         TokenError::InvalidGrant => "invalid or expired authorization code",
         TokenError::RefreshTokenNotFound => "invalid refresh token",
@@ -89,23 +111,31 @@ async fn token(State(st): State<AppState>, Query(q): Query<TokenQuery>, body: By
                 tokens::start_session(&db, &secret, now, &user)
             })
             .await;
-            respond(res)
+            respond(res, "OrcaSlicer itself is now signed in")
         }
         Some("refresh_token") => {
             let Ok(b) = serde_json::from_slice::<RefreshBody>(&body) else {
                 return bad_request("invalid_request", "malformed request body");
             };
             let res = blocking(move || tokens::refresh(&db, &secret, now, &b.refresh_token)).await;
-            respond(res)
+            respond(res, "OrcaSlicer renewed its sign-in")
         }
         _ => bad_request("unsupported_grant_type", "unsupported grant_type"),
     }
 }
 
-fn respond(res: Result<Result<tokens::SessionResponse, TokenError>, Response>) -> Response {
+/// `done` is what a success means, for debug mode.
+fn respond(
+    res: Result<Result<tokens::SessionResponse, TokenError>, Response>,
+    done: &str,
+) -> Response {
     match res {
         Err(r) => r,
-        Ok(Ok(session)) => Json(session).into_response(),
+        Ok(Ok(session)) => {
+            debug::user(&session.user.user_metadata.username);
+            debug::step(|| done.into());
+            Json(session).into_response()
+        }
         Ok(Err(e)) => grant_error(&e),
     }
 }
@@ -137,8 +167,14 @@ async fn logout(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> 
     })
     .await;
     match res {
-        Ok(Ok(true)) => StatusCode::NO_CONTENT.into_response(),
-        Ok(Ok(false)) => unauthorized(),
+        Ok(Ok(true)) => {
+            debug::step(|| "OrcaSlicer signed out".into());
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(Ok(false)) => {
+            debug::step(|| "OrcaSlicer signed out, but was already signed out here".into());
+            unauthorized()
+        }
         Ok(Err(_)) => internal_error(),
         Err(r) => r,
     }

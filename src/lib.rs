@@ -4,6 +4,7 @@ pub mod app;
 pub mod clock;
 pub mod config;
 pub mod db;
+pub mod debug;
 pub mod oidc;
 pub mod plugins;
 pub mod proxy;
