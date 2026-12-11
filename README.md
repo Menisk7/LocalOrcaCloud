@@ -10,6 +10,7 @@ And in the spirit of RAM-apocalypse, the server uses about 1.3MB when running :)
 - Same sign-in window and preset sync as Orca Cloud, inside OrcaSlicer itself
 - An OrcaCloud tab that lists, shows, downloads and deletes your synced profiles
 - Admin and user roles, with a management page for admins inside OrcaSlicer
+- [GitHub plugins](docs/plugins.md) for OrcaSlicer, added once and synced to every PC, with update notices
 - Optional [two-step verification](docs/two-step-verification.md) with any authenticator app (Support for passkeys planned for the future)
 - One container, one small database file, HTTPS with its own certificate
 
@@ -32,6 +33,12 @@ Works with OrcaSlicer 2.5 and newer. Not affiliated with OrcaSlicer or Orca Clou
 OrcaSlicer shows your LocalOrcaCloud account like any Orca Cloud account:
 
 ![Signed in to LocalOrcaCloud in OrcaSlicer](docs/images/in-orcaslicer.png)
+
+### GitHub plugins
+
+Add OrcaSlicer plugins from GitHub repositories to your account once, and
+they show up in OrcaSlicer's Plugins window on every PC, with update
+notices. How-to: **[GitHub plugins](docs/plugins.md)**.
 
 ### Admins and two-step verification
 
@@ -177,6 +184,9 @@ OrcaSlicer starts** or you sign in again.
 | `LOC_REGISTRATION` | `open` | Starting value for sign-ups; the `close-signup` / `open-signup` commands below override it |
 | `LOC_TLS` | `internal` | `off` = plain HTTP, only if a reverse proxy in front does HTTPS |
 | `LOC_CLIENT_IP_SOURCE` | `ConnectInfo` | Where the client address for the sign-in limits comes from. Behind a reverse proxy set the header it sends: `RightmostXForwardedFor` for Caddy or nginx (they put the client's address in `X-Forwarded-For`). `XRealIp` only if the proxy sets `X-Real-IP` itself (nginx does, Caddy does not: with Caddy a client can forge it). Nginx Proxy Manager trusts an `X-Real-IP` sent by any client on a private network (10.x, 172.16–31.x, 192.168.x), so with it a device on your own network can forge its address whichever value you pick. If the header is missing the server logs a warning and uses the proxy's address, so all users share one limit. **Every header source can be forged by anyone who reaches the server without going through the proxy** (`LeftmostXForwardedFor` and `Forwarded` always can), so only use one when the server is reachable only via the proxy. Other values are listed in [axum-client-ip](https://docs.rs/axum-client-ip/1.3/axum_client_ip/enum.ClientIpSource.html) |
+| `LOC_PLUGINS` | `on` | `off` turns the [GitHub plugins](docs/plugins.md) feature off |
+| `LOC_PLUGIN_CHECK_INTERVAL` | `24h` | How often plugins are checked for new versions, e.g. `90m`, `12h`, `1d` (at least `15m`) |
+| `LOC_GITHUB_TOKEN` | none | GitHub token (no permissions needed) that raises GitHub's request limit for plugin checks, see [plugins](docs/plugins.md#settings) |
 | `LOC_PORT` | `8443` (`8080` with `LOC_TLS=off`) | Main port |
 | `LOC_CA_PORT` | `8080` | Port that serves `ca.crt` |
 | `LOC_OIDC_*`, `LOC_PUBLIC_URL`, `LOC_PASSWORD_LOGIN` | off | Single sign-on through an OpenID Connect provider, see [docs/single-sign-on.md](docs/single-sign-on.md) |
