@@ -8,18 +8,20 @@
 use super::stubs::{self, unhandled};
 use crate::app::{self, AppState, AuthUser};
 use crate::plugins::assets::pick_asset;
-use crate::plugins::check::{self, AddError, MAX_PER_ACCOUNT};
+use crate::plugins::check::{self, AddError, CheckError, MAX_PER_ACCOUNT};
+use crate::plugins::github::GhError;
 use crate::plugins::repo::{self, RepoRef};
 use crate::plugins::store::{self, Kind, Source, Subscription};
-use crate::plugins::version::strip_v;
+use crate::plugins::version::{is_newer, strip_v};
 use crate::plugins::{Plugins, files, github};
+use crate::routes::web::WebUser;
 use axum::{
     Json, Router,
     body::Bytes,
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     response::{IntoResponse, Response},
-    routing::{delete, get},
+    routing::{delete, get, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -72,6 +74,9 @@ pub fn router() -> Router<AppState> {
         )
         .route("/plugin-files/{token}", get(file))
         .route("/p/{id}", get(repo_page))
+        .route("/web/api/plugins", get(pane_list).post(pane_add))
+        .route("/web/api/plugins/{id}", delete(pane_remove))
+        .route("/web/api/plugins/{id}/check", post(pane_check))
 }
 
 fn failed(status: StatusCode) -> Response {
@@ -547,6 +552,183 @@ async fn repo_page(State(st): State<AppState>, Path(id): Path<String>) -> Respon
             }
         }
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(r) => r,
+    }
+}
+
+// ---- The pane's plugin list ------------------------------------------------
+
+fn pane_err(status: StatusCode, code: &str, message: &str) -> Response {
+    (status, Json(json!({"error": code, "message": message}))).into_response()
+}
+
+fn pane_disabled() -> Response {
+    pane_err(
+        StatusCode::NOT_FOUND,
+        "disabled",
+        "plugins are turned off on this server",
+    )
+}
+
+fn github_err(e: &GhError) -> Response {
+    match e {
+        GhError::NotFound => pane_err(StatusCode::NOT_FOUND, "not_found", &e.to_string()),
+        _ => pane_err(StatusCode::BAD_GATEWAY, "github", &e.to_string()),
+    }
+}
+
+fn pane_row(sub: &Subscription) -> Value {
+    let s = &sub.source;
+    let update = match (&s.latest_version, &sub.downloaded_version) {
+        (Some(latest), Some(have)) => is_newer(latest, have),
+        _ => false,
+    };
+    json!({
+        "id": s.id,
+        "owner": s.owner,
+        "repo": s.repo,
+        "url": repo::html_url(&RepoRef { owner: s.owner.clone(), repo: s.repo.clone() }),
+        "name": s.name,
+        "description": s.description,
+        "kind": s.kind.map(Kind::as_str),
+        "latest_version": s.latest_version,
+        "installed_version": sub.downloaded_version,
+        "update_available": update,
+        "checked_at": s.checked_at,
+        "error": s.error,
+    })
+}
+
+async fn pane_list(State(st): State<AppState>, WebUser(u): WebUser) -> Response {
+    if st.plugins.is_none() {
+        return Json(json!({"enabled": false, "data": [], "updates": 0})).into_response();
+    }
+    let (db, uid) = (st.db.clone(), u.id);
+    let listed = app::blocking(move || {
+        (
+            store::list_for_user(&db, &uid),
+            store::updates_count(&db, &uid),
+        )
+    })
+    .await;
+    match listed {
+        Ok((subs, updates)) => {
+            let data: Vec<Value> = subs.iter().map(pane_row).collect();
+            Json(json!({"enabled": true, "data": data, "updates": updates})).into_response()
+        }
+        Err(r) => r,
+    }
+}
+
+#[derive(Deserialize)]
+struct AddBody {
+    repo: String,
+}
+
+async fn pane_add(State(st): State<AppState>, WebUser(u): WebUser, body: Bytes) -> Response {
+    let Some(p) = st.plugins.clone() else {
+        return pane_disabled();
+    };
+    let Ok(b) = serde_json::from_slice::<AddBody>(&body) else {
+        return pane_err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "send the repository as {\"repo\": \"owner/repo\"}",
+        );
+    };
+    match check::add_repo(&p, &st.db, (st.clock)(), &u.id, &b.repo).await {
+        Ok(sub) => Json(pane_row(&sub)).into_response(),
+        Err(AddError::BadRepo) => pane_err(
+            StatusCode::BAD_REQUEST,
+            "bad_repo",
+            &AddError::BadRepo.to_string(),
+        ),
+        Err(AddError::TooMany) => pane_err(
+            StatusCode::BAD_REQUEST,
+            "too_many",
+            "you can add up to 50 plugins",
+        ),
+        Err(AddError::Already) => pane_err(
+            StatusCode::CONFLICT,
+            "already",
+            "you already added this plugin",
+        ),
+        Err(AddError::Unusable(why)) => {
+            pane_err(StatusCode::UNPROCESSABLE_ENTITY, "unusable", &why)
+        }
+        Err(AddError::Github(e)) => github_err(&e),
+        Err(AddError::Internal(e)) => {
+            tracing::error!("adding a plugin failed: {e}");
+            app::internal_error()
+        }
+    }
+}
+
+fn not_subscribed() -> Response {
+    pane_err(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "no such plugin in your list",
+    )
+}
+
+async fn pane_check(
+    State(st): State<AppState>,
+    WebUser(u): WebUser,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(p) = st.plugins.clone() else {
+        return pane_disabled();
+    };
+    let found = match my_plugins(&st, &u.id).await {
+        Ok(subs) => subs.iter().any(|s| s.source.id == id),
+        Err(r) => return r,
+    };
+    if !found {
+        return not_subscribed();
+    }
+    let now_ms = (st.clock)();
+    if !p.manual_check_allowed(&id, now_ms) {
+        return pane_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_soon",
+            "this plugin was checked less than a minute ago",
+        );
+    }
+    match check::check_source(&p, &st.db, now_ms, &id).await {
+        Ok(()) => {}
+        Err(CheckError::Github(e)) => return github_err(&e),
+        Err(CheckError::Unusable(why)) => {
+            return pane_err(StatusCode::UNPROCESSABLE_ENTITY, "unusable", &why);
+        }
+        Err(CheckError::UnknownSource) => return not_subscribed(),
+        Err(CheckError::Internal(e)) => {
+            tracing::error!("checking plugin {id} failed: {e}");
+            return app::internal_error();
+        }
+    }
+    let (db, uid) = (st.db.clone(), u.id);
+    match app::blocking(move || store::list_for_user(&db, &uid)).await {
+        Ok(subs) => match subs.iter().find(|s| s.source.id == id) {
+            Some(s) => Json(pane_row(s)).into_response(),
+            None => not_subscribed(),
+        },
+        Err(r) => r,
+    }
+}
+
+async fn pane_remove(
+    State(st): State<AppState>,
+    WebUser(u): WebUser,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(p) = st.plugins.clone() else {
+        return pane_disabled();
+    };
+    let db = st.db.clone();
+    match app::blocking(move || check::remove(&p, &db, &u.id, &[id])).await {
+        Ok(missing) if missing.is_empty() => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => not_subscribed(),
         Err(r) => r,
     }
 }
