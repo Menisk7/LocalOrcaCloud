@@ -183,7 +183,7 @@ async fn registration_closed_blocks_signup_not_signin() {
     )
     .await;
     assert_eq!(s, 200);
-    assert_eq!(v, json!({"registration_open": false}));
+    assert_eq!(v["registration_open"], false);
     let (s, _, _) = call(
         &app,
         json_post(
@@ -315,8 +315,8 @@ async fn admin_close_signup_applies_without_restart() {
     )
     .await;
     assert_eq!(
-        (s, v),
-        (StatusCode::OK, json!({"registration_open": false}))
+        (s, &v["registration_open"]),
+        (StatusCode::OK, &json!(false))
     );
     let body = json!({"username": "late", "display_name": "", "password": "long enough pw",
         "code_challenge": CHALLENGE, "code_challenge_method": "S256", "state": "s"});

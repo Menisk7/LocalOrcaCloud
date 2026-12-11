@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 pub type Db = Arc<Mutex<Connection>>;
 
 /// Schema version stamped into `PRAGMA user_version` once migrations have run.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS users(
@@ -146,6 +146,14 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
            created_at INTEGER NOT NULL,
            enabled_at INTEGER);",
     )?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS oidc_identities(
+           issuer TEXT NOT NULL,
+           subject TEXT NOT NULL,
+           user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
+           created_at INTEGER NOT NULL,
+           PRIMARY KEY(issuer, subject));",
+    )?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()
 }
@@ -277,11 +285,12 @@ PRAGMA user_version = 1;
     }
 
     #[test]
-    fn fresh_db_is_version_2() {
+    fn fresh_db_is_current_version() {
         let db = open_in_memory();
         let c = db.lock().unwrap();
         assert_eq!(version(&c), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 2);
+        assert_eq!(SCHEMA_VERSION, 3);
+        assert!(has(&c, "oidc_identities", "subject"));
         assert!(has(&c, "users", "role"));
         assert!(has(&c, "web_sessions", "elevated_until"));
         assert!(has(&c, "web_sessions", "unlock_epoch"));
@@ -307,7 +316,8 @@ PRAGMA user_version = 1;
         assert_eq!(n, 1);
         assert!(has(&c, "web_sessions", "elevated_until"));
         assert!(has(&c, "web_sessions", "unlock_epoch"));
-        assert_eq!(version(&c), 2);
+        assert_eq!(version(&c), SCHEMA_VERSION);
+        assert!(has(&c, "oidc_identities", "subject"));
     }
 
     #[test]
@@ -319,7 +329,7 @@ PRAGMA user_version = 1;
         let c = db.lock().unwrap();
         assert!(has(&c, "web_sessions", "elevated_until"));
         assert!(has(&c, "web_sessions", "unlock_epoch"));
-        assert_eq!(version(&c), 2);
+        assert_eq!(version(&c), SCHEMA_VERSION);
     }
 
     /// What turns a version 1 file into a version 2 file from before
@@ -360,7 +370,7 @@ PRAGMA user_version = 2;
         let db = open(&p).unwrap();
         let c = db.lock().unwrap();
         assert!(has(&c, "web_sessions", "unlock_epoch"));
-        assert_eq!(version(&c), 2);
+        assert_eq!(version(&c), SCHEMA_VERSION);
         // What the file held is kept, and the new column starts at 0.
         let session: (i64, i64) = c
             .query_row(
@@ -391,7 +401,7 @@ PRAGMA user_version = 2;
             .unwrap();
         drop(db);
         let db = open(&p).unwrap();
-        assert_eq!(version(&db.lock().unwrap()), 2);
+        assert_eq!(version(&db.lock().unwrap()), SCHEMA_VERSION);
     }
 
     #[test]
@@ -421,7 +431,7 @@ PRAGMA user_version = 2;
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 2);
+        assert_eq!(v, SCHEMA_VERSION);
         // temp files must not land on a read-only root filesystem
         let ts: i64 = db
             .lock()

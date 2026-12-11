@@ -160,6 +160,9 @@ flatpak override --user --env=SSL_CERT_FILE="$D/localorcacloud-bundle.pem" "$APP
 Start OrcaSlicer, click **Login**, then **Create account** (or **Sign in**).
 Use the same account on every PC that should share presets.
 
+With [single sign-on](docs/single-sign-on.md) configured, the window also
+offers **Sign in with …**, which signs in through your identity provider.
+
 How syncing behaves (this is OrcaSlicer's own schedule, same as Orca Cloud):
 changes are **uploaded within a minute**, and other PCs **download them when
 OrcaSlicer starts** or you sign in again.
@@ -176,6 +179,7 @@ OrcaSlicer starts** or you sign in again.
 | `LOC_CLIENT_IP_SOURCE` | `ConnectInfo` | Where the client address for the sign-in limits comes from. Behind a reverse proxy set the header it sends: `RightmostXForwardedFor` for Caddy or nginx (they put the client's address in `X-Forwarded-For`). `XRealIp` only if the proxy sets `X-Real-IP` itself (nginx does, Caddy does not: with Caddy a client can forge it). Nginx Proxy Manager trusts an `X-Real-IP` sent by any client on a private network (10.x, 172.16–31.x, 192.168.x), so with it a device on your own network can forge its address whichever value you pick. If the header is missing the server logs a warning and uses the proxy's address, so all users share one limit. **Every header source can be forged by anyone who reaches the server without going through the proxy** (`LeftmostXForwardedFor` and `Forwarded` always can), so only use one when the server is reachable only via the proxy. Other values are listed in [axum-client-ip](https://docs.rs/axum-client-ip/1.3/axum_client_ip/enum.ClientIpSource.html) |
 | `LOC_PORT` | `8443` (`8080` with `LOC_TLS=off`) | Main port |
 | `LOC_CA_PORT` | `8080` | Port that serves `ca.crt` |
+| `LOC_OIDC_*`, `LOC_PUBLIC_URL`, `LOC_PASSWORD_LOGIN` | off | Single sign-on through an OpenID Connect provider, see [docs/single-sign-on.md](docs/single-sign-on.md) |
 
 ## Admin commands
 

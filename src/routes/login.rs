@@ -248,9 +248,18 @@ async fn registration_open(state: &AppState) -> Result<bool, Response> {
 
 async fn config(State(state): State<AppState>) -> Response {
     match registration_open(&state).await {
-        Ok(open) => Json(json!({"registration_open": open})).into_response(),
+        Ok(open) => Json(json!({
+            "registration_open": open && state.password_login,
+            "password_login": state.password_login,
+            "oidc": state.oidc.as_ref().map(|o| o.name()),
+        }))
+        .into_response(),
         Err(r) => r,
     }
+}
+
+fn password_login_off() -> Response {
+    error(StatusCode::FORBIDDEN, "password_login_disabled")
 }
 
 #[derive(Deserialize)]
@@ -285,6 +294,14 @@ fn error(status: StatusCode, code: &str) -> Response {
     (status, Json(json!({"error": code}))).into_response()
 }
 
+/// A 43-char base64url SHA-256, as an S256 PKCE challenge must be.
+pub(crate) fn valid_challenge(challenge: &str) -> bool {
+    challenge.len() == 43
+        && challenge
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// Method must be S256 and the challenge a 43-char base64url SHA-256.
 fn check_challenge(method: &str, challenge: &str) -> Result<(), Response> {
     if method != "S256" {
@@ -293,11 +310,7 @@ fn check_challenge(method: &str, challenge: &str) -> Result<(), Response> {
             "unsupported_challenge_method",
         ));
     }
-    let ok = challenge.len() == 43
-        && challenge
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    if ok {
+    if valid_challenge(challenge) {
         Ok(())
     } else {
         Err(error(StatusCode::BAD_REQUEST, "invalid_code_challenge"))
@@ -331,6 +344,9 @@ async fn read_json<T: serde::de::DeserializeOwned>(req: Request) -> Result<T, Re
 }
 
 async fn signin(State(state): State<AppState>, req: Request) -> Response {
+    if !state.password_login {
+        return password_login_off();
+    }
     let ip = client_ip(&req);
     let body: SigninBody = match read_json(req).await {
         Ok(b) => b,
@@ -397,6 +413,9 @@ async fn signin(State(state): State<AppState>, req: Request) -> Response {
 }
 
 async fn signup(State(state): State<AppState>, req: Request) -> Response {
+    if !state.password_login {
+        return password_login_off();
+    }
     let ip = client_ip(&req);
     let body: SignupBody = match read_json(req).await {
         Ok(b) => b,
