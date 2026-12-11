@@ -195,6 +195,20 @@ fn id_of((owner, repo): (&str, &str)) -> String {
     })
 }
 
+/// Publishes v0.2.70 next to bamboo's two releases, after it was added: a
+/// version the server has not stored, so a download of it asks GitHub.
+fn add_unstored_bamboo_release(fake: &FakeGithub) {
+    fake.set_releases(
+        BAMBOO.0,
+        BAMBOO.1,
+        vec![
+            FakeRelease::new("v0.2.80", BAMBOO_ASSETS).published(NOW_S - 100),
+            FakeRelease::new("v0.2.79", BAMBOO_ASSETS).published(NOW_S - 1000),
+            FakeRelease::new("v0.2.70", BAMBOO_ASSETS).published(NOW_S - 5000),
+        ],
+    );
+}
+
 fn add_bamboo(fake: &FakeGithub) {
     fake.add_release_repo(
         BAMBOO.0,
@@ -402,12 +416,23 @@ async fn download_old_release_version() {
         "bamboo_network_macosx_arm64.whl",
     );
     assert_eq!(v, ok_link(&id, &url));
-    assert!(
-        e.fake.hit_count(&format!(
-            "/repos/{}/{}/releases/tags/v0.2.79",
-            BAMBOO.0, BAMBOO.1
-        )) > 0
+    let tags = format!("/repos/{}/{}/releases/tags/", BAMBOO.0, BAMBOO.1);
+    assert_eq!(e.fake.hit_count(&tags), 0, "a stored version needs no call");
+
+    // One the server has not stored is looked up.
+    add_unstored_bamboo_release(&e.fake);
+    let (s, v) = e
+        .download(&e.mallard, &id, Some("0.2.70"), "os=macosx&arch=arm64")
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let url = e.fake.asset_url(
+        BAMBOO.0,
+        BAMBOO.1,
+        "v0.2.70",
+        "bamboo_network_macosx_arm64.whl",
     );
+    assert_eq!(v, ok_link(&id, &url));
+    assert!(e.fake.hit_count(&format!("{tags}v0.2.70")) > 0);
 
     let (s, v) = e
         .download(&e.mallard, &id, Some("0.1.0"), "os=macosx&arch=arm64")
@@ -856,12 +881,13 @@ async fn duplicate_download_items_count_once() {
     e.add("mallard", BAMBOO).await;
     let id = id_of(BAMBOO);
 
-    let (s, v) = download_items(&e, &e.mallard, &[(id.as_str(), "0.2.79"); 60]).await;
+    add_unstored_bamboo_release(&e.fake);
+    let (s, v) = download_items(&e, &e.mallard, &[(id.as_str(), "0.2.70"); 60]).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let url = e.fake.asset_url(
         BAMBOO.0,
         BAMBOO.1,
-        "v0.2.79",
+        "v0.2.70",
         "bamboo_network_linux_x86_64.whl",
     );
     assert_eq!(v, ok_link(&id, &url));
@@ -878,8 +904,9 @@ async fn old_version_lookups_are_limited_per_request() {
 
     // Seven versions that do not exist, then one that does, past the limit;
     // the latest one needs no lookup and is still served.
+    add_unstored_bamboo_release(&e.fake);
     let old = [
-        "0.1.0", "0.1.1", "0.1.2", "0.1.3", "0.1.4", "0.1.5", "0.1.6", "0.2.79",
+        "0.1.0", "0.1.1", "0.1.2", "0.1.3", "0.1.4", "0.1.5", "0.1.6", "0.2.70",
     ];
     let mut items: Vec<(&str, &str)> = old.iter().map(|v| (id.as_str(), *v)).collect();
     items.push((id.as_str(), "0.2.80"));
@@ -894,7 +921,7 @@ async fn old_version_lookups_are_limited_per_request() {
     assert_eq!(v["data"].as_array().unwrap().len(), 1, "{v}");
 
     // The limit is per request.
-    let (_, v) = download_items(&e, &e.mallard, &[(id.as_str(), "0.2.79")]).await;
+    let (_, v) = download_items(&e, &e.mallard, &[(id.as_str(), "0.2.70")]).await;
     assert_eq!(v["data"].as_array().unwrap().len(), 1, "{v}");
 }
 
@@ -904,8 +931,9 @@ async fn old_version_lookups_are_limited_per_hour() {
     e.add("mallard", BAMBOO).await;
     let id = id_of(BAMBOO);
     let tags = format!("/repos/{}/{}/releases/tags/", BAMBOO.0, BAMBOO.1);
+    add_unstored_bamboo_release(&e.fake);
     let old = async || {
-        e.download(&e.mallard, &id, Some("0.2.79"), "os=linux&arch=x86_64")
+        e.download(&e.mallard, &id, Some("0.2.70"), "os=linux&arch=x86_64")
             .await
             .1
     };

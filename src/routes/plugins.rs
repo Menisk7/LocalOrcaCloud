@@ -11,8 +11,8 @@ use crate::plugins::assets::pick_asset;
 use crate::plugins::check::{self, AddError, CheckError, MAX_PER_ACCOUNT};
 use crate::plugins::github::GhError;
 use crate::plugins::repo::{self, RepoRef};
-use crate::plugins::store::{self, Kind, Source, Subscription};
-use crate::plugins::version::{is_newer, strip_v};
+use crate::plugins::store::{self, Kind, Source, StoredRelease, Subscription};
+use crate::plugins::version::strip_v;
 use crate::plugins::{CHECK_COST, OLD_VERSION_COST, OverBudget, Plugins, files, github};
 use crate::routes::web::WebUser;
 use axum::{
@@ -77,6 +77,11 @@ pub fn router() -> Router<AppState> {
         .route("/web/api/plugins", get(pane_list).post(pane_add))
         .route("/web/api/plugins/{id}", delete(pane_remove))
         .route("/web/api/plugins/{id}/check", post(pane_check))
+        .route("/web/api/plugins/versions", get(pane_versions_new))
+        .route(
+            "/web/api/plugins/{id}/version",
+            get(pane_versions_mine).post(pane_choose),
+        )
 }
 
 fn failed(status: StatusCode) -> Response {
@@ -114,22 +119,32 @@ pub fn base_url(st: &AppState, headers: &HeaderMap) -> String {
     format!("{scheme}://{host}")
 }
 
-fn changelog_json(s: &Source) -> Vec<Value> {
-    s.changelog
-        .iter()
-        .map(|c| {
-            json!({
-                "id": format!("{}-{}", s.id, c.version),
-                "plugin_id": s.id,
-                "version": c.version,
-                "changelog": c.text,
-                "created_time": c.created_s,
-            })
+/// The release notes the account sees: those of the releases it takes.
+fn changelog_json(sub: &Subscription) -> Vec<Value> {
+    let s = &sub.source;
+    let entry = |version: &str, text: &str, created_s: i64| {
+        json!({
+            "id": format!("{}-{}", s.id, version),
+            "plugin_id": s.id,
+            "version": version,
+            "changelog": text,
+            "created_time": created_s,
         })
-        .collect()
+    };
+    if s.kind == Some(Kind::Release) && !s.releases.is_empty() {
+        sub.channel()
+            .map(|r| entry(&r.version, &r.notes, r.published_s))
+            .collect()
+    } else {
+        s.changelog
+            .iter()
+            .map(|c| entry(&c.version, &c.text, c.created_s))
+            .collect()
+    }
 }
 
-fn plugin_json(s: &Source) -> Value {
+fn plugin_json(sub: &Subscription) -> Value {
+    let s = &sub.source;
     let name = s
         .name
         .as_deref()
@@ -139,7 +154,7 @@ fn plugin_json(s: &Source) -> Value {
         "uuid": s.id,
         "id": s.id,
         "name": name,
-        "version": s.latest_version.as_deref().unwrap_or(""),
+        "version": sub.offered_version().unwrap_or_default(),
         "creator_display_name": s.author.as_deref().unwrap_or(&s.owner),
         "type_label": "GitHub",
         "sharing_token": s.id,
@@ -151,7 +166,7 @@ fn plugin_json(s: &Source) -> Value {
     {
         v["entry_package"] = json!(pkg);
     }
-    v["changelog"] = json!(changelog_json(s));
+    v["changelog"] = json!(changelog_json(sub));
     v
 }
 
@@ -171,7 +186,7 @@ async fn list(State(st): State<AppState>, user: AuthUser) -> Response {
     let data: Vec<Value> = subs
         .iter()
         .filter(|s| s.source.kind.is_some())
-        .map(|s| plugin_json(&s.source))
+        .map(plugin_json)
         .collect();
     Json(json!({"data": data, "not_found": [], "unauthorised": []})).into_response()
 }
@@ -268,7 +283,7 @@ async fn changelog(State(st): State<AppState>, user: AuthUser, Path(id): Path<St
         .iter()
         .find(|s| s.source.id == id && s.source.kind.is_some())
     {
-        Some(s) => Json(json!({"data": changelog_json(&s.source)})).into_response(),
+        Some(s) => Json(json!({"data": changelog_json(s)})).into_response(),
         None => failed(StatusCode::NOT_FOUND),
     }
 }
@@ -362,8 +377,9 @@ async fn download(
         lookups_left: MAX_OLD_LOOKUPS,
     };
     for (id, wanted) in items {
-        let outcome = match subs.iter().find(|s| s.source.id == id) {
-            Some(sub) => ask.link_for(&sub.source, wanted.as_deref()).await,
+        let sub = subs.iter().find(|s| s.source.id == id);
+        let outcome = match sub {
+            Some(sub) => ask.link_for(sub, wanted.as_deref()).await,
             None => {
                 let (db, id) = (st.db.clone(), id.clone());
                 match app::blocking(move || store::source(&db, &id).is_some()).await {
@@ -413,9 +429,12 @@ struct Ask<'a> {
 }
 
 impl Ask<'_> {
-    /// The link for version `wanted` (latest when `None`) of `s`.
-    async fn link_for(&mut self, s: &Source, wanted: Option<&str>) -> Outcome {
-        let latest = s.latest_version.as_deref();
+    /// The link for version `wanted` of the account's plugin `sub` (the one
+    /// it is offered when `None`).
+    async fn link_for(&mut self, sub: &Subscription, wanted: Option<&str>) -> Outcome {
+        let s = &sub.source;
+        let offered = sub.offered_version();
+        let latest = offered.as_deref();
         match s.kind {
             None => Outcome::NotFound(PLUGIN_NOT_FOUND),
             Some(Kind::Source) => {
@@ -434,17 +453,21 @@ impl Ask<'_> {
                 )
             }
             Some(Kind::Release) => {
-                // The latest one is stored; only an older one asks GitHub.
-                let (assets, version) = match wanted.filter(|v| Some(*v) != latest) {
-                    Some(older) => match self.older_release(s, older).await {
-                        Some(assets) => (assets, older.to_string()),
-                        None => return Outcome::NotFound(VERSION_NOT_FOUND),
-                    },
-                    None => match latest {
-                        Some(latest) => (s.assets.clone(), latest.to_string()),
-                        None => return Outcome::NotFound(VERSION_NOT_FOUND),
-                    },
+                // The 30 newest are stored; only an older one asks GitHub.
+                let Some(version) = wanted.or(latest) else {
+                    return Outcome::NotFound(VERSION_NOT_FOUND);
                 };
+                let assets = if let Some(r) = sub.release(version) {
+                    r.assets.clone()
+                } else if s.latest_version.as_deref() == Some(version) && !s.assets.is_empty() {
+                    s.assets.clone()
+                } else {
+                    match self.older_release(s, version, sub.prereleases).await {
+                        Some(assets) => assets,
+                        None => return Outcome::NotFound(VERSION_NOT_FOUND),
+                    }
+                };
+                let version = version.to_string();
                 match pick_asset(&assets, self.os, self.arch) {
                     Some(a) => Outcome::Link(a.url.clone(), version),
                     None => Outcome::NotFound(OS_NOT_FOUND),
@@ -460,6 +483,7 @@ impl Ask<'_> {
         &mut self,
         s: &Source,
         version: &str,
+        prereleases: bool,
     ) -> Option<Vec<crate::plugins::assets::Asset>> {
         self.lookups_left = self.lookups_left.checked_sub(1)?;
         let now_ms = (self.st.clock)();
@@ -473,7 +497,8 @@ impl Ask<'_> {
             let found =
                 github::release_by_tag(self.p, &self.st.db, (self.st.clock)(), &r, &tag).await;
             match found {
-                Ok(Some(rel)) => return Some(rel.assets),
+                Ok(Some(rel)) if prereleases || !rel.prerelease => return Some(rel.assets),
+                Ok(Some(_)) => return None,
                 Ok(None) => {}
                 Err(e) => {
                     tracing::warn!(
@@ -592,10 +617,6 @@ fn too_many_requests(e: &OverBudget) -> Response {
 
 fn pane_row(sub: &Subscription) -> Value {
     let s = &sub.source;
-    let update = match (&s.latest_version, &sub.downloaded_version) {
-        (Some(latest), Some(have)) => is_newer(latest, have),
-        _ => false,
-    };
     json!({
         "id": s.id,
         "owner": s.owner,
@@ -604,9 +625,14 @@ fn pane_row(sub: &Subscription) -> Value {
         "name": s.name,
         "description": s.description,
         "kind": s.kind.map(Kind::as_str),
-        "latest_version": s.latest_version,
+        "latest_version": sub.offered_version(),
+        "newest_version": sub.newest_version(),
         "installed_version": sub.downloaded_version,
-        "update_available": update,
+        "update_available": sub.update_available(),
+        "prereleases": sub.prereleases,
+        "chosen_version": sub.chosen_version,
+        "has_prereleases": s.releases.iter().any(|r| r.prerelease),
+        "has_versions": s.kind == Some(Kind::Release) && !s.releases.is_empty(),
         "checked_at": s.checked_at,
         "error": s.error,
     })
@@ -636,6 +662,218 @@ async fn pane_list(State(st): State<AppState>, WebUser(u): WebUser) -> Response 
 #[derive(Deserialize)]
 struct AddBody {
     repo: String,
+    /// The version to start with; the newest when absent.
+    #[serde(default)]
+    version: Option<String>,
+    /// Also take pre-releases; on by itself for a pre-release `version`.
+    #[serde(default)]
+    prereleases: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct ChooseBody {
+    #[serde(default)]
+    version: Option<String>,
+    prereleases: bool,
+}
+
+/// What the version window lists.
+fn versions_json(releases: &[StoredRelease]) -> Value {
+    let rows: Vec<Value> = releases
+        .iter()
+        .map(|r| {
+            json!({
+                "version": r.version,
+                "prerelease": r.prerelease,
+                "published_s": r.published_s,
+            })
+        })
+        .collect();
+    json!({
+        "versions": rows,
+        "newest": releases.iter().find(|r| !r.prerelease).map(|r| &r.version),
+        "newest_any": releases.first().map(|r| &r.version),
+    })
+}
+
+/// Stores the account's version choice for `sub`. A pre-release version
+/// turns pre-releases on; picking the newest one just follows the newest.
+/// Without `prereleases` a plugin with only pre-releases takes them.
+fn apply_choice(
+    st: &AppState,
+    sub: &Subscription,
+    user_id: &str,
+    version: Option<&str>,
+    prereleases: Option<bool>,
+) -> Result<Subscription, &'static str> {
+    let s = &sub.source;
+    let picked = match version.filter(|v| !v.is_empty()) {
+        Some(v) => Some(
+            s.releases
+                .iter()
+                .find(|r| r.version == v)
+                .ok_or("that version is not available any more")?,
+        ),
+        None => None,
+    };
+    let only_pre = !s.releases.is_empty() && s.releases.iter().all(|r| r.prerelease);
+    let pre = picked.is_some_and(|r| r.prerelease) || prereleases.unwrap_or(only_pre);
+    let mut next = sub.clone();
+    next.prereleases = pre;
+    next.chosen_version = None;
+    next.chosen_baseline = None;
+    let newest = next.newest_version();
+    let chosen = picked
+        .filter(|r| Some(&r.version) != newest.as_ref())
+        .map(|r| (r.version.clone(), newest.clone().unwrap_or_default()));
+    next.chosen_version = chosen.as_ref().map(|c| c.0.clone());
+    next.chosen_baseline = chosen.as_ref().map(|c| c.1.clone());
+    let conn = crate::db::lock(&st.db);
+    match store::set_choice_in(
+        &conn,
+        user_id,
+        &s.id,
+        pre,
+        chosen.as_ref().map(|c| (c.0.as_str(), c.1.as_str())),
+    ) {
+        Ok(true) => Ok(next),
+        Ok(false) => Err("no such plugin in your list"),
+        Err(e) => {
+            tracing::error!("storing a version choice failed: {e}");
+            Err("the server could not store the choice")
+        }
+    }
+}
+
+/// `GET /web/api/plugins/versions?repo=owner/repo`: what the version window
+/// lists before a plugin is added. A repository another account has is
+/// answered from the database; a new one asks GitHub (counted like a check).
+async fn pane_versions_new(
+    State(st): State<AppState>,
+    WebUser(u): WebUser,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(p) = st.plugins.clone() else {
+        return pane_disabled();
+    };
+    let Ok(r) = repo::parse_repo(q.get("repo").map(String::as_str).unwrap_or_default()) else {
+        return pane_err(
+            StatusCode::BAD_REQUEST,
+            "bad_repo",
+            &AddError::BadRepo.to_string(),
+        );
+    };
+    let id = repo::plugin_id(&r);
+    let (db, sid) = (st.db.clone(), id.clone());
+    let stored = match app::blocking(move || store::source(&db, &sid)).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if let Some(s) = stored
+        .filter(|s| s.kind.is_some() && (s.kind == Some(Kind::Source) || !s.releases.is_empty()))
+    {
+        let mut v = versions_json(&s.releases);
+        v["kind"] = json!(s.kind.map(Kind::as_str));
+        return Json(v).into_response();
+    }
+    let now_ms = (st.clock)();
+    if let Err(e) = github::check_limit(&p, now_ms) {
+        return github_err(&e);
+    }
+    if let Err(e) = p.spend(&u.id, CHECK_COST, now_ms) {
+        return too_many_requests(&e);
+    }
+    let releases = match github::releases(&p, &st.db, now_ms, &r).await {
+        Ok(rel) => rel,
+        Err(e) => return github_err(&e),
+    };
+    let installable: Vec<StoredRelease> = releases
+        .into_iter()
+        .filter(|rel| {
+            rel.assets.iter().any(|a| {
+                let n = a.name.to_lowercase();
+                n.ends_with(".whl") || n.ends_with(".py")
+            })
+        })
+        .map(|rel| StoredRelease {
+            version: strip_v(&rel.tag).to_string(),
+            tag: rel.tag,
+            prerelease: rel.prerelease,
+            published_s: rel.published_s,
+            notes: String::new(),
+            assets: rel.assets,
+        })
+        .collect();
+    let mut v = versions_json(&installable);
+    v["kind"] = json!(if installable.is_empty() {
+        None
+    } else {
+        Some("release")
+    });
+    Json(v).into_response()
+}
+
+/// `GET /web/api/plugins/{id}/version`: the versions of a plugin in the
+/// account's list, with its current choice.
+async fn pane_versions_mine(
+    State(st): State<AppState>,
+    WebUser(u): WebUser,
+    Path(id): Path<String>,
+) -> Response {
+    if st.plugins.is_none() {
+        return pane_disabled();
+    }
+    let subs = match my_plugins(&st, &u.id).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let Some(sub) = subs.iter().find(|s| s.source.id == id) else {
+        return not_subscribed();
+    };
+    let mut v = versions_json(&sub.source.releases);
+    v["kind"] = json!(sub.source.kind.map(Kind::as_str));
+    v["prereleases"] = json!(sub.prereleases);
+    v["chosen_version"] = json!(sub.chosen_version);
+    v["offered_version"] = json!(sub.offered_version());
+    Json(v).into_response()
+}
+
+/// `POST /web/api/plugins/{id}/version {version, prereleases}`: changes the
+/// version the account's PCs are offered.
+async fn pane_choose(
+    State(st): State<AppState>,
+    WebUser(u): WebUser,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    if st.plugins.is_none() {
+        return pane_disabled();
+    }
+    let Ok(b) = serde_json::from_slice::<ChooseBody>(&body) else {
+        return pane_err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "send {\"version\": \"1.2.0\" or null, \"prereleases\": true or false}",
+        );
+    };
+    let subs = match my_plugins(&st, &u.id).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let Some(sub) = subs.into_iter().find(|s| s.source.id == id) else {
+        return not_subscribed();
+    };
+    let st2 = st.clone();
+    let uid = u.id.clone();
+    let chosen = app::blocking(move || {
+        apply_choice(&st2, &sub, &uid, b.version.as_deref(), Some(b.prereleases))
+    })
+    .await;
+    match chosen {
+        Ok(Ok(next)) => Json(pane_row(&next)).into_response(),
+        Ok(Err(why)) => pane_err(StatusCode::UNPROCESSABLE_ENTITY, "bad_version", why),
+        Err(r) => r,
+    }
 }
 
 async fn pane_add(State(st): State<AppState>, WebUser(u): WebUser, body: Bytes) -> Response {
@@ -650,7 +888,29 @@ async fn pane_add(State(st): State<AppState>, WebUser(u): WebUser, body: Bytes) 
         );
     };
     match check::add_repo(&p, &st.db, (st.clock)(), &u.id, &b.repo).await {
-        Ok(sub) => Json(pane_row(&sub)).into_response(),
+        Ok(sub) => {
+            let st2 = st.clone();
+            let uid = u.id.clone();
+            let (version, pre) = (b.version.clone(), b.prereleases);
+            // A version that cannot be chosen leaves it following the newest.
+            let chosen = app::blocking(move || {
+                match apply_choice(&st2, &sub, &uid, version.as_deref(), pre) {
+                    Ok(next) => (next, None),
+                    Err(why) => (sub, Some(why)),
+                }
+            })
+            .await;
+            match chosen {
+                Ok((row, note)) => {
+                    let mut row = pane_row(&row);
+                    if let Some(why) = note {
+                        row["note"] = json!(why);
+                    }
+                    Json(row).into_response()
+                }
+                Err(r) => r,
+            }
+        }
         Err(AddError::BadRepo) => pane_err(
             StatusCode::BAD_REQUEST,
             "bad_repo",

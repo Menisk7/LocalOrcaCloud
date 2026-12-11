@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 pub type Db = Arc<Mutex<Connection>>;
 
 /// Schema version stamped into `PRAGMA user_version` once migrations have run.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS users(
@@ -193,6 +193,23 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
            body BLOB NOT NULL,
            fetched_at INTEGER NOT NULL);",
     )?;
+    // Version 5: a repository's installable releases and pre-releases (JSON
+    // `[{version, tag, prerelease, published_s, notes, assets}]`), and per
+    // account whether it takes pre-releases and which version it picked.
+    for (table, column, def) in [
+        ("plugin_sources", "releases", "TEXT"),
+        (
+            "plugin_subscriptions",
+            "prereleases",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+        ("plugin_subscriptions", "chosen_version", "TEXT"),
+        ("plugin_subscriptions", "chosen_baseline", "TEXT"),
+    ] {
+        if !has_column(&tx, table, column)? {
+            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {def}"))?;
+        }
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()
 }
@@ -328,8 +345,10 @@ PRAGMA user_version = 1;
         let db = open_in_memory();
         let c = db.lock().unwrap();
         assert_eq!(version(&c), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 4);
+        assert_eq!(SCHEMA_VERSION, 5);
         assert!(has(&c, "oidc_identities", "subject"));
+        assert!(has(&c, "plugin_sources", "releases"));
+        assert!(has(&c, "plugin_subscriptions", "chosen_baseline"));
         assert!(has(&c, "users", "role"));
         assert!(has(&c, "web_sessions", "elevated_until"));
         assert!(has(&c, "web_sessions", "unlock_epoch"));
@@ -493,6 +512,43 @@ PRAGMA user_version = 2;
         drop(db);
         let db = open(&p).unwrap();
         assert_eq!(version(&db.lock().unwrap()), SCHEMA_VERSION);
+    }
+
+    /// A version 4 file with a plugin on an account gains the version 5
+    /// columns, keeps the row, and the account takes no pre-releases.
+    #[test]
+    fn upgrades_v4_to_v5() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("loc.db");
+        {
+            let db = open(&p).unwrap();
+            let c = db.lock().unwrap();
+            c.execute_batch(
+                "ALTER TABLE plugin_sources DROP COLUMN releases;
+                 ALTER TABLE plugin_subscriptions DROP COLUMN prereleases;
+                 ALTER TABLE plugin_subscriptions DROP COLUMN chosen_version;
+                 ALTER TABLE plugin_subscriptions DROP COLUMN chosen_baseline;
+                 PRAGMA user_version = 4;
+                 INSERT INTO users(id,username,display_name,password_hash,created_at) VALUES('u','n','N','h',1);
+                 INSERT INTO plugin_sources(id,owner,repo,kind,name,latest_version,created_at) VALUES('s','o','r','release','r','1.0',1);
+                 INSERT INTO plugin_subscriptions(user_id,source_id,added_at,downloaded_version) VALUES('u','s',1,'0.9');",
+            )
+            .unwrap();
+            assert!(!has(&c, "plugin_subscriptions", "prereleases"));
+        }
+        for _ in 0..2 {
+            let db = open(&p).unwrap();
+            let c = db.lock().unwrap();
+            assert_eq!(version(&c), SCHEMA_VERSION);
+            let row: (i64, Option<String>, String) = c
+                .query_row(
+                    "SELECT prereleases, chosen_version, downloaded_version FROM plugin_subscriptions",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(row, (0, None, "0.9".to_string()));
+        }
     }
 
     #[test]

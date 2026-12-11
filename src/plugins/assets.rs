@@ -26,6 +26,13 @@ pub fn pick_asset<'a>(
         })
         .collect();
     let stems: Vec<String> = candidates.iter().map(|a| stem(&a.name)).collect();
+    // A lone script is Python source: it runs on every system, whatever its
+    // name says (some authors name it after the system they built it on).
+    if let [only] = &candidates[..]
+        && only.name.to_lowercase().ends_with(".py")
+    {
+        return Some(only);
+    }
     if let ([only], [s]) = (&candidates[..], &stems[..])
         && !names_other(s, OS_TOKENS, os)
         && !names_other(s, ARCH_TOKENS, arch)
@@ -283,6 +290,18 @@ mod tests {
         }
         // Not knowing the platform keeps the only file.
         assert!(pick_asset(&[a(win[0])], None, None).is_some());
+    }
+
+    #[test]
+    fn lone_script_named_for_one_system_fits_every_system() {
+        let py = "spoolman_plugin_win_x86_64.py";
+        for (os, arch) in [("macosx", "arm64"), ("linux", "x86_64"), ("win", "x86_64")] {
+            assert_eq!(pick(&[py], os, arch).as_deref(), Some(py), "{os}/{arch}");
+        }
+        // Next to other scripts the names still decide.
+        let mac = "tool_macos.py";
+        assert_eq!(pick(&[py, mac], "macosx", "arm64").as_deref(), Some(mac));
+        assert_eq!(pick(&[py, mac], "linux", "x86_64"), None);
     }
 
     #[test]

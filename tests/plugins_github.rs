@@ -88,9 +88,12 @@ async fn reads_repo_and_releases() {
     let tags: Vec<&str> = rels.iter().map(|r| r.tag.as_str()).collect();
     assert_eq!(
         tags,
-        ["v0.2.80", "v0.2.79"],
-        "drafts and pre-releases dropped"
+        ["v0.2.81-rc1", "v0.2.80", "v0.2.79"],
+        "drafts dropped, pre-releases kept"
     );
+    let pre: Vec<bool> = rels.iter().map(|r| r.prerelease).collect();
+    assert_eq!(pre, [true, false, false]);
+    let rels = &rels[1..];
     assert_eq!(rels[0].body, "Faster seeds");
     assert_eq!(rels[0].published_s, 1_699_000_000);
     assert_eq!(rels[1].published_s, 1_698_000_000);
@@ -110,18 +113,24 @@ async fn reads_repo_and_releases() {
     assert_eq!(rels[1].assets.len(), 1);
     assert!(
         fake.hits()
-            .contains(&"GET /repos/mallard/feeder/releases?per_page=10".to_string()),
+            .contains(&"GET /repos/mallard/feeder/releases?per_page=30".to_string()),
         "{:?}",
         fake.hits()
     );
 
-    // An older release by its tag; drafts, pre-releases and unknown tags are none.
+    // An older release by its tag, a pre-release among them; drafts and
+    // unknown tags are none.
     let old = github::release_by_tag(&p, &db, NOW_MS, &r, "v0.2.79")
         .await
         .unwrap()
         .unwrap();
     assert_eq!(old, rels[1]);
-    for tag in ["v0.3.0", "v0.2.81-rc1", "v9.9.9"] {
+    let rc = github::release_by_tag(&p, &db, NOW_MS, &r, "v0.2.81-rc1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(rc.prerelease);
+    for tag in ["v0.3.0", "v9.9.9"] {
         assert_eq!(
             github::release_by_tag(&p, &db, NOW_MS, &r, tag)
                 .await

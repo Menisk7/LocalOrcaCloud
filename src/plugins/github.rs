@@ -81,10 +81,12 @@ pub struct RepoInfo {
     pub private: bool,
 }
 
-/// A published release (never a draft or a pre-release).
+/// A published release or pre-release (never a draft).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Release {
     pub tag: String,
+    /// Marked as a pre-release on GitHub.
+    pub prerelease: bool,
     /// Release notes, empty when there are none.
     pub body: String,
     /// Unix seconds; 0 if GitHub sent no readable time.
@@ -130,7 +132,7 @@ struct AssetJson {
 
 impl ReleaseJson {
     fn is_published(&self) -> bool {
-        !self.draft && !self.prerelease
+        !self.draft
     }
 
     fn into_release(self) -> Release {
@@ -143,6 +145,7 @@ impl ReleaseJson {
             .map_or(0, |t| t.unix_timestamp());
         Release {
             tag: self.tag_name,
+            prerelease: self.prerelease,
             body: self.body.unwrap_or_default(),
             published_s,
             assets: self
@@ -179,8 +182,8 @@ pub async fn repo_info(
     })
 }
 
-/// The published releases among the ten most recent ones (drafts and
-/// pre-releases dropped), newest first as GitHub lists them.
+/// The releases and pre-releases among the 30 most recent ones (drafts
+/// dropped), newest first as GitHub lists them.
 pub async fn releases(
     p: &Plugins,
     db: &Db,
@@ -190,7 +193,7 @@ pub async fn releases(
     let url = api_url(
         p,
         &["repos", &r.owner, &r.repo, "releases"],
-        Some(("per_page", "10")),
+        Some(("per_page", "30")),
     )?;
     let body = get_cached(p, db, now_ms, url, ACCEPT_JSON, ANSWER)
         .await?
@@ -203,8 +206,8 @@ pub async fn releases(
         .collect())
 }
 
-/// The release tagged exactly `tag`; `None` when there is none or it is a
-/// draft or pre-release.
+/// The release or pre-release tagged exactly `tag`; `None` when there is
+/// none or it is a draft.
 pub async fn release_by_tag(
     p: &Plugins,
     db: &Db,

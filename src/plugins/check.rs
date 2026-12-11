@@ -11,7 +11,7 @@
 
 use super::github::{self, GhError};
 use super::repo::{self, RepoError, RepoRef};
-use super::store::{self, Built, ChangelogEntry, Kind, Source, Subscription};
+use super::store::{self, Built, ChangelogEntry, Kind, Source, StoredRelease, Subscription};
 use super::version::strip_v;
 use super::wheel::{self, Project, WheelError};
 use super::{ADD_COST, OverBudget, Plugins};
@@ -151,34 +151,67 @@ async fn look(p: &Plugins, db: &Db, now_ms: i64, prev: &Source) -> Result<Found,
         dropped: Vec::new(),
     };
 
-    if let Some(latest) = releases
-        .first()
+    // The installable releases and pre-releases, for accounts that pick a
+    // version or take pre-releases.
+    let stored: Vec<StoredRelease> = releases
+        .iter()
         .filter(|rel| rel.assets.iter().any(|a| installable(&a.name)))
-    {
+        .map(|rel| StoredRelease {
+            version: strip_v(&rel.tag).to_string(),
+            tag: rel.tag.clone(),
+            prerelease: rel.prerelease,
+            published_s: rel.published_s,
+            notes: rel.body.clone(),
+            assets: rel.assets.clone(),
+        })
+        .collect();
+    let as_release = |mut next: Source, latest: Option<&StoredRelease>| {
         next.kind = Some(Kind::Release);
-        next.latest_version = Some(strip_v(&latest.tag).to_string());
-        next.latest_ref = Some(latest.tag.clone());
-        next.assets = latest.assets.clone();
+        next.latest_version = latest.map(|l| l.version.clone());
+        next.latest_ref = latest.map(|l| l.tag.clone());
+        next.assets = latest.map(|l| l.assets.clone()).unwrap_or_default();
         next.changelog = releases
             .iter()
+            .filter(|rel| !rel.prerelease)
             .map(|rel| ChangelogEntry {
                 version: strip_v(&rel.tag).to_string(),
                 text: rel.body.clone(),
                 created_s: rel.published_s,
             })
             .collect();
-        return Ok(unchanged(next, None));
+        next.releases = stored.clone();
+        unchanged(next, None)
+    };
+
+    // The newest release decides, as before pre-releases were read.
+    let newest_stable = releases.iter().find(|rel| !rel.prerelease);
+    if let Some(latest) = newest_stable
+        .filter(|rel| rel.assets.iter().any(|a| installable(&a.name)))
+        .and_then(|rel| stored.iter().find(|s| s.tag == rel.tag))
+    {
+        return Ok(as_release(next, Some(latest)));
     }
 
+    // Without a pyproject.toml, installable pre-releases (or older releases)
+    // still make it a release plugin.
+    let fallback = |e: CheckError| -> Result<Found, CheckError> {
+        if stored.is_empty() {
+            return Err(e);
+        }
+        let latest = stored.iter().find(|s| !s.prerelease);
+        Ok(as_release(next.clone(), latest))
+    };
     let sha = github::head_sha(p, db, now_ms, &r, &info.default_branch).await?;
-    let text = github::file_at(p, db, now_ms, &r, "pyproject.toml", &sha)
-        .await?
-        .ok_or_else(unusable)?;
-    let project = wheel::parse_pyproject(&text).map_err(|e| match e {
-        WheelError::NoProject => unusable(),
-        e => CheckError::Unusable(e.to_string()),
-    })?;
+    let Some(text) = github::file_at(p, db, now_ms, &r, "pyproject.toml", &sha).await? else {
+        return fallback(unusable());
+    };
+    let project = match wheel::parse_pyproject(&text) {
+        Ok(project) => project,
+        Err(WheelError::NoProject) => return fallback(unusable()),
+        Err(e) => return Err(CheckError::Unusable(e.to_string())),
+    };
     next.kind = Some(Kind::Source);
+    next.releases = Vec::new();
     next.latest_version = Some(project.version.clone());
     next.assets = Vec::new();
     next.changelog = Vec::new();

@@ -37,6 +37,19 @@ impl Kind {
     }
 }
 
+/// One GitHub release or pre-release with a file OrcaSlicer can install.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredRelease {
+    /// The tag without a leading `v`.
+    pub version: String,
+    pub tag: String,
+    pub prerelease: bool,
+    /// When it was published (Unix seconds, 0 when unknown).
+    pub published_s: i64,
+    pub notes: String,
+    pub assets: Vec<Asset>,
+}
+
 /// One release's notes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangelogEntry {
@@ -93,6 +106,10 @@ pub struct Source {
     pub import_name: Option<String>,
     /// Built wheels, newest first, at most two.
     pub built: Vec<Built>,
+    /// Installable releases and pre-releases among GitHub's 30 newest,
+    /// newest first (release kind only; empty until the next check for a
+    /// row stored by an older version).
+    pub releases: Vec<StoredRelease>,
     /// Last check GitHub answered, good or failed.
     pub checked_at: Option<i64>,
     /// Why the last check failed, also one GitHub did not answer; `None`
@@ -117,6 +134,7 @@ impl Source {
             changelog: Vec::new(),
             import_name: None,
             built: Vec::new(),
+            releases: Vec::new(),
             checked_at: None,
             error: None,
         }
@@ -131,11 +149,59 @@ pub struct Subscription {
     pub added_at: i64,
     /// The version last handed to one of the account's PCs.
     pub downloaded_version: Option<String>,
+    /// The account also takes pre-releases of this plugin.
+    pub prereleases: bool,
+    /// The version the account picked; `None` follows the newest one.
+    pub chosen_version: Option<String>,
+    /// The newest version (in the account's channel) when it picked: a
+    /// newer one than this ends the pick.
+    pub chosen_baseline: Option<String>,
+}
+
+impl Subscription {
+    /// The releases the account takes: all, or without pre-releases.
+    pub fn channel(&self) -> impl Iterator<Item = &StoredRelease> {
+        let pre = self.prereleases;
+        self.source
+            .releases
+            .iter()
+            .filter(move |r| pre || !r.prerelease)
+    }
+
+    /// The newest version the account takes, whatever it picked.
+    pub fn newest_version(&self) -> Option<String> {
+        if self.source.kind == Some(Kind::Release) && !self.source.releases.is_empty() {
+            return self.channel().next().map(|r| r.version.clone());
+        }
+        self.source.latest_version.clone()
+    }
+
+    /// The version the account's PCs are offered: the picked one, until a
+    /// version newer than the newest one at the time of picking appears.
+    pub fn offered_version(&self) -> Option<String> {
+        let newest = self.newest_version();
+        match (&self.chosen_version, &self.chosen_baseline, &newest) {
+            (Some(chosen), Some(base), Some(newest)) if !is_newer(newest, base) => {
+                Some(chosen.clone())
+            }
+            (Some(chosen), None, _) => Some(chosen.clone()),
+            _ => newest,
+        }
+    }
+
+    /// The stored release of `version`, when the account takes it.
+    pub fn release(&self, version: &str) -> Option<&StoredRelease> {
+        let found = self.source.releases.iter().find(|r| r.version == version)?;
+        let picked = self.chosen_version.as_deref() == Some(version);
+        (self.prereleases || !found.prerelease || picked).then_some(found)
+    }
 }
 
 const COLUMNS: &str = "s.id, s.owner, s.repo, s.kind, s.name, s.description, s.author, \
      s.latest_version, s.latest_ref, s.assets, s.changelog, s.import_name, s.built, \
-     s.checked_at, s.error";
+     s.checked_at, s.error, s.releases";
+const SUB_COLUMNS: &str = "sub.added_at, sub.downloaded_version, sub.prereleases, \
+     sub.chosen_version, sub.chosen_baseline";
 
 /// JSON column to list; an empty or unreadable value is an empty list.
 fn json_list<T: serde::de::DeserializeOwned>(text: Option<String>) -> Vec<T> {
@@ -168,14 +234,18 @@ fn source_from_row(r: &Row) -> rusqlite::Result<Source> {
         built: json_list(r.get(12)?),
         checked_at: r.get(13)?,
         error: r.get(14)?,
+        releases: json_list(r.get(15)?),
     })
 }
 
 fn subscription_from_row(r: &Row) -> rusqlite::Result<Subscription> {
     Ok(Subscription {
         source: source_from_row(r)?,
-        added_at: r.get(15)?,
-        downloaded_version: r.get(16)?,
+        added_at: r.get(16)?,
+        downloaded_version: r.get(17)?,
+        prereleases: r.get::<_, i64>(18)? != 0,
+        chosen_version: r.get(19)?,
+        chosen_baseline: r.get(20)?,
     })
 }
 
@@ -200,7 +270,7 @@ pub(super) fn subscription_in(
 ) -> rusqlite::Result<Option<Subscription>> {
     conn.query_row(
         &format!(
-            "SELECT {COLUMNS}, sub.added_at, sub.downloaded_version \
+            "SELECT {COLUMNS}, {SUB_COLUMNS} \
              FROM plugin_subscriptions sub JOIN plugin_sources s ON s.id = sub.source_id \
              WHERE sub.user_id = ?1 AND sub.source_id = ?2"
         ),
@@ -214,7 +284,7 @@ pub(super) fn subscription_in(
 pub fn list_for_user(db: &Db, user_id: &str) -> Vec<Subscription> {
     let conn = db::lock(db);
     let Ok(mut stmt) = conn.prepare(&format!(
-        "SELECT {COLUMNS}, sub.added_at, sub.downloaded_version \
+        "SELECT {COLUMNS}, {SUB_COLUMNS} \
          FROM plugin_subscriptions sub JOIN plugin_sources s ON s.id = sub.source_id \
          WHERE sub.user_id = ?1 ORDER BY sub.added_at, s.id"
     )) else {
@@ -283,6 +353,30 @@ pub fn unsubscribe(db: &Db, user_id: &str, ids: &[String]) -> Vec<String> {
     not_subscribed
 }
 
+/// The account's choice for plugin `id`: pre-releases or not, and a picked
+/// version with the newest one at that moment (`None` for both follows the
+/// newest). `false` when the account does not have the plugin.
+pub fn set_choice_in(
+    conn: &Connection,
+    user_id: &str,
+    id: &str,
+    prereleases: bool,
+    chosen: Option<(&str, &str)>,
+) -> rusqlite::Result<bool> {
+    let n = conn.execute(
+        "UPDATE plugin_subscriptions SET prereleases = ?3, chosen_version = ?4, \
+           chosen_baseline = ?5 WHERE user_id = ?1 AND source_id = ?2",
+        params![
+            user_id,
+            id,
+            prereleases,
+            chosen.map(|c| c.0),
+            chosen.map(|c| c.1)
+        ],
+    )?;
+    Ok(n > 0)
+}
+
 /// Records that the account's PC was handed `version`.
 pub fn record_download(
     db: &Db,
@@ -302,24 +396,20 @@ pub fn record_download(
 /// How many of the account's plugins have a newer version than the one its
 /// PCs last downloaded. Never-downloaded plugins do not count.
 pub fn updates_count(db: &Db, user_id: &str) -> usize {
-    let conn = db::lock(db);
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT s.latest_version, sub.downloaded_version \
-         FROM plugin_subscriptions sub JOIN plugin_sources s ON s.id = sub.source_id \
-         WHERE sub.user_id = ?1 AND sub.downloaded_version IS NOT NULL \
-           AND s.latest_version IS NOT NULL",
-    ) else {
-        return 0;
-    };
-    stmt.query_map([user_id], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    })
-    .map(|rows| {
-        rows.filter_map(Result::ok)
-            .filter(|(latest, have)| is_newer(latest, have))
-            .count()
-    })
-    .unwrap_or(0)
+    list_for_user(db, user_id)
+        .iter()
+        .filter(|s| s.update_available())
+        .count()
+}
+
+impl Subscription {
+    /// The account's PCs were handed a version older than the one offered.
+    pub fn update_available(&self) -> bool {
+        match (self.offered_version(), &self.downloaded_version) {
+            (Some(offered), Some(have)) => is_newer(&offered, have),
+            _ => false,
+        }
+    }
 }
 
 /// Repositories at least one account has whose last check is `interval_s`
@@ -344,8 +434,8 @@ pub(super) fn insert_in(conn: &Connection, s: &Source, now_s: i64) -> rusqlite::
     conn.execute(
         "INSERT OR IGNORE INTO plugin_sources(id, owner, repo, kind, name, description, \
            author, latest_version, latest_ref, assets, changelog, import_name, built, \
-           checked_at, error, created_at) \
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+           checked_at, error, created_at, releases) \
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         params![
             s.id,
             s.owner,
@@ -363,6 +453,7 @@ pub(super) fn insert_in(conn: &Connection, s: &Source, now_s: i64) -> rusqlite::
             s.checked_at,
             s.error,
             now_s,
+            to_json(&s.releases),
         ],
     )?;
     Ok(())
@@ -373,7 +464,7 @@ pub(super) fn save_checked_in(conn: &Connection, s: &Source) -> rusqlite::Result
     let n = conn.execute(
         "UPDATE plugin_sources SET kind = ?2, name = ?3, description = ?4, author = ?5, \
            latest_version = ?6, latest_ref = ?7, assets = ?8, changelog = ?9, \
-           import_name = ?10, built = ?11, checked_at = ?12, error = ?13 \
+           import_name = ?10, built = ?11, checked_at = ?12, error = ?13, releases = ?14 \
          WHERE id = ?1",
         params![
             s.id,
@@ -389,6 +480,7 @@ pub(super) fn save_checked_in(conn: &Connection, s: &Source) -> rusqlite::Result
             to_json(&s.built),
             s.checked_at,
             s.error,
+            to_json(&s.releases),
         ],
     )?;
     Ok(n > 0)
