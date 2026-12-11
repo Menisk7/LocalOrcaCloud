@@ -126,10 +126,10 @@ impl Config {
             .map(|s| s.trim().to_ascii_lowercase())
             .as_deref()
         {
-            None | Some("on") => Some(PluginSettings {
+            None | Some("" | "on") => Some(PluginSettings {
                 check_interval_s: match m.get("LOC_PLUGIN_CHECK_INTERVAL") {
-                    Some(s) => parse_interval(s)?,
-                    None => 24 * 3600,
+                    Some(s) if !s.trim().is_empty() => parse_interval(s)?,
+                    _ => 24 * 3600,
                 },
                 github_token: m
                     .get("LOC_GITHUB_TOKEN")
@@ -200,14 +200,13 @@ fn parse_interval(s: &str) -> anyhow::Result<i64> {
     let t = s.trim();
     let bad =
         || anyhow::anyhow!("invalid LOC_PLUGIN_CHECK_INTERVAL {s:?} (expected e.g. 90m, 24h, 1d)");
-    let (num, unit) = t.split_at(t.len().saturating_sub(1));
-    let per = match unit {
-        "m" => 60,
-        "h" => 3600,
-        "d" => 86_400,
+    let per = match t.chars().next_back() {
+        Some('m') => 60,
+        Some('h') => 3600,
+        Some('d') => 86_400,
         _ => return Err(bad()),
     };
-    let n: i64 = num.parse().map_err(|_| bad())?;
+    let n: i64 = t[..t.len() - 1].parse().map_err(|_| bad())?;
     let secs = n.checked_mul(per).ok_or_else(bad)?;
     if secs < MIN_PLUGIN_INTERVAL_S {
         bail!("LOC_PLUGIN_CHECK_INTERVAL {s:?} is below the 15m minimum");
@@ -345,6 +344,10 @@ mod tests {
             None
         );
         assert!(Config::from_map(&m(&[("LOC_PLUGINS", "maybe")])).is_err());
+        for blank in ["", "  "] {
+            let c = Config::from_map(&m(&[("LOC_PLUGINS", blank)])).unwrap();
+            assert!(c.plugins.is_some(), "{blank:?}");
+        }
     }
     #[test]
     fn plugin_interval_parse() {
@@ -354,7 +357,10 @@ mod tests {
         assert_eq!(secs("2h"), 7200);
         assert_eq!(secs("1d"), 86_400);
         assert_eq!(secs(" 15m "), 900);
-        for bad in ["10m", "abc", "", "h", "5", "-1h", "1.5h"] {
+        for blank in ["", "  "] {
+            assert_eq!(secs(blank), 86_400, "{blank:?}");
+        }
+        for bad in ["10m", "abc", "h", "5", "-1h", "1.5h", "24ч", "é", "1日"] {
             assert!(get(bad).is_err(), "{bad:?}");
         }
     }

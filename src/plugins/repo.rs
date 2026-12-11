@@ -24,19 +24,27 @@ impl fmt::Display for RepoError {
 
 impl std::error::Error for RepoError {}
 
-/// Accepts `owner/repo` or a github.com address and returns the pair.
+/// `s` without `prefix`, which may be in any letter case.
+fn strip_prefix_any_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let (head, rest) = s.split_at_checked(prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then_some(rest)
+}
+
+/// Accepts `owner/repo` or a github.com address and returns the pair. A
+/// `?query` or `#fragment`, as copied from a browser, is ignored.
 pub fn parse_repo(input: &str) -> Result<RepoRef, RepoError> {
+    let input = input.split(['?', '#']).next().unwrap_or("");
     let mut rest = input.trim();
     let mut from_url = false;
     for scheme in ["https://", "http://"] {
-        if let Some(r) = rest.strip_prefix(scheme) {
+        if let Some(r) = strip_prefix_any_case(rest, scheme) {
             rest = r;
             from_url = true;
             break;
         }
     }
-    let rest_www = rest.strip_prefix("www.").unwrap_or(rest);
-    if let Some(r) = rest_www.strip_prefix("github.com/") {
+    let rest_www = strip_prefix_any_case(rest, "www.").unwrap_or(rest);
+    if let Some(r) = strip_prefix_any_case(rest_www, "github.com/") {
         rest = r;
         from_url = true;
     } else if from_url {
@@ -101,6 +109,13 @@ mod tests {
             "github.com/persano/bamboo-network-plugin/",
             "https://github.com/persano/bamboo-network-plugin/tree/main/docs",
             " http://www.github.com/persano/bamboo-network-plugin ",
+            "https://github.com/persano/bamboo-network-plugin#readme",
+            "https://github.com/persano/bamboo-network-plugin?tab=readme-ov-file",
+            "https://github.com/persano/bamboo-network-plugin?tab=readme-ov-file#install",
+            "https://github.com/persano/bamboo-network-plugin.git/#a/b?c",
+            "HTTPS://GitHub.com/persano/bamboo-network-plugin",
+            "Http://WWW.GITHUB.COM/persano/bamboo-network-plugin",
+            "GitHub.com/persano/bamboo-network-plugin",
         ] {
             let r = parse_repo(s).unwrap_or_else(|e| panic!("{s}: {e}"));
             assert_eq!(r.owner, "persano", "{s}");
@@ -117,6 +132,11 @@ mod tests {
             "persano",
             "https://gitlab.com/a/b",
             "a/b c",
+            "#a/b",
+            "a?/b",
+            "https://github.com/?a/b",
+            "https://github.com.example.lan/a/b",
+            "ééééééé/b",
             "../x",
             long_owner.as_str(),
             long_repo.as_str(),

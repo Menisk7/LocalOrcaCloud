@@ -13,7 +13,8 @@ pub mod wheel;
 use crate::config::PluginSettings;
 use anyhow::Context;
 use std::collections::HashMap;
-use std::os::unix::fs::DirBuilderExt;
+use std::fs::Permissions;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicI64;
 use std::sync::{Mutex, PoisonError};
@@ -47,6 +48,11 @@ impl Plugins {
             .mode(0o700)
             .create(&cache_dir)
             .with_context(|| format!("creating {}", cache_dir.display()))?;
+        // One that already existed keeps its mode until here. Some network
+        // shares have no modes to change; that is no reason not to start.
+        if let Err(e) = std::fs::set_permissions(&cache_dir, Permissions::from_mode(0o700)) {
+            tracing::warn!("could not make {} private: {e}", cache_dir.display());
+        }
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(60))
@@ -82,7 +88,6 @@ impl Plugins {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn new_creates_private_cache_dir() {
@@ -99,8 +104,13 @@ mod tests {
             std::fs::metadata(&cache).unwrap().permissions().mode() & 0o777,
             0o700
         );
-        // Creating it again over an existing directory is fine.
-        Plugins::new(settings, cache).unwrap();
+        // Over an existing directory, it is made private again.
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Plugins::new(settings, cache.clone()).unwrap();
+        assert_eq!(
+            std::fs::metadata(&cache).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 
     #[test]
