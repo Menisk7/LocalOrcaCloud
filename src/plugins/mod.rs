@@ -3,6 +3,7 @@
 
 pub mod assets;
 pub mod check;
+pub mod files;
 pub mod github;
 pub mod repo;
 pub mod store;

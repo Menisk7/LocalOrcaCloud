@@ -18,6 +18,9 @@ pub struct AppState {
     pub registration_open: bool,
     /// The listener itself terminates TLS (`LOC_TLS=internal`).
     pub https: bool,
+    /// A reverse proxy sits in front (`LOC_CLIENT_IP_SOURCE` is not the
+    /// peer address), so its `X-Forwarded-Proto` can be trusted.
+    pub behind_proxy: bool,
     pub login_limiter: Arc<routes::login::Limiter>,
     /// Seals the two-step secrets stored in the database.
     pub mfa_key: Arc<totp::MfaKey>,
@@ -37,6 +40,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(routes::oidc::router())
         .merge(routes::web::router())
         .merge(routes::admin::router())
+        .merge(routes::plugins::router())
         .merge(routes::stubs::router())
         .with_state(state)
 }

@@ -33,6 +33,7 @@ pub fn test_app() -> (Router, AppState, Arc<AtomicI64>) {
         clock: clock::fixed(t.clone()),
         registration_open: true,
         https: false,
+        behind_proxy: false,
         login_limiter: Default::default(),
         mfa_key: Arc::new(TEST_KEY),
         password_login: true,

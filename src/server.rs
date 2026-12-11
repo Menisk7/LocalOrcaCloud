@@ -198,6 +198,10 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
         clock,
         registration_open: cfg.registration_open,
         https: cfg.tls == TlsMode::Internal,
+        behind_proxy: !matches!(
+            cfg.client_ip_source,
+            axum_client_ip::ClientIpSource::ConnectInfo
+        ),
         login_limiter: Default::default(),
         mfa_key,
         password_login: cfg.password_login,
