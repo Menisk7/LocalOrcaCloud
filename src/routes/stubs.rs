@@ -4,6 +4,7 @@
 //! `routes::plugins`, which gives these same answers when plugins are off.
 
 use crate::app::{AppState, AuthUser};
+use crate::debug;
 use axum::{
     Json, Router,
     extract::Request,
@@ -80,6 +81,16 @@ pub(crate) async fn unhandled(req: Request) -> Response {
         method = %req.method(),
         path = %req.uri().path(),
         "unhandled Orca Cloud route"
+    );
+    debug::problem(
+        || {
+            format!(
+                "OrcaSlicer asked for something this server does not offer: {} {}",
+                req.method(),
+                req.uri().path()
+            )
+        },
+        "Usually harmless. If a feature is missing, report this line.",
     );
     failed_body()
 }

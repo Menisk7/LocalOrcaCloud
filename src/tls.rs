@@ -19,12 +19,14 @@ use rcgen::{
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
 use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use time::{Duration, OffsetDateTime};
 
 const CA_DAYS: i64 = 3650;
@@ -395,6 +397,64 @@ pub fn renew(dir: &Path, hostnames: &[String], cfg: &RustlsConfig) -> anyhow::Re
     Ok(true)
 }
 
+tokio::task_local! {
+    static CLIENT_NAME: Arc<OnceLock<String>>;
+}
+
+/// Runs the TLS handshake `f`; `name` then holds the host name the client
+/// asked for, if it sent one. A failed handshake does not say it otherwise.
+pub async fn noting_client_name<F: Future>(name: Arc<OnceLock<String>>, f: F) -> F::Output {
+    CLIENT_NAME.scope(name, f).await
+}
+
+/// The one server certificate, whatever name the client asks for.
+#[derive(Debug)]
+struct OneCert(Arc<CertifiedKey>);
+
+impl ResolvesServerCert for OneCert {
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        if let Some(name) = hello.server_name() {
+            let _ = CLIENT_NAME.try_with(|n| n.set(name.to_string()));
+        }
+        Some(self.0.clone())
+    }
+}
+
+/// The certificates in use, as debug mode shows them.
+#[derive(Debug, Clone)]
+pub struct CertInfo {
+    pub ca_name: String,
+    pub ca_fingerprint: String,
+    pub ca_until: String,
+    pub server_until: String,
+}
+
+/// Reads the certificates in `dir`; `None` when either cannot be read.
+pub fn cert_info(dir: &Path) -> Option<CertInfo> {
+    let read = |file: &str| {
+        let pem = std::fs::read_to_string(dir.join(file)).ok()?;
+        let der = pem_to_der(&pem).ok()?;
+        let (_, x) = x509_parser::parse_x509_certificate(&der).ok()?;
+        let name = x
+            .subject()
+            .iter_common_name()
+            .next()
+            .and_then(|n| n.as_str().ok())
+            .unwrap_or("?")
+            .to_string();
+        let until = x.validity().not_after.to_datetime().date().to_string();
+        Some((pem, name, until))
+    };
+    let (ca_pem, ca_name, ca_until) = read("ca.crt")?;
+    let (_, _, server_until) = read("server.crt")?;
+    Some(CertInfo {
+        ca_name,
+        ca_fingerprint: fingerprint_sha256(&ca_pem),
+        ca_until,
+        server_until,
+    })
+}
+
 fn server_config(paths: &CertPaths) -> anyhow::Result<Arc<rustls::ServerConfig>> {
     let certs = rustls_pemfile::certs(&mut std::fs::read(&paths.server_cert)?.as_slice())
         .collect::<Result<Vec<_>, _>>()?;
@@ -403,7 +463,11 @@ fn server_config(paths: &CertPaths) -> anyhow::Result<Arc<rustls::ServerConfig>>
     let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(ring_provider()))
         .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])?
         .with_no_client_auth()
-        .with_single_cert(certs, key)?;
+        .with_cert_resolver(Arc::new(OneCert(Arc::new(CertifiedKey::from_der(
+            certs,
+            key,
+            &ring_provider(),
+        )?))));
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(Arc::new(cfg))
 }

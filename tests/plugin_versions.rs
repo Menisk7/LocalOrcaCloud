@@ -428,3 +428,49 @@ async fn an_unknown_version_still_adds_the_plugin() {
         "{row}"
     );
 }
+
+/// Debug mode says which version an account's PCs are offered.
+#[tokio::test]
+async fn debug_mode_follows_version_choices() {
+    use localorcacloud::debug::{Level, Reporter, observe};
+    use std::sync::{Arc, Mutex};
+    let mut e = Env::new().await;
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = lines.clone();
+    let reporter = Arc::new(Reporter::new(move |_, line| {
+        sink.lock().unwrap().push(line.to_string())
+    }));
+    reporter.set_level(Level::Steps);
+    e.app = e
+        .app
+        .clone()
+        .layer(axum::middleware::from_fn_with_state(reporter, observe));
+    let expect = |what: &str| {
+        let got = std::mem::take(&mut *lines.lock().unwrap()).join("\n");
+        assert!(got.contains(what), "{what:?} is not in:\n{got}");
+    };
+    let id = id_of(FEEDER);
+    e.add(
+        &e.mallard,
+        json!({"repo": "pond/feeder", "version": "0.9.0"}),
+    )
+    .await;
+    expect("added pond/feeder: 0.9.0 (picked; it follows the newest once a newer version appears)");
+    e.choose(
+        &e.mallard,
+        &id,
+        json!({"version": null, "prereleases": true}),
+    )
+    .await;
+    expect("changed the version of pond/feeder: 1.1.0-rc1, pre-releases included");
+    e.choose(
+        &e.mallard,
+        &id,
+        json!({"version": "7.7.7", "prereleases": false}),
+    )
+    .await;
+    expect("PROBLEM: a version could not be chosen: that version is not available any more");
+    e.add(&e.teal, json!({"repo": "pond/feeder", "version": "9.9.9"}))
+        .await;
+    expect("PROBLEM: the picked version was not used");
+}

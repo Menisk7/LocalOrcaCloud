@@ -7,6 +7,7 @@
 
 use super::stubs::{self, unhandled};
 use crate::app::{self, AppState, AuthUser};
+use crate::debug;
 use crate::plugins::assets::pick_asset;
 use crate::plugins::check::{self, AddError, CheckError, MAX_PER_ACCOUNT};
 use crate::plugins::github::GhError;
@@ -188,6 +189,7 @@ async fn list(State(st): State<AppState>, user: AuthUser) -> Response {
         .filter(|s| s.source.kind.is_some())
         .map(plugin_json)
         .collect();
+    debug::step(|| format!("read the plugin list ({} plugins)", data.len()));
     Json(json!({"data": data, "not_found": [], "unauthorised": []})).into_response()
 }
 
@@ -389,6 +391,7 @@ async fn download(
                 }
             }
         };
+        explain(&outcome, sub.map(|s| &s.source), &base, (&os, &arch));
         match outcome {
             Outcome::Link(link, version) => {
                 let (db, now_ms, uid, pid) = (
@@ -414,6 +417,70 @@ async fn download(
     }
     Json(json!({"data": data, "not_found": not_found, "unauthorised": unauthorised}))
         .into_response()
+}
+
+/// What the account's PCs are offered of `sub`, in words, for debug mode.
+fn offer_words(sub: &Subscription) -> String {
+    let version = sub
+        .offered_version()
+        .unwrap_or_else(|| "nothing yet".into());
+    let picked = if sub.chosen_version.is_some() {
+        " (picked; it follows the newest once a newer version appears)"
+    } else {
+        ""
+    };
+    let pre = if sub.prereleases {
+        ", pre-releases included"
+    } else {
+        ""
+    };
+    format!(
+        "{}/{}: {version}{picked}{pre}",
+        sub.source.owner, sub.source.repo
+    )
+}
+
+/// Says in debug mode what became of one requested plugin.
+fn explain(
+    outcome: &Outcome,
+    source: Option<&Source>,
+    base: &str,
+    (os, arch): (&Option<String>, &Option<String>),
+) {
+    let name = || source.map_or("a plugin".into(), |s| format!("{}/{}", s.owner, s.repo));
+    let pc = || {
+        let part = |p: &Option<String>| p.clone().unwrap_or_else(|| "unknown".into());
+        format!("{} {}", part(os), part(arch))
+    };
+    match outcome {
+        Outcome::Link(link, version) if link.starts_with(&format!("{base}/plugin-files/")) => {
+            debug::step(|| {
+                format!(
+                    "got the link to download {} {version} from this server",
+                    name()
+                )
+            })
+        }
+        Outcome::Link(_, version) => debug::step(|| {
+            format!(
+                "got the link to download {} {version} from GitHub. The PC does that by itself: \
+                 this server cannot see whether it works",
+                name()
+            )
+        }),
+        Outcome::NotFound(OS_NOT_FOUND) => debug::problem(
+            || format!("{} has no file for this PC ({})", name(), pc()),
+            "The plugin's author has to publish one for that system.",
+        ),
+        Outcome::NotFound(VERSION_NOT_FOUND) => debug::problem(
+            || format!("the requested version of {} is not available", name()),
+            "Press Check now on the Plugins page, then Refresh in OrcaSlicer.",
+        ),
+        Outcome::NotFound(_) | Outcome::Unauthorised => debug::problem(
+            || "asked to download a plugin that is not on this account's list".into(),
+            "Add it on the Plugins page of the OrcaCloud tab.",
+        ),
+    }
 }
 
 /// One download call's context.
@@ -526,7 +593,16 @@ fn safe_file_name(name: &str) -> Option<&str> {
 /// The built wheel a download link names. No auth: the link is signed and
 /// expires.
 async fn file(State(st): State<AppState>, Path(token): Path<String>) -> Response {
-    let not_found = || StatusCode::NOT_FOUND.into_response();
+    let not_found = || {
+        debug::problem(
+            || {
+                "a plugin download failed: its link is over 15 minutes old or the file is gone"
+                    .into()
+            },
+            "Start the download again in OrcaSlicer.",
+        );
+        StatusCode::NOT_FOUND.into_response()
+    };
     let Some(p) = st.plugins.clone() else {
         return not_found();
     };
@@ -551,6 +627,7 @@ async fn file(State(st): State<AppState>, Path(token): Path<String>) -> Response
         return not_found();
     };
     let name = safe_file_name(&b.file).unwrap_or("plugin.whl");
+    debug::step(|| format!("downloading the plugin file {name} from this server"));
     let mut resp = bytes.into_response();
     let h = resp.headers_mut();
     h.insert(
@@ -870,8 +947,17 @@ async fn pane_choose(
     })
     .await;
     match chosen {
-        Ok(Ok(next)) => Json(pane_row(&next)).into_response(),
-        Ok(Err(why)) => pane_err(StatusCode::UNPROCESSABLE_ENTITY, "bad_version", why),
+        Ok(Ok(next)) => {
+            debug::step(|| format!("changed the version of {}", offer_words(&next)));
+            Json(pane_row(&next)).into_response()
+        }
+        Ok(Err(why)) => {
+            debug::problem(
+                || format!("a version could not be chosen: {why}"),
+                "Press Check now on the plugin's card, then open its Version window again.",
+            );
+            pane_err(StatusCode::UNPROCESSABLE_ENTITY, "bad_version", why)
+        }
         Err(r) => r,
     }
 }
@@ -901,9 +987,15 @@ async fn pane_add(State(st): State<AppState>, WebUser(u): WebUser, body: Bytes) 
             })
             .await;
             match chosen {
-                Ok((row, note)) => {
-                    let mut row = pane_row(&row);
+                Ok((sub, note)) => {
+                    debug::step(|| format!("added {}", offer_words(&sub)));
+                    let mut row = pane_row(&sub);
                     if let Some(why) = note {
+                        debug::problem(
+                            || format!("the picked version was not used: {why}"),
+                            "It follows the newest version; pick another one with its Version \
+                             button.",
+                        );
                         row["note"] = json!(why);
                     }
                     Json(row).into_response()

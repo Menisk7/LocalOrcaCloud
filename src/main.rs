@@ -1,6 +1,6 @@
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
-use localorcacloud::{accounts, config::Config, db, settings};
+use localorcacloud::{accounts, config::Config, db, debug, settings};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -20,6 +20,16 @@ enum Cmd {
     Serve,
     /// Exit 0 if the server accepts TCP connections on LOC_PORT, else 1 (container HEALTHCHECK)
     Healthcheck,
+    /// Switch debug mode of the running server on or off (run via `docker exec`)
+    ///
+    /// 1 = problems: what failed, on which PC, the likely cause and the fix.
+    /// 2 = also each sign-in, sync and plugin step.
+    /// 3 = also every request with its details.
+    /// Without a level it shows the current one. A restart switches it off.
+    Debug {
+        /// off, 1, 2 or 3
+        level: Option<String>,
+    },
     /// Account administration (run via `docker exec`)
     Admin {
         #[command(subcommand)]
@@ -56,6 +66,12 @@ enum Admin {
 
 fn init_logging() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    // Debug mode lines show whatever RUST_LOG says: they only exist once an
+    // admin switched debug mode on.
+    let filter = match format!("{}=info", debug::TARGET).parse() {
+        Ok(always) => filter.add_directive(always),
+        Err(_) => filter,
+    };
     tracing_subscriber::fmt().with_env_filter(filter).init();
 }
 
@@ -64,6 +80,41 @@ fn healthcheck(cfg: &Config) -> bool {
     use std::time::Duration;
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, cfg.port));
     TcpStream::connect_timeout(&addr, Duration::from_secs(3)).is_ok()
+}
+
+fn debug_mode(cfg: Config, level: Option<String>) -> anyhow::Result<()> {
+    let level = match level.as_deref().map(debug::Level::parse) {
+        Some(None) => bail!("the level must be off, 1, 2 or 3"),
+        Some(Some(level)) => Some(level),
+        None => None,
+    };
+    if !healthcheck(&cfg) {
+        bail!(
+            "the server does not answer on port {}. Debug mode is for a running server; \
+             look at its log for why it did not start",
+            cfg.port
+        );
+    }
+    let db = db::open(&cfg.data_dir.join("localorcacloud.db")).context("opening database")?;
+    if let Some(level) = level {
+        settings::set_debug_level(&db, level)?;
+    }
+    match (level, settings::debug_level(&db)?) {
+        (Some(_), debug::Level::Off) => println!("Debug mode is now off."),
+        (None, debug::Level::Off) => {
+            println!("Debug mode is off. Switch it on with: debug 1, debug 2 or debug 3")
+        }
+        (Some(_), on) => {
+            println!(
+                "The server is now running in debug mode ({}).",
+                on.describe()
+            );
+            println!("Watch it with: docker logs -f --tail 20 localorcacloud");
+            println!("It stays on until you run \"debug off\" or restart the server.");
+        }
+        (None, on) => println!("Debug mode is on ({}).", on.describe()),
+    }
+    Ok(())
 }
 
 fn admin(cfg: Config, action: Admin) -> anyhow::Result<()> {
@@ -164,6 +215,7 @@ async fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Cmd::Debug { level } => debug_mode(cfg, level),
         Cmd::Admin { action } => admin(cfg, action),
     }
 }

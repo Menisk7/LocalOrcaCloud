@@ -264,6 +264,14 @@ page: **[Updating](docs/updating.md)**.
 
 ## Troubleshooting
 
+**Start here:** [debug mode](docs/debug-mode.md) makes the log say in plain
+words which PC has a problem, why, and how to fix it. No restart needed:
+
+```sh
+docker exec localorcacloud /localorcacloud debug 1
+docker logs -f --tail 20 localorcacloud
+```
+
 - **Login window is blank** → the PC doesn't trust the certificate (step 2), or
   OrcaSlicer was still running. `docker compose logs` shows
   `TLS handshake failed: ... UnknownCA` or `CertificateUnknown` with that PC's
@@ -271,9 +279,6 @@ page: **[Updating](docs/updating.md)**.
 - **macOS: the login window works, but you are not signed in afterwards** → the
   last two lines of the macOS commands in step 2 are missing (or a macOS update
   undid them). Run them again, quit OrcaSlicer with Cmd+Q and start it.
-- **The log shows `TLS handshake failed: tls handshake eof peer=127.0.0.1` every
-  30 seconds** → that is the container's own health check, not a problem. Only
-  lines with one of your PCs' addresses matter.
 - **OrcaSlicer on Windows closes right after you sign out and sign in again** →
   a bug in OrcaSlicer itself (seen in 2.5.2), not in the server. Start it again
   and it works. To avoid it, open the OrcaCloud tab once before signing out.

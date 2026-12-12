@@ -1,6 +1,6 @@
 //! Shared HTTP state, router assembly and the bearer-token extractor.
 
-use crate::{clock::Clock, db::Db, oidc::Oidc, plugins, routes, tokens, totp};
+use crate::{accounts, clock::Clock, db::Db, debug, oidc::Oidc, plugins, routes, tokens, totp};
 use axum::{
     Json, Router,
     extract::FromRequestParts,
@@ -100,8 +100,12 @@ impl FromRequestParts<AppState> for AuthUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let token = bearer(&parts.headers).ok_or_else(unauthorized)?.to_string();
+        let Some(token) = bearer(&parts.headers).map(str::to_string) else {
+            debug::step(|| format!("asked for {} without being signed in", parts.uri.path()));
+            return Err(unauthorized());
+        };
         let (db, secret, now) = (state.db.clone(), state.secret.clone(), (state.clock)());
+        let why = debug::on().then(|| tokens::refusal(&secret, now, &token));
         let result = blocking(move || {
             let user_id = tokens::verify_access(&db, &secret, now, &token)?;
             let session_id =
@@ -110,12 +114,44 @@ impl FromRequestParts<AppState> for AuthUser {
         })
         .await?;
         match result {
-            Ok((user_id, session_id)) => Ok(AuthUser {
-                user_id,
-                session_id,
-            }),
+            Ok((user_id, session_id)) => {
+                if debug::on() {
+                    let (db, id) = (state.db.clone(), user_id.clone());
+                    if let Ok(u) = blocking(move || accounts::find_by_id(&db, &id)).await? {
+                        debug::user(&u.username);
+                    }
+                }
+                Ok(AuthUser {
+                    user_id,
+                    session_id,
+                })
+            }
             Err(tokens::TokenError::Internal) => Err(internal_error()),
-            Err(_) => Err(unauthorized()),
+            Err(_) => {
+                match why {
+                    Some(tokens::Refusal::Expired) => debug::step(|| {
+                        "the sign-in is over an hour old; OrcaSlicer renews it by itself".into()
+                    }),
+                    Some(tokens::Refusal::Ended) => debug::problem(
+                        || {
+                            "this sign-in was ended on the server (signed out, password reset or \
+                            account deleted)"
+                                .into()
+                        },
+                        "Sign in again in OrcaSlicer.",
+                    ),
+                    Some(tokens::Refusal::Foreign) => debug::problem(
+                        || {
+                            "this sign-in was not made by this server, or the server's database \
+                            was replaced since"
+                                .into()
+                        },
+                        "Sign out and in again in OrcaSlicer.",
+                    ),
+                    None => {}
+                }
+                Err(unauthorized())
+            }
         }
     }
 }

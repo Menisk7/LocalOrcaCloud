@@ -4,6 +4,7 @@
 use crate::{
     accounts,
     app::{AppState, blocking},
+    debug,
     oidc::{self, Pending},
     routes::login::{HASH_PERMITS, hash_blocking, valid_challenge},
     tokens,
@@ -76,6 +77,15 @@ async fn start(State(st): State<AppState>, Query(q): Query<StartQuery>) -> Respo
     let Some(target) = target.filter(|_| {
         valid_challenge(&q.code_challenge) && !q.state.is_empty() && q.state.len() <= 512
     }) else {
+        debug::problem(
+            || {
+                "single sign-on was started with an invalid request (OrcaSlicer must send its own \
+                 http://localhost:<port>/callback address and a sign-in challenge)"
+                    .into()
+            },
+            "Start signing in again from OrcaSlicer's Login button; if it keeps happening, update \
+             OrcaSlicer.",
+        );
         return page(
             StatusCode::BAD_REQUEST,
             "OrcaSlicer sent an invalid sign-in request. Return to OrcaSlicer and try again.",
@@ -86,9 +96,16 @@ async fn start(State(st): State<AppState>, Query(q): Query<StartQuery>) -> Respo
         .begin(&st.mfa_key, now, q.code_challenge, q.state, target)
         .await
     {
-        Ok(url) => Redirect::to(url.as_str()).into_response(),
+        Ok(url) => {
+            debug::step(|| format!("went to {} to sign in", oidc.name()));
+            Redirect::to(url.as_str()).into_response()
+        }
         Err(e) => {
             tracing::error!("starting the sign-in failed: {e:#}");
+            debug::problem(
+                || format!("single sign-on could not start with {}: {e:#}", oidc.name()),
+                "Check LOC_OIDC_ISSUER and that this server can reach the provider over HTTPS.",
+            );
             failed()
         }
     }
@@ -104,12 +121,30 @@ async fn callback(State(st): State<AppState>, Query(q): Query<CallbackQuery>) ->
         .as_deref()
         .and_then(|s| oidc::resume(&st.mfa_key, now, s))
     else {
+        debug::problem(
+            || {
+                "single sign-on came back expired or unknown (too slow, used twice, or the \
+                 server restarted with a new mfa.key in between)"
+                    .into()
+            },
+            "Start signing in again from OrcaSlicer.",
+        );
         return page(
             StatusCode::BAD_REQUEST,
             "This sign-in has expired. Return to OrcaSlicer and try again.",
         );
     };
     let Some(code) = q.code else {
+        debug::problem(
+            || {
+                format!(
+                    "{} did not sign the person in (cancelled or refused)",
+                    oidc.name()
+                )
+            },
+            "If nobody cancelled: check in the provider that this person may use the LocalOrcaCloud \
+             app.",
+        );
         return page(
             StatusCode::FORBIDDEN,
             "Signing in was cancelled or refused.",
@@ -127,6 +162,16 @@ async fn callback(State(st): State<AppState>, Query(q): Query<CallbackQuery>) ->
         Ok(c) => c,
         Err(e) => {
             tracing::error!("finishing the sign-in failed: {e:#}");
+            debug::problem(
+                || {
+                    format!(
+                        "single sign-on with {} could not be finished: {e:#}",
+                        oidc.name()
+                    )
+                },
+                "Check LOC_OIDC_CLIENT_ID and the client secret, and that the provider lists \
+                 https://<this server>/orcaslicer-login/oidc/callback as a redirect URL.",
+            );
             return failed();
         }
     };
@@ -146,13 +191,23 @@ async fn callback(State(st): State<AppState>, Query(q): Query<CallbackQuery>) ->
         Ok(Ok(u)) => u,
         Ok(Err(e)) => {
             tracing::error!("no account for the signed-in user: {e}");
+            debug::problem(
+                || format!("the server could not find or create the account: {e}"),
+                "See the ERROR line above.",
+            );
             return failed();
         }
         Err(r) => return r,
     };
+    let user_name = user.username.clone();
     let db = st.db.clone();
     match blocking(move || tokens::issue_auth_code(&db, now, &user.id, &orca_challenge)).await {
         Ok(Ok(code)) => {
+            debug::user(&user_name);
+            debug::step(|| {
+                "signed in through single sign-on; OrcaSlicer itself should now finish signing in"
+                    .into()
+            });
             target
                 .query_pairs_mut()
                 .append_pair("code", &code)
