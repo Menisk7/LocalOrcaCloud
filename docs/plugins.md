@@ -22,6 +22,10 @@ repository.
      `#readme` or `?tab=…` at the end
 3. The first time, a window reminds you that a plugin is code that runs on
    your PC (see [Safety](#safety)). Confirm it.
+4. If the plugin publishes releases, a window lists its versions. Keep
+   **Newest** or pick one, and tick **Include pre-releases** to see test
+   versions too (see [Choose a version](#choose-a-version-and-pre-releases)).
+   Press **Add plugin**.
 
 Only public repositories can be added. One account can have up to 50 plugins,
 and can add only so many new ones an hour (see
@@ -29,6 +33,32 @@ and can add only so many new ones an hour (see
 
 The card then shows the plugin's name, whether it is a **Release** or **Built
 from source** plugin, the latest version, and when GitHub was last checked.
+
+## Choose a version and pre-releases
+
+For a plugin that publishes releases, the version window opens when you add
+it, and again from the **Version** button on its card. It lists the 30 newest
+releases that have a file OrcaSlicer can install. Pre-releases (versions the
+author marked as test versions) are only listed with **Include pre-releases**
+ticked.
+
+- **Newest** (the default) gives your PCs the newest version, and every update
+  after it.
+- **A picked version** stays on your PCs until the author publishes a version
+  newer than the newest one at the moment you picked. From then on the plugin
+  follows the newest again, and the usual update notice appears. To go back to
+  an older version later, pick it again.
+- **Include pre-releases** also counts pre-releases as updates. Picking a
+  pre-release turns it on. A plugin that only publishes pre-releases takes
+  them on its own.
+
+The choice belongs to your account: it applies to all your PCs and does not
+change what other accounts get. The card shows a **Pre-releases** tag, and
+**Version … (picked)** while a picked version is in use. OrcaSlicer's own
+release notes list the versions your account takes.
+
+Built-from-source plugins have no list of versions: they always follow the
+`version` in `pyproject.toml`.
 
 ## Turn it on in OrcaSlicer
 
@@ -81,11 +111,14 @@ reloaded.
 The server decides how to handle a repository on its own:
 
 - **Release:** the repository's latest GitHub release (not a draft or
-  pre-release) has a `.whl` or `.py` file attached. If there are several
+  pre-release) has a `.whl` or `.py` file attached. A repository whose only
+  installable files are in pre-releases (or in older releases) and that has
+  no `pyproject.toml` counts as a release plugin too. If there are several
   files, the one for your PC's system and processor is chosen (for example
   `linux x86_64`); a `py3-none-any` wheel, which fits every system, is the
   fallback. If there is only one file, every PC gets it, unless its name says
-  it is for another system or processor. Your PC downloads the file from
+  it is for another system or processor. A single `.py` file always goes to
+  every PC, whatever its name says: it is Python source and runs everywhere. Your PC downloads the file from
   GitHub, not from your server.
 - **Built from source:** there is no such release, but the default branch has
   a `pyproject.toml`. The server downloads the source from GitHub, builds a
