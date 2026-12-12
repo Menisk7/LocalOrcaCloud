@@ -419,6 +419,27 @@ async fn download(
         .into_response()
 }
 
+/// What the account's PCs are offered of `sub`, in words, for debug mode.
+fn offer_words(sub: &Subscription) -> String {
+    let version = sub
+        .offered_version()
+        .unwrap_or_else(|| "nothing yet".into());
+    let picked = if sub.chosen_version.is_some() {
+        " (picked; it follows the newest once a newer version appears)"
+    } else {
+        ""
+    };
+    let pre = if sub.prereleases {
+        ", pre-releases included"
+    } else {
+        ""
+    };
+    format!(
+        "{}/{}: {version}{picked}{pre}",
+        sub.source.owner, sub.source.repo
+    )
+}
+
 /// Says in debug mode what became of one requested plugin.
 fn explain(
     outcome: &Outcome,
@@ -926,8 +947,17 @@ async fn pane_choose(
     })
     .await;
     match chosen {
-        Ok(Ok(next)) => Json(pane_row(&next)).into_response(),
-        Ok(Err(why)) => pane_err(StatusCode::UNPROCESSABLE_ENTITY, "bad_version", why),
+        Ok(Ok(next)) => {
+            debug::step(|| format!("changed the version of {}", offer_words(&next)));
+            Json(pane_row(&next)).into_response()
+        }
+        Ok(Err(why)) => {
+            debug::problem(
+                || format!("a version could not be chosen: {why}"),
+                "Press Check now on the plugin's card, then open its Version window again.",
+            );
+            pane_err(StatusCode::UNPROCESSABLE_ENTITY, "bad_version", why)
+        }
         Err(r) => r,
     }
 }
@@ -957,9 +987,15 @@ async fn pane_add(State(st): State<AppState>, WebUser(u): WebUser, body: Bytes) 
             })
             .await;
             match chosen {
-                Ok((row, note)) => {
-                    let mut row = pane_row(&row);
+                Ok((sub, note)) => {
+                    debug::step(|| format!("added {}", offer_words(&sub)));
+                    let mut row = pane_row(&sub);
                     if let Some(why) = note {
+                        debug::problem(
+                            || format!("the picked version was not used: {why}"),
+                            "It follows the newest version; pick another one with its Version \
+                             button.",
+                        );
                         row["note"] = json!(why);
                     }
                     Json(row).into_response()
