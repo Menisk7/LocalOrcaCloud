@@ -1,6 +1,6 @@
 //! Shared HTTP state, router assembly and the bearer-token extractor.
 
-use crate::{clock::Clock, db::Db, oidc::Oidc, routes, tokens, totp};
+use crate::{clock::Clock, db::Db, oidc::Oidc, plugins, routes, tokens, totp};
 use axum::{
     Json, Router,
     extract::FromRequestParts,
@@ -18,6 +18,9 @@ pub struct AppState {
     pub registration_open: bool,
     /// The listener itself terminates TLS (`LOC_TLS=internal`).
     pub https: bool,
+    /// A reverse proxy sits in front (`LOC_CLIENT_IP_SOURCE` is not the
+    /// peer address), so its `X-Forwarded-Proto` can be trusted.
+    pub behind_proxy: bool,
     pub login_limiter: Arc<routes::login::Limiter>,
     /// Seals the two-step secrets stored in the database.
     pub mfa_key: Arc<totp::MfaKey>,
@@ -25,6 +28,8 @@ pub struct AppState {
     pub password_login: bool,
     /// Set when sign-in through an OpenID Connect provider is configured.
     pub oidc: Option<Arc<Oidc>>,
+    /// GitHub plugin support; `None` when `LOC_PLUGINS=off`.
+    pub plugins: Option<Arc<plugins::Plugins>>,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -35,6 +40,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(routes::oidc::router())
         .merge(routes::web::router())
         .merge(routes::admin::router())
+        .merge(routes::plugins::router())
         .merge(routes::stubs::router())
         .with_state(state)
 }

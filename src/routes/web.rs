@@ -225,7 +225,19 @@ async fn me(State(st): State<AppState>, WebSession(s): WebSession) -> Response {
     } else {
         0
     };
+    let plugin_updates = match &st.plugins {
+        Some(_) => {
+            let (db, uid) = (st.db.clone(), s.user.id.clone());
+            match blocking(move || crate::plugins::store::updates_count(&db, &uid)).await {
+                Ok(n) => n,
+                Err(r) => return r,
+            }
+        }
+        None => 0,
+    };
     Json(json!({
+        "plugin_updates": plugin_updates,
+        "plugins_enabled": st.plugins.is_some(),
         "id": s.user.id,
         "username": s.user.username,
         "display_name": s.user.display_name,

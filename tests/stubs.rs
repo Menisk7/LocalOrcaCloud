@@ -215,6 +215,8 @@ async fn cloud_pane_pages_render() {
         )
         .unwrap();
         assert!(body.contains("request_web_session"), "{uri}");
-        assert!(!body.contains("http://") && !body.contains("https://"));
+        // Nothing is loaded from elsewhere; the plugin form's example address is only text.
+        let rest = body.replace("placeholder=\"https://github.com/owner/repo\"", "");
+        assert!(!rest.contains("http://") && !rest.contains("https://"));
     }
 }

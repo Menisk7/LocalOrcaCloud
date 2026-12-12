@@ -26,6 +26,8 @@ pub struct Config {
     /// Whether accounts can sign in with their password. Only off when `oidc` is set.
     pub password_login: bool,
     pub oidc: Option<OidcConfig>,
+    /// GitHub plugin subscriptions; `None` when `LOC_PLUGINS=off`.
+    pub plugins: Option<PluginSettings>,
 }
 
 /// Sign-in through an OpenID Connect provider, next to password sign-in.
@@ -39,6 +41,20 @@ pub struct OidcConfig {
     /// Shown on the sign-in button.
     pub name: String,
 }
+
+/// Settings for the GitHub plugin feature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginSettings {
+    /// Seconds between background checks of every watched repository.
+    pub check_interval_s: i64,
+    /// Optional token that lifts GitHub's anonymous rate limit.
+    pub github_token: Option<String>,
+    /// Base URL of the GitHub API (only changed in tests).
+    pub github_api: String,
+}
+
+/// The shortest allowed `LOC_PLUGIN_CHECK_INTERVAL`, in seconds.
+const MIN_PLUGIN_INTERVAL_S: i64 = 15 * 60;
 
 impl Config {
     pub fn from_env() -> anyhow::Result<Config> {
@@ -105,6 +121,29 @@ impl Config {
             }
             Some(other) => bail!("invalid LOC_PASSWORD_LOGIN {other:?} (expected on|off)"),
         };
+        let plugins = match m
+            .get("LOC_PLUGINS")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("" | "on") => Some(PluginSettings {
+                check_interval_s: match m.get("LOC_PLUGIN_CHECK_INTERVAL") {
+                    Some(s) if !s.trim().is_empty() => parse_interval(s)?,
+                    _ => 24 * 3600,
+                },
+                github_token: m
+                    .get("LOC_GITHUB_TOKEN")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                github_api: m
+                    .get("LOC_GITHUB_API")
+                    .map(|s| s.trim().trim_end_matches('/').to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "https://api.github.com".to_string()),
+            }),
+            Some("off") => None,
+            Some(other) => bail!("invalid LOC_PLUGINS {other:?} (expected on|off)"),
+        };
         Ok(Config {
             data_dir,
             tls,
@@ -116,6 +155,7 @@ impl Config {
             client_ip_source,
             password_login,
             oidc,
+            plugins,
         })
     }
 }
@@ -153,6 +193,25 @@ fn oidc_from_map(m: &HashMap<String, String>) -> anyhow::Result<Option<OidcConfi
         public_url: need("LOC_PUBLIC_URL")?.trim_end_matches('/').to_string(),
         name: get("LOC_OIDC_NAME").unwrap_or_else(|| "single sign-on".to_string()),
     }))
+}
+
+/// `<n>m`, `<n>h` or `<n>d` as seconds, at least 15 minutes.
+fn parse_interval(s: &str) -> anyhow::Result<i64> {
+    let t = s.trim();
+    let bad =
+        || anyhow::anyhow!("invalid LOC_PLUGIN_CHECK_INTERVAL {s:?} (expected e.g. 90m, 24h, 1d)");
+    let per = match t.chars().next_back() {
+        Some('m') => 60,
+        Some('h') => 3600,
+        Some('d') => 86_400,
+        _ => return Err(bad()),
+    };
+    let n: i64 = t[..t.len() - 1].parse().map_err(|_| bad())?;
+    let secs = n.checked_mul(per).ok_or_else(bad)?;
+    if secs < MIN_PLUGIN_INTERVAL_S {
+        bail!("LOC_PLUGIN_CHECK_INTERVAL {s:?} is below the 15m minimum");
+    }
+    Ok(secs)
 }
 
 fn parse_port(m: &HashMap<String, String>, key: &str, default: u16) -> anyhow::Result<u16> {
@@ -262,5 +321,59 @@ mod tests {
             S::RightmostXForwardedFor
         );
         assert_eq!(get(&[("LOC_CLIENT_IP_SOURCE", " XRealIp ")]), S::XRealIp);
+    }
+
+    #[test]
+    fn plugins_default_on() {
+        let c = Config::from_map(&HashMap::new()).unwrap();
+        assert_eq!(
+            c.plugins,
+            Some(PluginSettings {
+                check_interval_s: 86_400,
+                github_token: None,
+                github_api: "https://api.github.com".into(),
+            })
+        );
+    }
+    #[test]
+    fn plugins_off() {
+        assert_eq!(
+            Config::from_map(&m(&[("LOC_PLUGINS", "off")]))
+                .unwrap()
+                .plugins,
+            None
+        );
+        assert!(Config::from_map(&m(&[("LOC_PLUGINS", "maybe")])).is_err());
+        for blank in ["", "  "] {
+            let c = Config::from_map(&m(&[("LOC_PLUGINS", blank)])).unwrap();
+            assert!(c.plugins.is_some(), "{blank:?}");
+        }
+    }
+    #[test]
+    fn plugin_interval_parse() {
+        let get = |v: &str| Config::from_map(&m(&[("LOC_PLUGIN_CHECK_INTERVAL", v)]));
+        let secs = |v: &str| get(v).unwrap().plugins.unwrap().check_interval_s;
+        assert_eq!(secs("90m"), 5400);
+        assert_eq!(secs("2h"), 7200);
+        assert_eq!(secs("1d"), 86_400);
+        assert_eq!(secs(" 15m "), 900);
+        for blank in ["", "  "] {
+            assert_eq!(secs(blank), 86_400, "{blank:?}");
+        }
+        for bad in ["10m", "abc", "h", "5", "-1h", "1.5h", "24ч", "é", "1日"] {
+            assert!(get(bad).is_err(), "{bad:?}");
+        }
+    }
+    #[test]
+    fn github_token_blank_is_none() {
+        let get = |v: &str| {
+            Config::from_map(&m(&[("LOC_GITHUB_TOKEN", v)]))
+                .unwrap()
+                .plugins
+                .unwrap()
+                .github_token
+        };
+        assert_eq!(get("  "), None);
+        assert_eq!(get(" ghp_x "), Some("ghp_x".to_string()));
     }
 }

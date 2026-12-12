@@ -1,6 +1,7 @@
 //! Answers for the Orca Cloud endpoints this server does not implement: an
 //! account with nothing subscribed, the cloud-pane info page, and a logged 404
-//! for any other `/api/v1/*` call.
+//! for any other `/api/v1/*` call. The plugin endpoints live in
+//! `routes::plugins`, which gives these same answers when plugins are off.
 
 use crate::app::{AppState, AuthUser};
 use axum::{
@@ -26,33 +27,6 @@ pub fn router() -> Router<AppState> {
             "/api/v1/subscriptions/{id}",
             delete(no_content).fallback(unhandled),
         )
-        .route(
-            "/api/v1/plugins/subscriptions",
-            get(empty_data)
-                .post(empty_data)
-                .delete(no_content)
-                .fallback(unhandled),
-        )
-        .route(
-            "/api/v1/plugins/subscriptions/{id}",
-            delete(no_content).fallback(unhandled),
-        )
-        .route(
-            "/api/v1/plugins/mine",
-            get(plugins_mine).fallback(unhandled),
-        )
-        .route(
-            "/api/v1/plugins/{uuid}/changelog",
-            get(failed).fallback(unhandled),
-        )
-        .route(
-            "/api/v1/plugins/download",
-            get(failed).post(failed).fallback(unhandled),
-        )
-        .route(
-            "/api/v1/plugins/download/{*rest}",
-            get(failed).post(failed).fallback(unhandled),
-        )
         .route("/api/v1/printers", get(empty_data).fallback(unhandled))
         .route("/api/v1/{*rest}", any(unhandled))
 }
@@ -61,19 +35,19 @@ fn failed_body() -> Response {
     (StatusCode::NOT_FOUND, Json(json!({"status": "failed"}))).into_response()
 }
 
-async fn failed(_: AuthUser) -> Response {
+pub(crate) async fn failed(_: AuthUser) -> Response {
     failed_body()
 }
 
-async fn no_content(_: AuthUser) -> StatusCode {
+pub(crate) async fn no_content(_: AuthUser) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
-async fn empty_data(_: AuthUser) -> Json<serde_json::Value> {
+pub(crate) async fn empty_data(_: AuthUser) -> Json<serde_json::Value> {
     Json(json!({"data": []}))
 }
 
-async fn plugins_mine(_: AuthUser) -> Json<serde_json::Value> {
+pub(crate) async fn plugins_mine(_: AuthUser) -> Json<serde_json::Value> {
     Json(json!({"data": [], "next_offset": null}))
 }
 
