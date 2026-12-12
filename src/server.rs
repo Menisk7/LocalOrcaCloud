@@ -153,7 +153,7 @@ async fn renew_daily(dir: PathBuf, hostnames: Vec<String>, cfg: RustlsConfig) {
 
 /// The request path as the log shows it: the token of a link to a built
 /// plugin is enough to download the file, so it is left out.
-fn log_path(path: &str) -> &str {
+pub(crate) fn log_path(path: &str) -> &str {
     if path.starts_with("/plugin-files/") {
         "/plugin-files/…"
     } else {
@@ -217,9 +217,15 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
     };
     let clock = clock::system();
     // The background checker starts once the listeners are up.
-    let checker = plugins
-        .clone()
-        .map(|p| plugins::check::run_loop(p, db.clone(), clock.clone()));
+    let checker = plugins.clone().map(|p| {
+        debug::within(
+            Some(debug::Context::background(
+                reporter.clone(),
+                "plugin checks",
+            )),
+            plugins::check::run_loop(p, db.clone(), clock.clone()),
+        )
+    });
     let state = AppState {
         db,
         secret,
@@ -275,6 +281,7 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
         hostnames: hostnames.clone(),
         tls_dir: (cfg.tls == TlsMode::Internal).then(|| tls_dir.clone()),
         port,
+        plugins: cfg.plugins.is_some(),
         sign_in: cfg.oidc.as_ref().map(|o| {
             format!(
                 "single sign-on through {} ({}), password sign-in {}",

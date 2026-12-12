@@ -20,7 +20,7 @@ the log.
 | Command | What the log shows |
 |---|---|
 | `debug 1` | **Problems**: what failed, on which PC, the likely cause and the fix |
-| `debug 2` | Also every **step**: signing in and syncing |
+| `debug 2` | Also every **step**: signing in, syncing and installing plugins |
 | `debug 3` | Also **everything else**: each request with its details and how long it took |
 | `debug off` | Debug mode off |
 | `debug` | Only says which level is on |
@@ -49,11 +49,14 @@ it. A problem that keeps coming back is explained once and then only counted.
 - **An IP address missing from `LOC_HOSTNAMES`.** PCs do not tell the server
   which address they used, only which name. If a PC trusts the right
   certificate and nothing from it shows up in the log, check `LOC_HOSTNAMES`.
+- **Plugin downloads from GitHub.** OrcaSlicer fetches release files directly
+  from GitHub. The log shows that the PC got the link, not whether the download
+  worked.
 - **Which PC it was, if they share one address**, for example behind a reverse
   proxy without `LOC_CLIENT_IP_SOURCE`.
 
 ## Privacy
 
 Passwords, tokens and sign-in codes are never printed, at any level. Addresses
-of PCs, usernames and names of presets are, so look through
+of PCs, usernames, names of presets and names of plugins are, so look through
 the log before you post it somewhere.

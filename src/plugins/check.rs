@@ -17,6 +17,7 @@ use super::wheel::{self, Project, WheelError};
 use super::{ADD_COST, OverBudget, Plugins};
 use crate::clock::Clock;
 use crate::db::{self, Db};
+use crate::debug as debug_mode;
 use rusqlite::Connection;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -342,6 +343,18 @@ pub async fn check_source(p: &Plugins, db: &Db, now_ms: i64, id: &str) -> Result
         Ok(found) => store_found(p, db, now_s, found),
         Err(e) => Err(e),
     };
+    match &result {
+        Ok(()) => debug_mode::step(|| format!("checked {}/{} on GitHub", prev.owner, prev.repo)),
+        Err(e) => debug_mode::problem(
+            || {
+                format!(
+                    "checking {}/{} on GitHub failed: {e}",
+                    prev.owner, prev.repo
+                )
+            },
+            "",
+        ),
+    }
     if let Err(CheckError::Github(GhError::Unreachable(_))) = &result {
         let delay = RETRY_S.min(p.settings.check_interval_s);
         p.retry_at(id, now_s + delay, now_s);
@@ -625,11 +638,12 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
+    let context = debug_mode::current();
     let mut ticks = tokio::time::interval(every);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticks.tick().await;
-        if let Err(e) = tokio::spawn(round()).await {
+        if let Err(e) = tokio::spawn(debug_mode::within(context.clone(), round())).await {
             tracing::error!("a round of plugin checks failed: {e}");
         }
     }

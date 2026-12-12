@@ -998,3 +998,58 @@ async fn missing_wheel_is_rebuilt_once() {
     assert_eq!(e.fake.hit_count("/codeload/"), before + 1);
     assert_eq!(e.fake.most_parallel_tarballs(), 1);
 }
+
+/// What debug mode says about a plugin's way to a PC, and that the link's
+/// token, which is enough to download the file, is not part of it.
+#[tokio::test]
+async fn debug_mode_follows_plugin_downloads() {
+    use localorcacloud::debug::{Level, Reporter, observe};
+    use std::sync::Mutex;
+
+    let mut e = Env::new().await;
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = lines.clone();
+    let reporter = Arc::new(Reporter::new(move |_, line| {
+        sink.lock().unwrap().push(line.to_string())
+    }));
+    reporter.set_level(Level::Everything);
+    e.app = e
+        .app
+        .clone()
+        .layer(axum::middleware::from_fn_with_state(reporter, observe));
+    let expect = |what: &str| {
+        let got = std::mem::take(&mut *lines.lock().unwrap()).join("\n");
+        assert!(got.contains(what), "{what:?} is not in:\n{got}");
+        got
+    };
+    e.add("mallard", BAMBOO).await;
+    e.add("mallard", SPOOLMAN).await;
+    let (bamboo, spoolman) = (id_of(BAMBOO), id_of(SPOOLMAN));
+
+    e.get("/api/v1/plugins/subscriptions", &e.mallard).await;
+    expect("mallard] read the plugin list (2 plugins)");
+    e.link(&e.mallard, &bamboo, None).await;
+    expect("persano/bamboo-network-plugin 0.2.80 from GitHub. The PC does that by itself");
+    let link = e.link(&e.mallard, &spoolman, None).await;
+    expect("teal/orcaslicer-plugin-spoolman 1.0.0 from this server");
+    e.fetch(&link).await;
+    let token = link.rsplit('/').next().unwrap();
+    let got = expect(&format!("downloading the plugin file {SPOOLMAN_WHEEL}"));
+    assert!(!got.contains(token), "{got}");
+
+    e.download(&e.mallard, &bamboo, None, "os=plan9&arch=mips")
+        .await;
+    expect("persano/bamboo-network-plugin has no file for this PC (plan9 mips)");
+    e.download(&e.mallard, &spoolman, Some("9.9"), "os=linux&arch=x86_64")
+        .await;
+    expect("requested version of teal/orcaslicer-plugin-spoolman is not available");
+    e.download(&e.teal, &bamboo, None, "os=linux&arch=x86_64")
+        .await;
+    expect("teal] PROBLEM: asked to download a plugin that is not on this account's list");
+    advance(&e.t, 16 * 60_000);
+    e.fetch(&link).await;
+    expect("a plugin download failed: its link is over 15 minutes old");
+    advance(&e.t, 3_600_000);
+    e.get("/api/v1/plugins/subscriptions", &e.mallard).await;
+    expect("the sign-in is over an hour old; OrcaSlicer renews it by itself");
+}

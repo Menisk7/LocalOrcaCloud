@@ -23,7 +23,7 @@ enum Cmd {
     /// Switch debug mode of the running server on or off (run via `docker exec`)
     ///
     /// 1 = problems: what failed, on which PC, the likely cause and the fix.
-    /// 2 = also each sign-in and sync step.
+    /// 2 = also each sign-in, sync and plugin step.
     /// 3 = also every request with its details.
     /// Without a level it shows the current one. A restart switches it off.
     Debug {

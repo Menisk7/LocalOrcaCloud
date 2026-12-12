@@ -1,8 +1,6 @@
 //! Shared HTTP state, router assembly and the bearer-token extractor.
 
-use crate::{
-    accounts, clock::Clock, db::Db, debug, oidc::Oidc, plugins, routes, tokens, totp,
-};
+use crate::{accounts, clock::Clock, db::Db, debug, oidc::Oidc, plugins, routes, tokens, totp};
 use axum::{
     Json, Router,
     extract::FromRequestParts,

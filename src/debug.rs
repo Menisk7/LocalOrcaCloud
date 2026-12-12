@@ -47,7 +47,7 @@ pub enum Level {
     Off = 0,
     /// What failed, on which PC, the likely cause and the fix.
     Problems = 1,
-    /// Also each sign-in and sync step.
+    /// Also each sign-in, sync and plugin step.
     Steps = 2,
     /// Also every request with its details and timing.
     Everything = 3,
@@ -101,6 +101,7 @@ pub struct Facts {
     /// Where the certificates are; `None` when `LOC_TLS=off`.
     pub tls_dir: Option<PathBuf>,
     pub port: u16,
+    pub plugins: bool,
     /// How people sign in, when not only with a password.
     pub sign_in: Option<String>,
 }
@@ -209,7 +210,7 @@ impl Reporter {
         self.print(
             false,
             &format!(
-                "Version {}, {} on port {}",
+                "Version {}, {} on port {}, GitHub plugins {}",
                 env!("CARGO_PKG_VERSION"),
                 if f.tls_dir.is_some() {
                     "HTTPS"
@@ -217,6 +218,7 @@ impl Reporter {
                     "plain HTTP"
                 },
                 f.port,
+                if f.plugins { "on" } else { "off" },
             ),
         );
         if let Some(sign_in) = &f.sign_in {
@@ -451,8 +453,8 @@ impl Reporter {
         match (window, slicer) {
             (true, false) => (
                 "OrcaSlicer itself does not trust this server's certificate, although its \
-                 sign-in window does. Signing in starts to work, but then syncing \
-                 fails"
+                 sign-in window does. Signing in starts to work, but then syncing and plugins \
+                 fail"
                     .into(),
                 format!(
                     "OrcaSlicer reads another list of trusted certificates than the window. \
@@ -683,7 +685,8 @@ pub async fn observe(State(reporter): State<Arc<Reporter>>, req: Request, next: 
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map_or(IpAddr::from([0, 0, 0, 0]), |c| c.0.ip());
-    let path = req.uri().path().to_string();
+    // The token of a link to a built plugin is enough to download the file.
+    let path = crate::server::log_path(req.uri().path()).to_string();
     let method = req.method().clone();
     let details = (reporter.level() == Level::Everything).then(|| {
         let text = |name| {
