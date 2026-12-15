@@ -33,7 +33,7 @@ verification, so set up passkeys or two-step verification at the provider.
 
 Accounts created this way have a random password nobody knows. Changing the
 password, two-step verification and unlocking the admin page all ask for it, so
-use `reset-password` (see the README) if someone needs those.
+use `reset-password` (see [admin commands](admin.md#accounts)) if someone needs those.
 
 ## Set up the provider
 

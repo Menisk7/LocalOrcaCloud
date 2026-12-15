@@ -131,4 +131,4 @@ two-step again and is made admin again. There are no recovery codes.
 
 The secrets behind your codes are stored encrypted on the server. The key is
 the file `mfa.key` in the data volume, next to the database. Back it up
-together with the database: see [Backup](../README.md#backup).
+together with the database: see [Backup](admin.md#backup).

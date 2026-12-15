@@ -1,5 +1,7 @@
 # Debug mode
 
+[← Back to the README](../README.md)
+
 Debug mode makes the server say in plain words what each PC does, what went
 wrong and how to fix it. Use it when something works on one PC and not on
 another, or works only halfway.
