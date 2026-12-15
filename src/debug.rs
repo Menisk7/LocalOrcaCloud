@@ -460,7 +460,7 @@ impl Reporter {
                     "OrcaSlicer reads another list of trusted certificates than the window. \
                      macOS: ca.crt must also be in /etc/ssl/cert.pem (a macOS update can undo \
                      that). Linux with Flathub: it must be in the file SSL_CERT_FILE names. See \
-                     step 2 and 3 of the README, then restart OrcaSlicer.{right_one}"
+                     steps 2 and 3 of docs/setup.md, then restart OrcaSlicer.{right_one}"
                 ),
             ),
             (_, true) => (
@@ -469,7 +469,7 @@ impl Reporter {
                     .into(),
                 format!(
                     "If the sign-in window is blank, install ca.crt for the whole system (step 2 \
-                     of the README).{right_one}"
+                     of docs/setup.md).{right_one}"
                 ),
             ),
             (false, false) => (
@@ -488,7 +488,7 @@ impl Reporter {
                         )
                     };
                     format!(
-                        "Install ca.crt on the PC again (step 2 of the README) and restart \
+                        "Install ca.crt on the PC again (step 2 of docs/setup.md) and restart \
                          OrcaSlicer. macOS needs it in the keychain and in /etc/ssl/cert.pem (a \
                          macOS update can undo the second), Linux with Flathub in the file \
                          SSL_CERT_FILE names (step 3).{right_one}{address}"

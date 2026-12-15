@@ -159,7 +159,7 @@ on your PCs, if its repository changes hands.
 ## Settings
 
 Set these under `environment:` in `compose.yaml` (see
-[Settings](../README.md#settings) in the README). A blank value means the
+[Settings](settings.md)). A blank value means the
 default.
 
 | Variable | Default | What it does |
@@ -211,7 +211,7 @@ proxy must:
   Caddy does this by default), and
 - with `LOC_TLS=off`, send `X-Forwarded-Proto: https`. The server believes
   that header only when `LOC_CLIENT_IP_SOURCE` is set to a proxy mode (see
-  [Settings](../README.md#settings)); otherwise the address starts with
+  [Settings](settings.md)); otherwise the address starts with
   `http://`.
 
 If the address is wrong, the plugin download fails.
