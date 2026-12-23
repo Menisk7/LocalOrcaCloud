@@ -158,3 +158,10 @@ pub fn replay(
     again.response.client_data_json = client_data.to_string().into_bytes();
     again
 }
+
+/// Rewrites the client data to say that the page was at `origin`.
+pub fn said_from(client_data_json: &mut Vec<u8>, origin: &str) {
+    let mut client_data: Value = serde_json::from_slice(client_data_json).unwrap();
+    client_data["origin"] = json!(origin);
+    *client_data_json = client_data.to_string().into_bytes();
+}

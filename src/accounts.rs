@@ -233,7 +233,8 @@ fn username_base(preferred: Option<&str>) -> String {
     }
 }
 
-/// An account whose password `verify_login` has just checked. It keeps the
+/// An account whose password `verify_login` or `verify_login_by_id` has just
+/// checked. It keeps the
 /// stored hash the check was made against, so that what the sign-in does next
 /// can depend on that hash still being the account's (see
 /// `tokens::issue_auth_code_for`). The hash cannot be read outside this crate
@@ -526,21 +527,33 @@ pub fn disable_two_step(db: &Db, username: &str) -> Result<twostep::Removed, Acc
     Ok(removed)
 }
 
-/// Checks `password` against the account `user_id`.
-pub fn check_password(db: &Db, user_id: &str, password: &str) -> Result<(), AccountError> {
-    let hash: String = lock(db)
+/// Checks `password` against the account `user_id`, for what must depend on
+/// the checked password still being the account's (see `VerifiedLogin`).
+pub fn verify_login_by_id(
+    db: &Db,
+    user_id: &str,
+    password: &str,
+) -> Result<VerifiedLogin, AccountError> {
+    let (user, password_hash) = lock(db)
         .query_row(
-            "SELECT password_hash FROM users WHERE id=?",
+            "SELECT id, username, display_name, role, password_hash FROM users WHERE id=?",
             [user_id],
-            |r| r.get(0),
+            |r| Ok((User::from_row(r)?, r.get::<_, String>(4)?)),
         )
         .optional()?
         .ok_or(AccountError::NotFound)?;
-    if verify_hash(&hash, password) {
-        Ok(())
-    } else {
-        Err(AccountError::BadCredentials)
+    if !verify_hash(&password_hash, password) {
+        return Err(AccountError::BadCredentials);
     }
+    Ok(VerifiedLogin {
+        user,
+        password_hash,
+    })
+}
+
+/// Checks `password` against the account `user_id`.
+pub fn check_password(db: &Db, user_id: &str, password: &str) -> Result<(), AccountError> {
+    verify_login_by_id(db, user_id, password).map(drop)
 }
 
 pub fn revoke_sessions(db: &Db, username: &str) -> Result<usize, AccountError> {

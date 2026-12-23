@@ -2,9 +2,9 @@
 
 mod common;
 
-use common::soft_key::{SoftKey, replay};
+use common::soft_key::{SoftKey, replay, said_from};
 use common::{CHALLENGE, NOW_MS, VERIFIER};
-use localorcacloud::accounts;
+use localorcacloud::accounts::{self, AccountError, VerifiedLogin};
 use localorcacloud::db::{self, Db, lock};
 use localorcacloud::passkeys::{
     self, CEREMONY_TTL_MS, MAX_PENDING, MAX_PER_ACCOUNT, OrcaSignIn, PasskeyError, Passkeys,
@@ -25,6 +25,11 @@ fn account(db: &Db, name: &str) -> String {
     accounts::create_user(db, NOW_MS, name, "", PW).unwrap().id
 }
 
+/// The account with its password just checked.
+fn login(db: &Db, uid: &str) -> VerifiedLogin {
+    accounts::verify_login_by_id(db, uid, PW).unwrap()
+}
+
 fn orca() -> OrcaSignIn {
     OrcaSignIn {
         challenge: CHALLENGE.into(),
@@ -39,7 +44,7 @@ async fn add(pk: &Passkeys, db: &Db, uid: &str) -> SoftKey {
 }
 
 async fn add_with(pk: &Passkeys, db: &Db, uid: &str, mut key: SoftKey) -> SoftKey {
-    let ticket = pk.issue_ticket(db, NOW_MS, uid).unwrap();
+    let ticket = pk.issue_ticket(db, NOW_MS, &login(db, uid)).unwrap();
     let (ceremony, _, options) = pk.begin_add(db, NOW_MS, &ticket).unwrap();
     let made = key.create(ORIGIN, &options).await;
     pk.finish_add(db, NOW_MS, &ticket, &ceremony, "Key", &made)
@@ -73,7 +78,7 @@ async fn add_then_sign_in() {
     let (pk, db) = server();
     assert_eq!(pk.origin(), ORIGIN);
     let uid = account(&db, "duck");
-    let ticket = pk.issue_ticket(&db, NOW_MS, &uid).unwrap();
+    let ticket = pk.issue_ticket(&db, NOW_MS, &login(&db, &uid)).unwrap();
     let (ceremony, username, options) = pk.begin_add(&db, NOW_MS, &ticket).unwrap();
     assert_eq!(username, "duck");
     let mut key = SoftKey::new();
@@ -111,7 +116,7 @@ async fn options_ask_for_a_verified_discoverable_passkey() {
     let (pk, db) = server();
     let uid = account(&db, "duck");
     let key = add(&pk, &db, &uid).await;
-    let ticket = pk.issue_ticket(&db, NOW_MS, &uid).unwrap();
+    let ticket = pk.issue_ticket(&db, NOW_MS, &login(&db, &uid)).unwrap();
     let (_, _, options) = pk.begin_add(&db, NOW_MS, &ticket).unwrap();
     let user_id = Uuid::parse_str(&uid).unwrap().as_bytes().to_vec();
     assert_eq!(options.public_key.user.id, user_id);
@@ -143,7 +148,7 @@ async fn options_ask_for_a_verified_discoverable_passkey() {
 async fn ceremony_works_once() {
     let (pk, db) = server();
     let uid = account(&db, "duck");
-    let ticket = pk.issue_ticket(&db, NOW_MS, &uid).unwrap();
+    let ticket = pk.issue_ticket(&db, NOW_MS, &login(&db, &uid)).unwrap();
     let (ceremony, _, options) = pk.begin_add(&db, NOW_MS, &ticket).unwrap();
     let mut key = SoftKey::new();
     let made = key.create(ORIGIN, &options).await;
@@ -190,8 +195,8 @@ async fn a_ceremony_belongs_to_its_ticket() {
     let (pk, db) = server();
     let duck = account(&db, "duck");
     let teal = account(&db, "teal");
-    let duck_ticket = pk.issue_ticket(&db, NOW_MS, &duck).unwrap();
-    let teal_ticket = pk.issue_ticket(&db, NOW_MS, &teal).unwrap();
+    let duck_ticket = pk.issue_ticket(&db, NOW_MS, &login(&db, &duck)).unwrap();
+    let teal_ticket = pk.issue_ticket(&db, NOW_MS, &login(&db, &teal)).unwrap();
     let (ceremony, _, options) = pk.begin_add(&db, NOW_MS, &teal_ticket).unwrap();
     let made = SoftKey::new().create(ORIGIN, &options).await;
     assert_eq!(
@@ -222,7 +227,7 @@ async fn ceremony_expires() {
 async fn ticket_expires() {
     let (pk, db) = server();
     let uid = account(&db, "duck");
-    let ticket = pk.issue_ticket(&db, NOW_MS, &uid).unwrap();
+    let ticket = pk.issue_ticket(&db, NOW_MS, &login(&db, &uid)).unwrap();
     let late = NOW_MS + CEREMONY_TTL_MS;
     // Started just in time, finished too late.
     let (ceremony, _, options) = pk.begin_add(&db, late - 1, &ticket).unwrap();
@@ -246,7 +251,7 @@ async fn ticket_expires() {
 async fn change_during_registration(change: impl FnOnce(&Db, &str)) {
     let (pk, db) = server();
     let uid = account(&db, "duck");
-    let ticket = pk.issue_ticket(&db, NOW_MS, &uid).unwrap();
+    let ticket = pk.issue_ticket(&db, NOW_MS, &login(&db, &uid)).unwrap();
     let (ceremony, _, options) = pk.begin_add(&db, NOW_MS, &ticket).unwrap();
     let made = SoftKey::new().create(ORIGIN, &options).await;
     change(&db, &uid);
@@ -276,6 +281,37 @@ async fn password_change_voids_a_started_registration() {
         accounts::change_password(db, uid, PW, "another long password").unwrap();
     })
     .await;
+}
+
+/// The old password was checked, and then a reset came before the link was
+/// made. The link must not take over the new password's hash.
+#[test]
+fn reset_after_the_password_check_gives_no_link() {
+    let (pk, db) = server();
+    let uid = account(&db, "duck");
+    let checked = login(&db, &uid);
+    pk.issue_ticket(&db, NOW_MS, &checked).unwrap();
+    accounts::reset_password(&db, "duck").unwrap();
+    assert_eq!(
+        pk.issue_ticket(&db, NOW_MS, &checked),
+        Err(PasskeyError::Expired)
+    );
+    assert_eq!(count(&db, &uid), 0);
+}
+
+#[test]
+fn verify_login_by_id_checks_the_password() {
+    let (_, db) = server();
+    let uid = account(&db, "duck");
+    assert_eq!(login(&db, &uid).user.username, "duck");
+    assert!(matches!(
+        accounts::verify_login_by_id(&db, &uid, "wrong password"),
+        Err(AccountError::BadCredentials)
+    ));
+    assert!(matches!(
+        accounts::verify_login_by_id(&db, "nobody", PW),
+        Err(AccountError::NotFound)
+    ));
 }
 
 #[tokio::test]
@@ -327,14 +363,15 @@ async fn deleting_the_account_removes_them() {
     let (pk, db) = server();
     let uid = account(&db, "duck");
     add(&pk, &db, &uid).await;
+    let checked = login(&db, &uid);
     accounts::delete_user(&db, "duck").unwrap();
     let left: i64 = lock(&db)
         .query_row("SELECT count(*) FROM passkeys", [], |r| r.get(0))
         .unwrap();
     assert_eq!(left, 0);
     assert_eq!(
-        pk.issue_ticket(&db, NOW_MS, &uid),
-        Err(PasskeyError::Unknown)
+        pk.issue_ticket(&db, NOW_MS, &checked),
+        Err(PasskeyError::Expired)
     );
 }
 
@@ -369,9 +406,9 @@ async fn same_passkey_twice_is_refused() {
     let (pk, db) = server();
     let duck = account(&db, "duck");
     let teal = account(&db, "teal");
-    let first = pk.issue_ticket(&db, NOW_MS, &duck).unwrap();
-    let second = pk.issue_ticket(&db, NOW_MS, &duck).unwrap();
-    let teals = pk.issue_ticket(&db, NOW_MS, &teal).unwrap();
+    let first = pk.issue_ticket(&db, NOW_MS, &login(&db, &duck)).unwrap();
+    let second = pk.issue_ticket(&db, NOW_MS, &login(&db, &duck)).unwrap();
+    let teals = pk.issue_ticket(&db, NOW_MS, &login(&db, &teal)).unwrap();
     let (ceremony, _, options) = pk.begin_add(&db, NOW_MS, &first).unwrap();
     let (ceremony2, _, options2) = pk.begin_add(&db, NOW_MS, &second).unwrap();
     let (ceremony3, _, options3) = pk.begin_add(&db, NOW_MS, &teals).unwrap();
@@ -412,7 +449,7 @@ async fn limit_per_account() {
             )
             .unwrap();
     }
-    let ticket = pk.issue_ticket(&db, NOW_MS, &uid).unwrap();
+    let ticket = pk.issue_ticket(&db, NOW_MS, &login(&db, &uid)).unwrap();
     let (ceremony, _, options) = pk.begin_add(&db, NOW_MS, &ticket).unwrap();
     let made = SoftKey::new().create(ORIGIN, &options).await;
     // Another one takes the last place meanwhile.
@@ -440,7 +477,7 @@ async fn limit_per_account() {
 async fn unverified_user_is_refused() {
     let (pk, db) = server();
     let uid = account(&db, "duck");
-    let ticket = pk.issue_ticket(&db, NOW_MS, &uid).unwrap();
+    let ticket = pk.issue_ticket(&db, NOW_MS, &login(&db, &uid)).unwrap();
     let (ceremony, _, options) = pk.begin_add(&db, NOW_MS, &ticket).unwrap();
     let mut no_pin = SoftKey::new();
     no_pin.verifies = false;
@@ -471,7 +508,7 @@ async fn wrong_origin_is_refused_by_the_library() {
         "https://evil.orca.example.org",
         "https://orca.example.org:8443",
     ] {
-        let ticket = pk.issue_ticket(&db, NOW_MS, &uid).unwrap();
+        let ticket = pk.issue_ticket(&db, NOW_MS, &login(&db, &uid)).unwrap();
         let (ceremony, _, options) = pk.begin_add(&db, NOW_MS, &ticket).unwrap();
         let made = SoftKey::new().create(origin, &options).await;
         assert_eq!(
@@ -489,6 +526,24 @@ async fn wrong_origin_is_refused_by_the_library() {
             "{origin}"
         );
     }
+    // A browser never lets an unrelated site get this far; the server does not
+    // rely on that.
+    let evil = "https://evil.example.net";
+    let ticket = pk.issue_ticket(&db, NOW_MS, &login(&db, &uid)).unwrap();
+    let (ceremony, _, options) = pk.begin_add(&db, NOW_MS, &ticket).unwrap();
+    let mut made = SoftKey::new().create(ORIGIN, &options).await;
+    said_from(&mut made.response.client_data_json, evil);
+    assert_eq!(
+        pk.finish_add(&db, NOW_MS, &ticket, &ceremony, "Key", &made),
+        Err(PasskeyError::Rejected(WebauthnError::InvalidRPOrigin))
+    );
+    let (ceremony, options) = pk.begin_sign_in(NOW_MS, orca()).unwrap();
+    let mut answer = key.get(ORIGIN, &options).await;
+    said_from(&mut answer.response.client_data_json, evil);
+    assert!(matches!(
+        pk.finish_sign_in(&db, NOW_MS, &ceremony, &answer),
+        Err(PasskeyError::Rejected(WebauthnError::InvalidRPOrigin))
+    ));
     assert_eq!((count(&db, &uid), codes(&db)), (1, 0));
 }
 
@@ -545,7 +600,7 @@ async fn names_are_cleaned() {
     ];
     for (n, (given, _)) in cases.iter().enumerate() {
         let now = NOW_MS + n as i64;
-        let ticket = pk.issue_ticket(&db, now, &uid).unwrap();
+        let ticket = pk.issue_ticket(&db, now, &login(&db, &uid)).unwrap();
         let (ceremony, _, options) = pk.begin_add(&db, now, &ticket).unwrap();
         let made = SoftKey::new().create(ORIGIN, &options).await;
         pk.finish_add(&db, now, &ticket, &ceremony, given, &made)
@@ -578,7 +633,7 @@ async fn list_says_which_passkeys_are_synced() {
     let (pk, db) = server();
     let uid = account(&db, "duck");
     add(&pk, &db, &uid).await;
-    let ticket = pk.issue_ticket(&db, NOW_MS, &uid).unwrap();
+    let ticket = pk.issue_ticket(&db, NOW_MS, &login(&db, &uid)).unwrap();
     let (ceremony, _, options) = pk.begin_add(&db, NOW_MS, &ticket).unwrap();
     let made = device_bound(&SoftKey::new().create(ORIGIN, &options).await);
     pk.finish_add(&db, NOW_MS, &ticket, &ceremony, "Key", &made)
@@ -591,8 +646,10 @@ async fn list_says_which_passkeys_are_synced() {
     assert_eq!(synced, [true, false]);
 }
 
+/// Anyone can start a sign-in, so those must not take the places of links and
+/// registrations.
 #[test]
-fn too_many_open_ceremonies_are_refused_until_they_expire() {
+fn open_sign_ins_do_not_block_adding() {
     let (pk, db) = server();
     let uid = account(&db, "duck");
     for _ in 0..MAX_PENDING {
@@ -602,6 +659,31 @@ fn too_many_open_ceremonies_are_refused_until_they_expire() {
         pk.begin_sign_in(NOW_MS, orca()),
         Err(PasskeyError::Busy)
     ));
-    assert_eq!(pk.issue_ticket(&db, NOW_MS, &uid), Err(PasskeyError::Busy));
+    let ticket = pk.issue_ticket(&db, NOW_MS, &login(&db, &uid)).unwrap();
+    pk.begin_add(&db, NOW_MS, &ticket).unwrap();
+    // Expired ones make room.
     pk.begin_sign_in(NOW_MS + CEREMONY_TTL_MS, orca()).unwrap();
+}
+
+#[test]
+fn open_links_do_not_block_sign_ins() {
+    let (pk, db) = server();
+    let checked = login(&db, &account(&db, "duck"));
+    let ticket = pk.issue_ticket(&db, NOW_MS, &checked).unwrap();
+    // Links and registrations share their places.
+    pk.begin_add(&db, NOW_MS, &ticket).unwrap();
+    for _ in 2..MAX_PENDING {
+        pk.issue_ticket(&db, NOW_MS, &checked).unwrap();
+    }
+    assert_eq!(
+        pk.issue_ticket(&db, NOW_MS, &checked),
+        Err(PasskeyError::Busy)
+    );
+    assert!(matches!(
+        pk.begin_add(&db, NOW_MS, &ticket),
+        Err(PasskeyError::Busy)
+    ));
+    pk.begin_sign_in(NOW_MS, orca()).unwrap();
+    pk.issue_ticket(&db, NOW_MS + CEREMONY_TTL_MS, &checked)
+        .unwrap();
 }

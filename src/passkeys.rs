@@ -3,6 +3,7 @@
 //! what was started but not finished yet. Time is Unix milliseconds, passed
 //! in by the caller.
 
+use crate::accounts::VerifiedLogin;
 use crate::db::{Db, lock};
 use crate::tokens;
 use anyhow::Context;
@@ -22,7 +23,9 @@ use webauthn_rs_proto::ResidentKeyRequirement;
 pub const CEREMONY_TTL_MS: i64 = 10 * 60_000;
 /// Passkeys one account can have.
 pub const MAX_PER_ACCOUNT: usize = 20;
-/// Links, sign-ins and registrations that can be open at the same time.
+/// Sign-ins that can be open at the same time, and separately links and
+/// registrations: anyone can start a sign-in, and that must not keep people
+/// from adding a passkey.
 pub const MAX_PENDING: usize = 4096;
 /// Characters kept of a passkey's name.
 const MAX_NAME: usize = 40;
@@ -32,12 +35,12 @@ pub enum PasskeyError {
     /// The link or the ceremony is unknown, used, too old, or no longer valid
     /// because the account's password was replaced.
     Expired,
-    /// `MAX_PENDING` is reached.
+    /// `MAX_PENDING` is reached for this kind of step.
     Busy,
     LimitReached,
     /// What the browser sent did not pass. Log only the text of this error.
     Rejected(WebauthnError),
-    /// No such passkey, or no such account (any more).
+    /// No such passkey (any more).
     Unknown,
     /// The passkey is already stored, for this account or another one.
     AlreadyAdded,
@@ -84,9 +87,9 @@ impl std::fmt::Debug for SignedIn {
 #[derive(Clone)]
 struct Ticket {
     user_id: String,
-    /// The account's password hash when the link was made. The link is only
-    /// good while it is still the account's: a reset or a password change
-    /// voids it.
+    /// The password hash that was checked before the link was made. The link
+    /// is only good while it is still the account's: a reset or a password
+    /// change voids it.
     password_hash: String,
 }
 
@@ -101,6 +104,12 @@ enum Step {
         state: Box<DiscoverableAuthentication>,
         orca: OrcaSignIn,
     },
+}
+
+impl Step {
+    fn is_sign_in(&self) -> bool {
+        matches!(self, Step::SignIn { .. })
+    }
 }
 
 struct Pending {
@@ -150,7 +159,12 @@ impl Passkeys {
     fn keep(&self, now_ms: i64, step: Step) -> Result<String, PasskeyError> {
         let mut pending = self.pending();
         pending.retain(|_, p| p.expires_at > now_ms);
-        if pending.len() >= MAX_PENDING {
+        let sign_in = step.is_sign_in();
+        let open = pending
+            .values()
+            .filter(|p| p.step.is_sign_in() == sign_in)
+            .count();
+        if open >= MAX_PENDING {
             return Err(PasskeyError::Busy);
         }
         let token = tokens::random_token();
@@ -168,27 +182,31 @@ impl Passkeys {
             .ok_or(PasskeyError::Expired)
     }
 
-    /// A token for the link that adds a passkey to `user_id`.
+    /// A token for the link that adds a passkey to the account of `login`,
+    /// whose password was checked a moment ago. The ticket keeps the hash that
+    /// check was made against: a password replaced since then voids it, and
+    /// here already gives `Expired` instead of a dead link.
     pub fn issue_ticket(
         &self,
         db: &Db,
         now_ms: i64,
-        user_id: &str,
+        login: &VerifiedLogin,
     ) -> Result<String, PasskeyError> {
-        let password_hash = lock(db)
+        let current: bool = lock(db)
             .query_row(
-                "SELECT password_hash FROM users WHERE id = ?1",
-                [user_id],
+                "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND password_hash = ?2)",
+                [login.user.id.as_str(), login.password_hash()],
                 |r| r.get(0),
             )
-            .optional()
-            .map_err(internal)?
-            .ok_or(PasskeyError::Unknown)?;
+            .map_err(internal)?;
+        if !current {
+            return Err(PasskeyError::Expired);
+        }
         self.keep(
             now_ms,
             Step::Ticket(Ticket {
-                user_id: user_id.to_string(),
-                password_hash,
+                user_id: login.user.id.clone(),
+                password_hash: login.password_hash().to_string(),
             }),
         )
     }
