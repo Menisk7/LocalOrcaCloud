@@ -26,8 +26,9 @@ Passkeys only work with a **name**, never an IP address, and with an `https://`
 page the browser trusts.
 
 - **A name for the server**, like `orca.example.org` or `orca.home.arpa`. Both
-  are a safe choice. A name that ends in a public suffix, or a very short
-  name, may be refused by browsers or password managers.
+  are a safe choice. A name that is itself a public suffix (like `home.arpa`
+  or `duckdns.org`), or a single word without a dot, may be refused by
+  browsers or password managers.
 - **Every PC finds the name**, through your router's DNS or the PC's hosts
   file.
 - **The browser trusts the certificate.** With the server's own certificate,
@@ -110,6 +111,11 @@ fingerprint or PIN of its owner, but remove it anyway.
 - **Resetting a password**, on the Management page or with
   `admin reset-password`, removes that account's passkeys. They add new ones
   afterwards.
+- **If someone else knew your password**, also check the list of passkeys in
+  **Settings** and remove any you do not know.
+- **Accounts created by [single sign-on](single-sign-on.md)** have a random
+  password nobody knows, so an admin has to reset it before they can add a
+  passkey.
 
 ## Changing the name later
 
@@ -123,6 +129,23 @@ Remove `LOC_PASSKEYS`, or set it to `off`, and run `docker compose up -d`. The
 button and the pages disappear. The passkeys stay stored and work again when
 you turn it back on with the same name.
 
+## If it does not work
+
+- **"Cancelled, or it took too long"**, and the browser never asked you
+  anything: it may not trust the server's certificate. See
+  [What you need](#what-you-need).
+- **"This browser does not accept passkeys at this address"**: the name may be
+  one that browsers refuse. See [What you need](#what-you-need) for names that
+  work.
+- **"Open this page at ..."**: you used another address than `LOC_PUBLIC_URL`.
+  Open the page at the address it shows.
+- **"The passkey was not accepted"** with a security key: the key needs a PIN
+  or fingerprint set up first. See [Which passkeys work](#which-passkeys-work).
+
 ## Updating
 
 Passkeys are off by default. Updating changes nothing until you turn them on.
+
+If you go back to an older version, a password reset made there does not
+remove passkeys, because that version does not know them. After updating
+again, check the list of passkeys.

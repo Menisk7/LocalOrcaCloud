@@ -17,10 +17,12 @@
     rejected: "The passkey was not accepted. Try again, and unlock it with its PIN, fingerprint or face.",
     unreachable: "Could not reach the server.",
     unsupported: "This browser cannot use passkeys on this page. Use an up-to-date browser and open the page over HTTPS.",
-    NotAllowedError: "Cancelled, or it took too long. Try again."
+    NotAllowedError: "Cancelled, or it took too long. Try again. If your browser never asked you anything, it may not trust this server's certificate.",
+    SecurityError: "This browser does not accept passkeys at this address. See the passkeys page in the documentation about the server's name."
   };
   if (adding) {
     MESSAGES.expired = "This link has expired or was already used. Make a new one in the OrcaCloud tab.";
+    MESSAGES.no_ticket = "Open the link from the OrcaCloud tab again. Reloading this page does not work.";
     MESSAGES.InvalidStateError = "This device already has a passkey for this account.";
   } else {
     MESSAGES.expired = "This took too long. Try again, or start again from OrcaSlicer.";
@@ -193,7 +195,9 @@
   if (adding) {
     $("add").hidden = false;
     $("add").addEventListener("submit", function (ev) { ev.preventDefault(); add(); });
-    begin().then(function (s) {
+    // A reload has lost the ticket (it is out of the address bar), so there
+    // is nothing to ask the server.
+    (given.ticket ? begin() : Promise.reject({ name: "no_ticket" })).then(function (s) {
       $("account").textContent = s.username;
       $("account-row").hidden = false;
       button.disabled = false;

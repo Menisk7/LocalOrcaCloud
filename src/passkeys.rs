@@ -305,10 +305,21 @@ impl Passkeys {
             Step::Add { ticket, state } if ticket == key => state,
             _ => return Err(PasskeyError::Expired),
         };
-        let passkey = self
-            .webauthn
-            .finish_passkey_registration(cred, &state)
-            .map_err(PasskeyError::Rejected)?;
+        let passkey = match self.webauthn.finish_passkey_registration(cred, &state) {
+            Ok(passkey) => passkey,
+            Err(e) => {
+                // The library reports a passkey the account already has as
+                // something else. Only this account's own passkeys are told
+                // apart: another account's must not be revealed.
+                let owner = live_ticket(&self.pending(), now_ms, &key).ok();
+                return Err(match owner {
+                    Some(owner) if has_credential(db, &owner.user_id, &cred.raw_id)? => {
+                        PasskeyError::AlreadyAdded
+                    }
+                    _ => PasskeyError::Rejected(e),
+                });
+            }
+        };
         // Held until the passkey is stored: two registrations started from
         // one ticket cannot both use it.
         let mut pending = self.pending();
@@ -395,6 +406,17 @@ fn live_ticket(
         }) if *expires_at > now_ms => Ok(t.clone()),
         _ => Err(PasskeyError::Expired),
     }
+}
+
+/// Whether the account has the passkey with this credential id.
+fn has_credential(db: &Db, user_id: &str, cred_id: &[u8]) -> Result<bool, PasskeyError> {
+    lock(db)
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM passkeys WHERE user_id = ?1 AND cred_id = ?2)",
+            params![user_id, cred_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)
 }
 
 /// The last step of `finish_add`; returns the username. The passkey is stored

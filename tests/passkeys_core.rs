@@ -461,14 +461,35 @@ async fn same_passkey_twice_is_refused() {
         pk.finish_add(&db, NOW_MS, &teals, &ceremony, "Key", &again),
         Err(PasskeyError::AlreadyAdded)
     );
-    // For the same account, the library already knows it as excluded.
+    // For the same account, the library refuses it as excluded; the answer is
+    // still that it was added.
     let ducks = pk.issue_ticket(&db, NOW_MS, &login(&db, &duck)).unwrap();
     let (ceremony, _, options) = pk.begin_add(&db, NOW_MS, &ducks).unwrap();
     let again = replay(&made, &options);
-    assert!(matches!(
+    assert_eq!(
         pk.finish_add(&db, NOW_MS, &ducks, &ceremony, "Key", &again),
-        Err(PasskeyError::Rejected(_))
-    ));
+        Err(PasskeyError::AlreadyAdded)
+    );
+    assert_eq!((count(&db, &duck), count(&db, &teal)), (1, 0));
+}
+
+#[tokio::test]
+async fn failed_answer_does_not_reveal_a_passkey_of_another_account() {
+    let (pk, db) = server();
+    let duck = account(&db, "duck");
+    let teal = account(&db, "teal");
+    let ducks = pk.issue_ticket(&db, NOW_MS, &login(&db, &duck)).unwrap();
+    let (ceremony, _, options) = pk.begin_add(&db, NOW_MS, &ducks).unwrap();
+    let made = SoftKey::new().create(ORIGIN, &options).await;
+    pk.finish_add(&db, NOW_MS, &ducks, &ceremony, "Key", &made)
+        .unwrap();
+    // The answer is not replayed for the new challenge, so it fails.
+    let teals = pk.issue_ticket(&db, NOW_MS, &login(&db, &teal)).unwrap();
+    let (ceremony, _, _) = pk.begin_add(&db, NOW_MS, &teals).unwrap();
+    assert_eq!(
+        pk.finish_add(&db, NOW_MS, &teals, &ceremony, "Key", &made),
+        Err(PasskeyError::Rejected(WebauthnError::MismatchedChallenge))
+    );
     assert_eq!((count(&db, &duck), count(&db, &teal)), (1, 0));
 }
 
