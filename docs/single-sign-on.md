@@ -66,6 +66,6 @@ The issuer is then `https://<kanidm>/oauth2/openid/orcacloud`.
 | `LOC_OIDC_CLIENT_ID` | The client ID |
 | `LOC_OIDC_CLIENT_SECRET` | The client secret, or use `LOC_OIDC_CLIENT_SECRET_FILE` |
 | `LOC_OIDC_CLIENT_SECRET_FILE` | A file holding the client secret |
-| `LOC_PUBLIC_URL` | The URL OrcaSlicer uses for this server, e.g. `https://orca.example.org` |
+| `LOC_PUBLIC_URL` | The URL OrcaSlicer uses for this server, e.g. `https://orca.example.org`. [Passkeys](passkeys.md) use the same setting |
 | `LOC_OIDC_NAME` | The name on the sign-in button. Default `single sign-on` |
 | `LOC_PASSWORD_LOGIN` | `off` hides password sign-in and sign-up. Default `on`. Only allowed with single sign-on |

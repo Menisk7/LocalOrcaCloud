@@ -38,6 +38,13 @@ accepted, so both clocks have to be right: the phone's as much as the
 server's. Check the date and time on the phone and on the machine that runs
 Docker.
 
+## Passkeys
+
+If the server has [passkeys](passkeys.md) turned on, the sign-in window also
+has **Sign in with a passkey**. A passkey takes the place of the password and
+the code, so no code is asked. Admins still need two-step verification, and
+unlocking the Management page still needs password and code.
+
 ## Signing out
 
 **Sign out** in the OrcaCloud tab also signs OrcaSlicer on that PC out.
@@ -96,7 +103,8 @@ These need the unlock:
 - Opening or closing sign-ups
 - Making someone an admin, or a normal user
 - Resetting a password. The new random password is shown once to the admin,
-  and that person is signed out everywhere.
+  and that person is signed out everywhere. Their [passkeys](passkeys.md) are
+  removed too.
 - Resetting someone's two-step verification
 - Deleting an account. You type the username to confirm. The account and all
   its presets are removed.

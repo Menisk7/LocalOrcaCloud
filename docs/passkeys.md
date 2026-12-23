@@ -1,0 +1,128 @@
+# Passkeys
+
+[← Back to the README](../README.md)
+
+A passkey lets you sign in to OrcaSlicer with your fingerprint, a PIN or a
+security key, instead of typing your password and a code. It is optional and
+off until you turn it on. Passwords keep working next to it.
+
+## How signing in works
+
+The sign-in window in OrcaSlicer shows a **Sign in with a passkey** button. It
+opens a page of your server in your normal browser, where the browser (or your
+password manager, phone or security key) asks you to confirm. Then the browser
+hands the result back to OrcaSlicer and the sign-in window closes.
+
+The browser has to run on the same PC as OrcaSlicer, because OrcaSlicer
+receives the result on a local port.
+
+A passkey replaces the password and the 6-digit code at sign-in. Admins still
+need [two-step verification](two-step-verification.md) turned on, and
+unlocking the Management page still needs password and code.
+
+## What you need
+
+Passkeys only work with a **name**, never an IP address, and with an `https://`
+page the browser trusts.
+
+- **A name for the server**, like `orca.example.org` or `orca.home.arpa`. Both
+  are a safe choice. A name that ends in a public suffix, or a very short
+  name, may be refused by browsers or password managers.
+- **Every PC finds the name**, through your router's DNS or the PC's hosts
+  file.
+- **The browser trusts the certificate.** With the server's own certificate,
+  that means [installing its CA](setup.md#2-trust-the-servers-certificate-once-per-pc)
+  on the PC, as for OrcaSlicer. Some browsers and password managers keep their
+  own trust settings and may not use the PC's: Firefox has its own certificate
+  settings. With a reverse proxy, the proxy's certificate is used.
+- **The name in `LOC_HOSTNAMES`**, when the server makes its own certificate,
+  so the certificate is made for it. The server's CA only vouches for names on
+  your own network (like `orca.home.arpa`) and for the names that were in
+  `LOC_HOSTNAMES` on the first start. For any other name, like
+  `orca.example.org`, you may have to
+  [make a new CA](troubleshooting.md#make-a-new-ca).
+
+OrcaSlicer itself can keep using the address it uses now, for example the IP
+address of the same server. Only the passkey pages need the name.
+
+## Settings
+
+| Variable | What it does |
+|---|---|
+| `LOC_PASSKEYS` | `on` turns passkeys on. Default `off` |
+| `LOC_PUBLIC_URL` | The full address you open in the browser, like `https://orca.example.org:8443`. Only `https://`, the name and the port: no IP address, no path |
+
+Passkeys do not work together with `LOC_PASSWORD_LOGIN=off`. If a value is
+wrong, the server does not start, and the log says what to fix. With
+[single sign-on](single-sign-on.md) too, both use the same `LOC_PUBLIC_URL`.
+
+```yaml
+    environment:
+      LOC_HOSTNAMES: "192.0.2.10,orca.example.org"
+      LOC_PASSKEYS: "on"
+      LOC_PUBLIC_URL: "https://orca.example.org:8443"
+```
+
+Run `docker compose up -d` again. Without a proxy, the address ends in the
+port of the server (`8443` unless you changed `LOC_PORT`).
+
+**Behind a reverse proxy**, `LOC_PUBLIC_URL` is the address of the proxy, and
+the proxy has to pass on everything under `/passkey/` and leave the `Origin`
+header as the browser sent it. See also
+[Behind a reverse proxy](settings.md#behind-a-reverse-proxy).
+
+## Add a passkey
+
+1. In OrcaSlicer open the OrcaCloud tab, then **Settings**.
+2. Under **Passkeys** press **Add a passkey**.
+3. Enter your password, and the 6-digit code if you use two-step verification.
+4. Copy the link that appears. It works once, for 10 minutes. A newer link
+   replaces the older one.
+5. Open the link in a browser on any device that reaches the server, give the
+   passkey a name and confirm.
+
+The link has to be opened at the address in `LOC_PUBLIC_URL`. If the browser
+cancels the prompt, try again with the same link. After it works, the link is
+used up.
+
+Each account can have up to 20 passkeys. Remove one in the same place with
+**Remove**; that also asks for your password.
+
+## Which passkeys work
+
+Anything that can hold a passkey and check that it is you: your computer or
+phone, a password manager that supports passkeys, or a security key.
+
+- **User verification is required.** A security key needs a PIN or a
+  fingerprint set up first.
+- **Older U2F-only security keys do not work.** The key has to support
+  FIDO2.
+
+## Lost a device
+
+Sign in with another passkey or with your password, then remove the passkey
+of the lost device in **Settings**. A passkey cannot be used without the
+fingerprint or PIN of its owner, but remove it anyway.
+
+## Passwords and passkeys
+
+- **Changing your own password** keeps your passkeys.
+- **Resetting a password**, on the Management page or with
+  `admin reset-password`, removes that account's passkeys. They add new ones
+  afterwards.
+
+## Changing the name later
+
+A passkey belongs to the name in `LOC_PUBLIC_URL`. If you change that name,
+all existing passkeys stop working and everyone has to add them again. Until
+then, the password works as before.
+
+## Turning it off
+
+Remove `LOC_PASSKEYS`, or set it to `off`, and run `docker compose up -d`. The
+button and the pages disappear. The passkeys stay stored and work again when
+you turn it back on with the same name.
+
+## Updating
+
+Passkeys are off by default. Updating changes nothing until you turn them on.

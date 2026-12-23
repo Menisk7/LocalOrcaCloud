@@ -17,6 +17,7 @@ And in the spirit of RAM-apocalypse, the server uses about 1.3MB when running :)
 - **An OrcaCloud tab** to browse, download and delete your synced profiles
 - **[GitHub plugins](docs/plugins.md)**: add once, show up on every PC, with update notices
 - **[Two-step verification](docs/two-step-verification.md)** with any authenticator app
+- **[Passkeys](docs/passkeys.md)**: sign in with a fingerprint, a PIN or a security key, if you turn them on
 - **[Single sign-on](docs/single-sign-on.md)** through your own OpenID Connect provider
 - **[Debug mode](docs/debug-mode.md)**: the log explains problems in plain words
 - One small container, one database file, HTTPS with its own certificate
@@ -60,6 +61,7 @@ Steps 2 and 3 are one copy-paste each, for Windows, macOS and Linux:
 | ⚙️ [Settings](docs/settings.md) | Every `LOC_` setting, and running behind a reverse proxy |
 | 👥 [Admin commands and backup](docs/admin.md) | Sign-ups, accounts, roles, backups |
 | 🔐 [Admins and two-step verification](docs/two-step-verification.md) | Roles, the Management page, a lost phone |
+| 🗝️ [Passkeys](docs/passkeys.md) | Sign in with a passkey: the name and HTTPS you need, adding, losing a device |
 | 🔑 [Single sign-on](docs/single-sign-on.md) | Sign in through Kanidm, Authentik, Keycloak, Authelia … |
 | 🧩 [GitHub plugins](docs/plugins.md) | Plugins from GitHub, versions, updates |
 | ⬆️ [Updating](docs/updating.md) | New versions, image tags |
