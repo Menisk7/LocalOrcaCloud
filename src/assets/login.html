@@ -31,6 +31,9 @@
             background: var(--teal); color: #fff; font: inherit; font-weight: 600; }
   .submit:hover { background: var(--teal-dark); }
   .submit:disabled { opacity: .6; cursor: default; }
+  .submit.secondary { background: transparent; color: var(--teal); border: 1px solid var(--teal); }
+  .submit.secondary:hover { background: var(--field); }
+  #sso-go:not([hidden]) + #pk-go { margin-top: 10px; }
   #error { color: var(--err); min-height: 1.4em; margin-top: 12px; font-size: 14px; }
   #notice, #sso-note, .or { text-align: center; }
   .or { color: var(--muted); margin: 14px 0 0; font-size: 13px; }
@@ -43,7 +46,8 @@
   <p id="notice" hidden>Open this from OrcaSlicer's Login button.</p>
   <div id="app">
     <div id="sso" hidden>
-      <button class="submit" id="sso-go" type="button">Sign in</button>
+      <button class="submit" id="sso-go" type="button" hidden>Sign in</button>
+      <button class="submit secondary" id="pk-go" type="button" hidden>Sign in with a passkey</button>
       <p id="sso-note" hidden>Continue signing in in your browser.</p>
       <p class="or" id="sso-or">or with a password</p>
     </div>
@@ -75,6 +79,7 @@
   var mode = "signin";
   var registrationOpen = true;
   var sso = null;
+  var passkeys = null;
   var $ = function (id) { return document.getElementById(id); };
   var MESSAGES = {
     bad_credentials: "Wrong username or password.",
@@ -124,13 +129,30 @@
   }
   $("sso-go").onclick = startSso;
 
+  // The passkey page must open at the address the passkey was made for, which is not always the
+  // address this window was opened at, so the server tells it in its config.
+  function startPasskey() {
+    if (!passkeys || !cfg) { return; }
+    var url = passkeys + "/passkey/sign-in?code_challenge=" + encodeURIComponent(cfg.code_challenge) +
+      "&state=" + encodeURIComponent(cfg.state) + "&redirect_uri=" + encodeURIComponent(cfg.redirect_uri || "");
+    window.wx.postMessage(JSON.stringify({ command: "thirdparty_login", data: { url: url } }));
+    $("sso-note").hidden = false;
+  }
+  $("pk-go").onclick = startPasskey;
+
   fetch("/orcaslicer-login/api/config").then(function (r) { return r.json(); }).then(function (c) {
     registrationOpen = !!c.registration_open;
     $("tab-signup").hidden = !registrationOpen;
     if (c.oidc) {
       sso = c.oidc;
       $("sso").hidden = false;
+      $("sso-go").hidden = false;
       $("sso-go").textContent = "Sign in with " + sso;
+    }
+    if (typeof c.passkeys === "string" && /^https?:\/\//i.test(c.passkeys)) {
+      passkeys = c.passkeys.replace(/\/+$/, "");
+      $("sso").hidden = false;
+      $("pk-go").hidden = false;
     }
     if (c.password_login === false) {
       document.querySelector(".tabs").hidden = true;

@@ -67,6 +67,34 @@ async fn page_is_self_contained() {
 }
 
 #[tokio::test]
+async fn page_has_passkey_button() {
+    let (app, _, _) = test_app();
+    let resp = app
+        .oneshot(
+            Request::get("/orcaslicer-login?lang=en-US")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("Sign in with a passkey"));
+    // The address the passkey belongs to comes from the server's config, not from where the window was opened.
+    assert!(body.contains("c.passkeys"));
+    assert!(body.contains("/passkey/sign-in?code_challenge="));
+    assert!(body.contains("thirdparty_login"));
+}
+
+#[tokio::test]
 async fn signup_code_exchanges_for_session() {
     let (app, _, _) = test_app();
     let (s, _, v) = call(
