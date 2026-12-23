@@ -1,6 +1,9 @@
 use anyhow::{Context, bail};
 use axum_client_ip::ClientIpSource;
-use openidconnect::ClientSecret;
+use openidconnect::{
+    ClientSecret,
+    url::{Host, Url},
+};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -28,6 +31,8 @@ pub struct Config {
     pub oidc: Option<OidcConfig>,
     /// GitHub plugin subscriptions; `None` when `LOC_PLUGINS=off`.
     pub plugins: Option<PluginSettings>,
+    /// The public URL passkeys are used at; `None` unless `LOC_PASSKEYS=on`.
+    pub passkeys: Option<Url>,
 }
 
 /// Sign-in through an OpenID Connect provider, next to password sign-in.
@@ -144,6 +149,19 @@ impl Config {
             Some("off") => None,
             Some(other) => bail!("invalid LOC_PLUGINS {other:?} (expected on|off)"),
         };
+        let passkeys = match m
+            .get("LOC_PASSKEYS")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("" | "off") => None,
+            Some("on") if !password_login => bail!(
+                "LOC_PASSKEYS=on does not work with LOC_PASSWORD_LOGIN=off: passkeys belong to \
+                 accounts with a password. Remove one of the two"
+            ),
+            Some("on") => Some(passkey_url(m)?),
+            Some(other) => bail!("invalid LOC_PASSKEYS {other:?} (expected on|off)"),
+        };
         Ok(Config {
             data_dir,
             tls,
@@ -156,6 +174,7 @@ impl Config {
             password_login,
             oidc,
             plugins,
+            passkeys,
         })
     }
 }
@@ -193,6 +212,43 @@ fn oidc_from_map(m: &HashMap<String, String>) -> anyhow::Result<Option<OidcConfi
         public_url: need("LOC_PUBLIC_URL")?.trim_end_matches('/').to_string(),
         name: get("LOC_OIDC_NAME").unwrap_or_else(|| "single sign-on".to_string()),
     }))
+}
+
+/// `LOC_PUBLIC_URL` as passkeys need it: they are tied to a host name, and
+/// browsers offer them only on a secure page. The messages do not repeat the
+/// value, which may hold a password.
+fn passkey_url(m: &HashMap<String, String>) -> anyhow::Result<Url> {
+    const EXAMPLE: &str = "for example https://orca.example.org";
+    let raw = m.get("LOC_PUBLIC_URL").map_or("", |s| s.trim());
+    if raw.is_empty() {
+        bail!(
+            "LOC_PASSKEYS=on needs LOC_PUBLIC_URL, the address of this server in the browser, \
+             {EXAMPLE}"
+        );
+    }
+    let url = Url::parse(raw)
+        .with_context(|| format!("LOC_PUBLIC_URL is not a full address, {EXAMPLE}"))?;
+    let Some(Host::Domain(host)) = url.host() else {
+        bail!(
+            "LOC_PUBLIC_URL must have a name for LOC_PASSKEYS=on, {EXAMPLE}: passkeys do not \
+             work with an IP address"
+        );
+    };
+    if url.scheme() != "https" && !(url.scheme() == "http" && host == "localhost") {
+        bail!("LOC_PUBLIC_URL must start with https:// for LOC_PASSKEYS=on, {EXAMPLE}");
+    }
+    let extra = url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some();
+    if extra {
+        bail!(
+            "LOC_PUBLIC_URL must be only https://, the name and the port for LOC_PASSKEYS=on, \
+             {EXAMPLE}"
+        );
+    }
+    Ok(url)
 }
 
 /// `<n>m`, `<n>h` or `<n>d` as seconds, at least 15 minutes.
@@ -295,6 +351,91 @@ mod tests {
         off.push(("LOC_PASSWORD_LOGIN", "off"));
         assert!(!Config::from_map(&m(&off)).unwrap().password_login);
         assert!(Config::from_map(&m(&[("LOC_PASSWORD_LOGIN", "off")])).is_err());
+    }
+    #[test]
+    fn passkeys_off_by_default() {
+        assert!(
+            Config::from_map(&HashMap::new())
+                .unwrap()
+                .passkeys
+                .is_none()
+        );
+        for v in ["", "  ", "off", " OFF "] {
+            let c = Config::from_map(&m(&[("LOC_PASSKEYS", v)])).unwrap();
+            assert!(c.passkeys.is_none(), "{v:?}");
+        }
+        assert!(Config::from_map(&m(&[("LOC_PASSKEYS", "maybe")])).is_err());
+    }
+    #[test]
+    fn public_url_alone_does_not_turn_passkeys_on() {
+        for url in ["https://orca.example.org", "https://192.0.2.7", "not a url"] {
+            let c = Config::from_map(&m(&[("LOC_PUBLIC_URL", url)])).unwrap();
+            assert!(c.passkeys.is_none(), "{url}");
+        }
+        let c = Config::from_map(&m(&[
+            ("LOC_OIDC_ISSUER", "https://idp.example.org"),
+            ("LOC_OIDC_CLIENT_ID", "orca"),
+            ("LOC_OIDC_CLIENT_SECRET", "s3cret"),
+            ("LOC_PUBLIC_URL", "https://orca.example.org"),
+        ]))
+        .unwrap();
+        assert!(c.oidc.is_some() && c.passkeys.is_none());
+    }
+    #[test]
+    fn passkeys_need_a_usable_public_url() {
+        let get =
+            |url: &str| Config::from_map(&m(&[("LOC_PASSKEYS", " On "), ("LOC_PUBLIC_URL", url)]));
+        for (url, origin) in [
+            ("https://orca.example.org", "https://orca.example.org"),
+            (
+                " https://orca.example.org:8443/ ",
+                "https://orca.example.org:8443",
+            ),
+            ("http://localhost:8443", "http://localhost:8443"),
+        ] {
+            let got = get(url).unwrap().passkeys.unwrap();
+            assert_eq!(got.origin().ascii_serialization(), origin);
+        }
+        for url in [
+            "",
+            "  ",
+            "orca.example.org",
+            "not a url",
+            "https://192.0.2.7",
+            "https://192.0.2.7:8443",
+            "https://[2001:db8::7]",
+            "http://127.0.0.1:8443",
+            "http://orca.example.org",
+            "http://orca.localhost",
+            "ftp://orca.example.org",
+            "https://orca.example.org/orca",
+            "https://orca.example.org/?a=b",
+            "https://orca.example.org/#a",
+            "https://duck@orca.example.org",
+            "https://duck:quack@orca.example.org",
+        ] {
+            let e = get(url).expect_err(url).to_string();
+            assert!(e.contains("LOC_PUBLIC_URL"), "{url:?}: {e}");
+            assert!(!e.contains("quack"), "{e}");
+        }
+        assert!(Config::from_map(&m(&[("LOC_PASSKEYS", "on")])).is_err());
+    }
+    #[test]
+    fn passkeys_refused_without_password_login() {
+        let mut v = vec![
+            ("LOC_PASSKEYS", "on"),
+            ("LOC_OIDC_ISSUER", "https://idp.example.org"),
+            ("LOC_OIDC_CLIENT_ID", "orca"),
+            ("LOC_OIDC_CLIENT_SECRET", "s3cret"),
+            ("LOC_PUBLIC_URL", "https://orca.example.org"),
+        ];
+        assert!(Config::from_map(&m(&v)).unwrap().passkeys.is_some());
+        v.push(("LOC_PASSWORD_LOGIN", "off"));
+        let e = Config::from_map(&m(&v)).unwrap_err().to_string();
+        assert!(
+            e.contains("LOC_PASSKEYS") && e.contains("LOC_PASSWORD_LOGIN"),
+            "{e}"
+        );
     }
     #[test]
     fn bad_values_rejected() {

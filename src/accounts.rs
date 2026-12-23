@@ -302,8 +302,9 @@ pub fn list_users(db: &Db) -> Vec<User> {
 }
 
 /// Replaces the password of `user_id` after checking `current`. Desktop
-/// sessions are kept, so OrcaSlicer stays signed in. `BadCredentials` also
-/// when the password was replaced by someone else while this ran.
+/// sessions and passkeys are kept, so OrcaSlicer stays signed in.
+/// `BadCredentials` also when the password was replaced by someone else while
+/// this ran.
 pub fn change_password(
     db: &Db,
     user_id: &str,
@@ -403,11 +404,13 @@ pub(crate) fn generate_password() -> Result<(String, String), AccountError> {
     Ok((password, hash))
 }
 
-/// Stores `hash` as the password of `user_id` and signs the account out
-/// everywhere. Two-step verification is left as it is. Run it inside a
-/// transaction: a sign-in that checked the old password must find either the
-/// old hash and have its code removed here, or the new hash and get no code
-/// (see `tokens::issue_auth_code_for`).
+/// Stores `hash` as the password of `user_id`, signs the account out
+/// everywhere and removes its passkeys: whoever the reset is meant to keep
+/// out may have added one. Two-step verification is left as it is. Run it
+/// inside a transaction: a sign-in that checked the old password must find
+/// either the old hash and have its code removed here, or the new hash and get
+/// no code (see `tokens::issue_auth_code_for`). A passkey being added at that
+/// moment is kept out the same way (see `passkeys::Passkeys::finish_add`).
 pub(crate) fn replace_password(
     conn: &rusqlite::Connection,
     user_id: &str,
@@ -418,6 +421,7 @@ pub(crate) fn replace_password(
         params![hash, user_id],
     )?;
     sign_out_everywhere(conn, user_id)?;
+    conn.execute("DELETE FROM passkeys WHERE user_id=?", [user_id])?;
     Ok(())
 }
 

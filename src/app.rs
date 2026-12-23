@@ -1,6 +1,9 @@
 //! Shared HTTP state, router assembly and the bearer-token extractor.
 
-use crate::{accounts, clock::Clock, db::Db, debug, oidc::Oidc, plugins, routes, tokens, totp};
+use crate::{
+    accounts, clock::Clock, db::Db, debug, oidc::Oidc, passkeys::Passkeys, plugins, routes, tokens,
+    totp,
+};
 use axum::{
     Json, Router,
     extract::FromRequestParts,
@@ -30,6 +33,8 @@ pub struct AppState {
     pub oidc: Option<Arc<Oidc>>,
     /// GitHub plugin support; `None` when `LOC_PLUGINS=off`.
     pub plugins: Option<Arc<plugins::Plugins>>,
+    /// Set when passkeys are on (`LOC_PASSKEYS=on`).
+    pub passkeys: Option<Arc<Passkeys>>,
 }
 
 pub fn build_router(state: AppState) -> Router {

@@ -52,9 +52,13 @@ toml = "1.2.3"
 flate2 = "1.1.11"
 tar = "0.4.46"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+webauthn-rs = { version = "0.6.3", default-features = false, features = ["conditional-ui"] }
+webauthn-rs-proto = { version = "0.6.3", default-features = false }
 
 [dev-dependencies]
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+passkey = "0.6"
+async-trait = "0.1"

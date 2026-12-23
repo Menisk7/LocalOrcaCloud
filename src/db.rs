@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 pub type Db = Arc<Mutex<Connection>>;
 
 /// Schema version stamped into `PRAGMA user_version` once migrations have run.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS users(
@@ -210,6 +210,21 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {def}"))?;
         }
     }
+    // Version 6: passkeys. `cred_id` is the id the authenticator gave the
+    // passkey, unique across accounts. `credential` is the `Passkey` of
+    // webauthn-rs as JSON: the public key, and the counter and flags of its
+    // last use. Nothing in it is secret.
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS passkeys(
+           id TEXT PRIMARY KEY,
+           user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
+           cred_id BLOB NOT NULL UNIQUE,
+           name TEXT NOT NULL,
+           credential TEXT NOT NULL,
+           created_at INTEGER NOT NULL,
+           last_used_at INTEGER);
+         CREATE INDEX IF NOT EXISTS idx_passkeys_user ON passkeys(user_id);",
+    )?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()
 }
@@ -345,7 +360,8 @@ PRAGMA user_version = 1;
         let db = open_in_memory();
         let c = db.lock().unwrap();
         assert_eq!(version(&c), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 5);
+        assert_eq!(SCHEMA_VERSION, 6);
+        assert!(has(&c, "passkeys", "credential"));
         assert!(has(&c, "oidc_identities", "subject"));
         assert!(has(&c, "plugin_sources", "releases"));
         assert!(has(&c, "plugin_subscriptions", "chosen_baseline"));
@@ -376,6 +392,7 @@ PRAGMA user_version = 1;
         assert!(has(&c, "web_sessions", "unlock_epoch"));
         assert_eq!(version(&c), SCHEMA_VERSION);
         assert!(has(&c, "oidc_identities", "subject"));
+        assert!(has(&c, "passkeys", "credential"));
     }
 
     #[test]
@@ -548,6 +565,42 @@ PRAGMA user_version = 2;
                 )
                 .unwrap();
             assert_eq!(row, (0, None, "0.9".to_string()));
+        }
+    }
+
+    /// A version 5 file gains the passkeys table and keeps its accounts, and
+    /// passkeys stored in it are still there after the next start.
+    #[test]
+    fn upgrades_v5_to_v6() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("loc.db");
+        {
+            let db = open(&p).unwrap();
+            let c = db.lock().unwrap();
+            c.execute_batch(
+                "DROP TABLE passkeys;
+                 PRAGMA user_version = 5;
+                 INSERT INTO users(id,username,display_name,password_hash,created_at) VALUES('u','n','N','h',1);",
+            )
+            .unwrap();
+            assert!(!has(&c, "passkeys", "id"));
+        }
+        for start in 0..2 {
+            let db = open(&p).unwrap();
+            let c = db.lock().unwrap();
+            assert_eq!(version(&c), 6);
+            let count = |table: &str| -> i64 {
+                c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                    .unwrap()
+            };
+            assert_eq!((count("users"), count("passkeys")), (1, start));
+            if start == 0 {
+                c.execute_batch(
+                    "INSERT INTO passkeys(id,user_id,cred_id,name,credential,created_at)
+                     VALUES('k','u',x'01','Key','{}',1);",
+                )
+                .unwrap();
+            }
         }
     }
 

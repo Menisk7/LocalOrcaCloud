@@ -108,13 +108,22 @@ pub fn issue_auth_code(
     user_id: &str,
     code_challenge: &str,
 ) -> Result<String, TokenError> {
+    insert_auth_code(&lock(db), now_ms, user_id, code_challenge)
+}
+
+/// `issue_auth_code` as one step of the caller's transaction.
+pub(crate) fn insert_auth_code(
+    conn: &rusqlite::Connection,
+    now_ms: i64,
+    user_id: &str,
+    code_challenge: &str,
+) -> Result<String, TokenError> {
     let code = random_token();
-    lock(db)
-        .execute(
-            "INSERT INTO auth_codes(code_hash, user_id, code_challenge, expires_at, used) VALUES(?,?,?,?,0)",
-            params![sha256_hex(&code), user_id, code_challenge, now_ms + CODE_TTL_MS],
-        )
-        .map_err(internal)?;
+    conn.execute(
+        "INSERT INTO auth_codes(code_hash, user_id, code_challenge, expires_at, used) VALUES(?,?,?,?,0)",
+        params![sha256_hex(&code), user_id, code_challenge, now_ms + CODE_TTL_MS],
+    )
+    .map_err(internal)?;
     Ok(code)
 }
 
