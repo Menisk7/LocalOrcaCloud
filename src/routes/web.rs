@@ -3,8 +3,9 @@
 //! cookie; state-changing calls also need the `x-loc-web` header, which a
 //! cross-site form or image cannot send.
 
-use crate::accounts::{self, AccountError, User};
+use crate::accounts::{self, AccountError, User, VerifiedLogin};
 use crate::app::{AppState, AuthUser, blocking, internal_error};
+use crate::db::Db;
 use crate::debug;
 use crate::routes::login::{HASH_PERMITS, hash_blocking};
 use crate::twostep::{self, CodeError};
@@ -258,6 +259,7 @@ async fn me(State(st): State<AppState>, WebSession(s): WebSession) -> Response {
     Json(json!({
         "plugin_updates": plugin_updates,
         "plugins_enabled": st.plugins.is_some(),
+        "passkeys_enabled": st.passkeys.is_some(),
         "id": s.user.id,
         "username": s.user.username,
         "display_name": s.user.display_name,
@@ -374,14 +376,30 @@ pub(crate) async fn pane_password_ok(
     user_id: &str,
     password: String,
 ) -> Result<bool, Response> {
+    let checked = pane_check(st, user_id, password, accounts::check_password).await?;
+    Ok(checked.is_some())
+}
+
+/// Like `pane_password_ok`, for what must depend on the checked password still
+/// being the account's. `Ok(None)` is a wrong password.
+pub(crate) async fn pane_login(
+    st: &AppState,
+    user_id: &str,
+    password: String,
+) -> Result<Option<VerifiedLogin>, Response> {
+    pane_check(st, user_id, password, accounts::verify_login_by_id).await
+}
+
+async fn pane_check<T: Send + 'static>(
+    st: &AppState,
+    user_id: &str,
+    password: String,
+    check: fn(&Db, &str, &str) -> Result<T, AccountError>,
+) -> Result<Option<T>, Response> {
     let (db, uid) = (st.db.clone(), user_id.to_string());
-    match pane_attempt(st, user_id, move || {
-        accounts::check_password(&db, &uid, &password)
-    })
-    .await?
-    {
-        Ok(()) => Ok(true),
-        Err(AccountError::BadCredentials) => Ok(false),
+    match pane_attempt(st, user_id, move || check(&db, &uid, &password)).await? {
+        Ok(checked) => Ok(Some(checked)),
+        Err(AccountError::BadCredentials) => Ok(None),
         Err(_) => Err(internal_error()),
     }
 }
@@ -403,7 +421,7 @@ struct DisableBody {
 }
 
 /// Maps a failed code check to its response.
-fn code_error(e: CodeError) -> Response {
+pub(crate) fn code_error(e: CodeError) -> Response {
     match e {
         CodeError::Wrong => err(StatusCode::FORBIDDEN, "wrong_code"),
         CodeError::Locked => err(StatusCode::TOO_MANY_REQUESTS, "totp_locked"),

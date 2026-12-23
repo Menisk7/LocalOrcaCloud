@@ -30,6 +30,8 @@ const MAX_FAILURES: usize = 10;
 /// Failed sign-ins per client IP, across usernames, per window.
 const MAX_IP_FAILURES: usize = 30;
 const WINDOW_MS: i64 = 60_000;
+/// Passkey sign-ins and registrations started per client IP per window.
+const MAX_BEGINS: usize = 30;
 /// Sign-up attempts per client IP per signup window.
 const MAX_SIGNUPS: usize = 10;
 const SIGNUP_WINDOW_MS: i64 = 600_000;
@@ -59,13 +61,18 @@ impl Recent {
         self.hits.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Forgets the keys without recent events once there are many of them.
+    fn sweep(map: &mut HashMap<String, Vec<i64>>, cutoff: i64) {
+        if map.len() > SWEEP_THRESHOLD {
+            map.retain(|_, v| v.iter().any(|t| *t > cutoff));
+        }
+    }
+
     /// Number of events for `key` inside the window ending at `now_ms`.
     fn count(&self, key: &str, now_ms: i64) -> usize {
         let cutoff = now_ms - self.window_ms;
         let mut map = self.map();
-        if map.len() > SWEEP_THRESHOLD {
-            map.retain(|_, v| v.iter().any(|t| *t > cutoff));
-        }
+        Self::sweep(&mut map, cutoff);
         match map.get_mut(key) {
             Some(v) => {
                 v.retain(|t| *t > cutoff);
@@ -88,6 +95,7 @@ impl Recent {
     fn admit(&self, key: &str, now_ms: i64, max: usize) -> bool {
         let cutoff = now_ms - self.window_ms;
         let mut map = self.map();
+        Self::sweep(&mut map, cutoff);
         let v = map.entry(key.to_string()).or_default();
         v.retain(|t| *t > cutoff);
         if v.len() >= max {
@@ -112,12 +120,14 @@ impl Recent {
 }
 
 /// In-memory limits: failed sign-ins per (IP, username) and per IP within
-/// 60 s, and sign-up attempts per IP within 10 min. A sign-in is not recorded
-/// when it succeeds, nor when its password was right and only the two-step
-/// code is still missing; a wrong code is a failed sign-in.
+/// 60 s, started passkey steps per IP within 60 s, and sign-up attempts per IP
+/// within 10 min. A sign-in is not recorded when it succeeds, nor when its
+/// password was right and only the two-step code is still missing; a wrong
+/// code is a failed sign-in.
 pub struct Limiter {
     failures: Recent,
     signups: Recent,
+    begins: Recent,
 }
 
 impl Default for Limiter {
@@ -125,6 +135,7 @@ impl Default for Limiter {
         Limiter {
             failures: Recent::new(WINDOW_MS),
             signups: Recent::new(SIGNUP_WINDOW_MS),
+            begins: Recent::new(WINDOW_MS),
         }
     }
 }
@@ -218,6 +229,24 @@ impl Limiter {
     pub fn pane_forgive(&self, user_id: &str, now_ms: i64) {
         self.failures.forget(&format!("pane|{user_id}"), now_ms);
     }
+
+    /// Counts the start of a passkey sign-in or registration; false when the
+    /// IP is over its limit.
+    pub fn begin_admit(&self, ip: &str, now_ms: i64) -> bool {
+        self.begins.admit(ip, now_ms, MAX_BEGINS)
+    }
+
+    /// Counts a passkey sign-in as failed for its IP before it is checked;
+    /// false when the IP is already over the limit it shares with the
+    /// password sign-ins.
+    pub fn passkey_admit(&self, ip: &str, now_ms: i64) -> bool {
+        self.failures.admit(&ip_key(ip), now_ms, MAX_IP_FAILURES)
+    }
+
+    /// Undoes one `passkey_admit` made at `now_ms` (the sign-in succeeded).
+    pub fn passkey_forgive(&self, ip: &str, now_ms: i64) {
+        self.failures.forget(&ip_key(ip), now_ms);
+    }
 }
 
 pub fn router() -> Router<AppState> {
@@ -249,12 +278,18 @@ async fn registration_open(state: &AppState) -> Result<bool, Response> {
 
 async fn config(State(state): State<AppState>) -> Response {
     match registration_open(&state).await {
-        Ok(open) => Json(json!({
-            "registration_open": open && state.password_login,
-            "password_login": state.password_login,
-            "oidc": state.oidc.as_ref().map(|o| o.name()),
-        }))
-        .into_response(),
+        Ok(open) => {
+            let mut config = json!({
+                "registration_open": open && state.password_login,
+                "password_login": state.password_login,
+                "oidc": state.oidc.as_ref().map(|o| o.name()),
+            });
+            // Left out while passkeys are off.
+            if let Some(p) = &state.passkeys {
+                config["passkeys"] = json!(p.origin());
+            }
+            Json(config).into_response()
+        }
         Err(r) => r,
     }
 }
@@ -318,7 +353,7 @@ fn check_challenge(method: &str, challenge: &str) -> Result<(), Response> {
     }
 }
 
-fn too_many() -> Response {
+pub(crate) fn too_many() -> Response {
     debug::problem(
         || "too many sign-in or sign-up attempts from this address".into(),
         "Wait a minute (10 minutes for sign-ups) and try again.",
@@ -334,15 +369,19 @@ fn code_response(code: String) -> Response {
     Json(json!({"code": code})).into_response()
 }
 
-fn client_ip(req: &Request) -> String {
+pub(crate) fn client_ip(req: &Request) -> String {
     req.extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0.ip().to_string())
         .unwrap_or_default()
 }
 
-async fn read_json<T: serde::de::DeserializeOwned>(req: Request) -> Result<T, Response> {
-    let bytes = axum::body::to_bytes(req.into_body(), BODY_LIMIT)
+/// The JSON body of `req`, of at most `limit` bytes.
+pub(crate) async fn read_json<T: serde::de::DeserializeOwned>(
+    req: Request,
+    limit: usize,
+) -> Result<T, Response> {
+    let bytes = axum::body::to_bytes(req.into_body(), limit)
         .await
         .map_err(|_| error(StatusCode::PAYLOAD_TOO_LARGE, "too_large"))?;
     serde_json::from_slice(&bytes).map_err(|_| error(StatusCode::BAD_REQUEST, "bad_request"))
@@ -353,7 +392,7 @@ async fn signin(State(state): State<AppState>, req: Request) -> Response {
         return password_login_off();
     }
     let ip = client_ip(&req);
-    let body: SigninBody = match read_json(req).await {
+    let body: SigninBody = match read_json(req, BODY_LIMIT).await {
         Ok(b) => b,
         Err(r) => return r,
     };
@@ -452,7 +491,7 @@ async fn signup(State(state): State<AppState>, req: Request) -> Response {
         return password_login_off();
     }
     let ip = client_ip(&req);
-    let body: SignupBody = match read_json(req).await {
+    let body: SignupBody = match read_json(req, BODY_LIMIT).await {
         Ok(b) => b,
         Err(r) => return r,
     };

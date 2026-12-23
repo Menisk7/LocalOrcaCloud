@@ -226,13 +226,21 @@ fn passkey_url(m: &HashMap<String, String>) -> anyhow::Result<Url> {
              {EXAMPLE}"
         );
     }
-    let url = Url::parse(raw)
-        .with_context(|| format!("LOC_PUBLIC_URL is not a full address, {EXAMPLE}"))?;
-    let Some(Host::Domain(host)) = url.host() else {
-        bail!(
+    let not_full = || {
+        format!(
+            "LOC_PUBLIC_URL must be a full address starting with https:// for LOC_PASSKEYS=on, \
+             {EXAMPLE}"
+        )
+    };
+    let url = Url::parse(raw).with_context(not_full)?;
+    let host = match url.host() {
+        Some(Host::Domain(host)) => host,
+        Some(_) => bail!(
             "LOC_PUBLIC_URL must have a name for LOC_PASSKEYS=on, {EXAMPLE}: passkeys do not \
              work with an IP address"
-        );
+        ),
+        // `orca.example.org:8443` reads as the scheme "orca.example.org".
+        None => bail!(not_full()),
     };
     if url.scheme() != "https" && !(url.scheme() == "http" && host == "localhost") {
         bail!("LOC_PUBLIC_URL must start with https:// for LOC_PASSKEYS=on, {EXAMPLE}");
@@ -400,6 +408,8 @@ mod tests {
             "",
             "  ",
             "orca.example.org",
+            "orca.example.org:8443",
+            "localhost:8443",
             "not a url",
             "https://192.0.2.7",
             "https://192.0.2.7:8443",
@@ -417,6 +427,20 @@ mod tests {
             let e = get(url).expect_err(url).to_string();
             assert!(e.contains("LOC_PUBLIC_URL"), "{url:?}: {e}");
             assert!(!e.contains("quack"), "{e}");
+        }
+        for (url, says) in [
+            ("orca.example.org", "a full address starting with https://"),
+            (
+                "orca.example.org:8443",
+                "a full address starting with https://",
+            ),
+            ("localhost:8443", "a full address starting with https://"),
+            ("https://192.0.2.7:8443", "an IP address"),
+            ("https://[2001:db8::7]", "an IP address"),
+        ] {
+            let e = get(url).unwrap_err().to_string();
+            assert!(e.contains(says), "{url:?}: {e}");
+            assert_eq!(e.contains("IP address"), says == "an IP address", "{e}");
         }
         assert!(Config::from_map(&m(&[("LOC_PASSKEYS", "on")])).is_err());
     }

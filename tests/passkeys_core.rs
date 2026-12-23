@@ -153,7 +153,9 @@ async fn ceremony_works_once() {
     let mut key = SoftKey::new();
     let made = key.create(ORIGIN, &options).await;
     // An answer to something else uses the ceremony up.
-    let (_, _, other) = pk.begin_add(&db, NOW_MS, &ticket).unwrap();
+    let teal = account(&db, "teal");
+    let teals = pk.issue_ticket(&db, NOW_MS, &login(&db, &teal)).unwrap();
+    let (_, _, other) = pk.begin_add(&db, NOW_MS, &teals).unwrap();
     let wrong = replay(&made, &other);
     assert_eq!(
         pk.finish_add(&db, NOW_MS, &ticket, &ceremony, "Key", &wrong),
@@ -165,7 +167,6 @@ async fn ceremony_works_once() {
     );
     // The ticket is still good for another try, until one succeeds.
     let (ceremony, _, options) = pk.begin_add(&db, NOW_MS, &ticket).unwrap();
-    let (open, _, open_options) = pk.begin_add(&db, NOW_MS, &ticket).unwrap();
     let made = key.create(ORIGIN, &options).await;
     pk.finish_add(&db, NOW_MS, &ticket, &ceremony, "Key", &made)
         .unwrap();
@@ -173,9 +174,8 @@ async fn ceremony_works_once() {
         pk.begin_add(&db, NOW_MS, &ticket),
         Err(PasskeyError::Expired)
     ));
-    let second = SoftKey::new().create(ORIGIN, &open_options).await;
     assert_eq!(
-        pk.finish_add(&db, NOW_MS, &ticket, &open, "Key", &second),
+        pk.finish_add(&db, NOW_MS, &ticket, &ceremony, "Key", &made),
         Err(PasskeyError::Expired)
     );
     assert_eq!(count(&db, &uid), 1);
@@ -188,6 +188,48 @@ async fn ceremony_works_once() {
         Err(PasskeyError::Expired)
     ));
     assert_eq!(codes(&db), 1);
+}
+
+/// So two registrations started from one ticket cannot both succeed.
+#[tokio::test]
+async fn starting_again_drops_the_registration_before() {
+    let (pk, db) = server();
+    let uid = account(&db, "duck");
+    let ticket = pk.issue_ticket(&db, NOW_MS, &login(&db, &uid)).unwrap();
+    let (first, _, first_options) = pk.begin_add(&db, NOW_MS, &ticket).unwrap();
+    let (second, _, second_options) = pk.begin_add(&db, NOW_MS, &ticket).unwrap();
+    let made = SoftKey::new().create(ORIGIN, &first_options).await;
+    assert_eq!(
+        pk.finish_add(&db, NOW_MS, &ticket, &first, "Key", &made),
+        Err(PasskeyError::Expired)
+    );
+    let made = SoftKey::new().create(ORIGIN, &second_options).await;
+    pk.finish_add(&db, NOW_MS, &ticket, &second, "Key", &made)
+        .unwrap();
+    assert_eq!(count(&db, &uid), 1);
+}
+
+#[tokio::test]
+async fn only_the_newest_link_of_an_account_works() {
+    let (pk, db) = server();
+    let duck = account(&db, "duck");
+    let teal = account(&db, "teal");
+    let teals = pk.issue_ticket(&db, NOW_MS, &login(&db, &teal)).unwrap();
+    let old = pk.issue_ticket(&db, NOW_MS, &login(&db, &duck)).unwrap();
+    let (ceremony, _, options) = pk.begin_add(&db, NOW_MS, &old).unwrap();
+    let new = pk.issue_ticket(&db, NOW_MS, &login(&db, &duck)).unwrap();
+    let made = SoftKey::new().create(ORIGIN, &options).await;
+    assert_eq!(
+        pk.finish_add(&db, NOW_MS, &old, &ceremony, "Key", &made),
+        Err(PasskeyError::Expired)
+    );
+    assert!(matches!(
+        pk.begin_add(&db, NOW_MS, &old),
+        Err(PasskeyError::Expired)
+    ));
+    pk.begin_add(&db, NOW_MS, &new).unwrap();
+    // Another account's link is left alone.
+    pk.begin_add(&db, NOW_MS, &teals).unwrap();
 }
 
 #[tokio::test]
@@ -406,31 +448,25 @@ async fn same_passkey_twice_is_refused() {
     let (pk, db) = server();
     let duck = account(&db, "duck");
     let teal = account(&db, "teal");
-    let first = pk.issue_ticket(&db, NOW_MS, &login(&db, &duck)).unwrap();
-    let second = pk.issue_ticket(&db, NOW_MS, &login(&db, &duck)).unwrap();
+    let ducks = pk.issue_ticket(&db, NOW_MS, &login(&db, &duck)).unwrap();
     let teals = pk.issue_ticket(&db, NOW_MS, &login(&db, &teal)).unwrap();
-    let (ceremony, _, options) = pk.begin_add(&db, NOW_MS, &first).unwrap();
-    let (ceremony2, _, options2) = pk.begin_add(&db, NOW_MS, &second).unwrap();
-    let (ceremony3, _, options3) = pk.begin_add(&db, NOW_MS, &teals).unwrap();
+    let (ceremony, _, options) = pk.begin_add(&db, NOW_MS, &ducks).unwrap();
     let made = SoftKey::new().create(ORIGIN, &options).await;
-    pk.finish_add(&db, NOW_MS, &first, &ceremony, "Key", &made)
+    pk.finish_add(&db, NOW_MS, &ducks, &ceremony, "Key", &made)
         .unwrap();
-    // Two registrations side by side, and one for another account.
-    for (ticket, ceremony, options) in [
-        (&second, ceremony2, options2),
-        (&teals, ceremony3, options3),
-    ] {
-        let again = replay(&made, &options);
-        assert_eq!(
-            pk.finish_add(&db, NOW_MS, ticket, &ceremony, "Key", &again),
-            Err(PasskeyError::AlreadyAdded)
-        );
-    }
-    // Started afterwards, the library already knows it as excluded.
-    let (ceremony, _, options) = pk.begin_add(&db, NOW_MS, &second).unwrap();
+    // For another account.
+    let (ceremony, _, options) = pk.begin_add(&db, NOW_MS, &teals).unwrap();
+    let again = replay(&made, &options);
+    assert_eq!(
+        pk.finish_add(&db, NOW_MS, &teals, &ceremony, "Key", &again),
+        Err(PasskeyError::AlreadyAdded)
+    );
+    // For the same account, the library already knows it as excluded.
+    let ducks = pk.issue_ticket(&db, NOW_MS, &login(&db, &duck)).unwrap();
+    let (ceremony, _, options) = pk.begin_add(&db, NOW_MS, &ducks).unwrap();
     let again = replay(&made, &options);
     assert!(matches!(
-        pk.finish_add(&db, NOW_MS, &second, &ceremony, "Key", &again),
+        pk.finish_add(&db, NOW_MS, &ducks, &ceremony, "Key", &again),
         Err(PasskeyError::Rejected(_))
     ));
     assert_eq!((count(&db, &duck), count(&db, &teal)), (1, 0));
@@ -440,7 +476,7 @@ async fn same_passkey_twice_is_refused() {
 async fn limit_per_account() {
     let (pk, db) = server();
     let uid = account(&db, "duck");
-    for n in 1..MAX_PER_ACCOUNT {
+    let store = |n: usize| {
         lock(&db)
             .execute(
                 "INSERT INTO passkeys(id, user_id, cred_id, name, credential, created_at)
@@ -448,12 +484,15 @@ async fn limit_per_account() {
                 (format!("k{n}"), &uid, vec![n as u8]),
             )
             .unwrap();
+    };
+    for n in 1..MAX_PER_ACCOUNT {
+        store(n);
     }
     let ticket = pk.issue_ticket(&db, NOW_MS, &login(&db, &uid)).unwrap();
     let (ceremony, _, options) = pk.begin_add(&db, NOW_MS, &ticket).unwrap();
     let made = SoftKey::new().create(ORIGIN, &options).await;
     // Another one takes the last place meanwhile.
-    add(&pk, &db, &uid).await;
+    store(MAX_PER_ACCOUNT);
     assert_eq!(
         pk.finish_add(&db, NOW_MS, &ticket, &ceremony, "Key", &made),
         Err(PasskeyError::LimitReached)
@@ -663,27 +702,4 @@ fn open_sign_ins_do_not_block_adding() {
     pk.begin_add(&db, NOW_MS, &ticket).unwrap();
     // Expired ones make room.
     pk.begin_sign_in(NOW_MS + CEREMONY_TTL_MS, orca()).unwrap();
-}
-
-#[test]
-fn open_links_do_not_block_sign_ins() {
-    let (pk, db) = server();
-    let checked = login(&db, &account(&db, "duck"));
-    let ticket = pk.issue_ticket(&db, NOW_MS, &checked).unwrap();
-    // Links and registrations share their places.
-    pk.begin_add(&db, NOW_MS, &ticket).unwrap();
-    for _ in 2..MAX_PENDING {
-        pk.issue_ticket(&db, NOW_MS, &checked).unwrap();
-    }
-    assert_eq!(
-        pk.issue_ticket(&db, NOW_MS, &checked),
-        Err(PasskeyError::Busy)
-    );
-    assert!(matches!(
-        pk.begin_add(&db, NOW_MS, &ticket),
-        Err(PasskeyError::Busy)
-    ));
-    pk.begin_sign_in(NOW_MS, orca()).unwrap();
-    pk.issue_ticket(&db, NOW_MS + CEREMONY_TTL_MS, &checked)
-        .unwrap();
 }

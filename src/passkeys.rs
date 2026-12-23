@@ -155,10 +155,31 @@ impl Passkeys {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Keeps `step` until it is used or expires, and returns its token.
+    /// Keeps `step` until it is used or expires, and returns its token. A
+    /// ticket replaces the account's earlier one, and a registration the
+    /// earlier one of its ticket, so one account never takes more than two of
+    /// the places it shares with the others.
     fn keep(&self, now_ms: i64, step: Step) -> Result<String, PasskeyError> {
         let mut pending = self.pending();
         pending.retain(|_, p| p.expires_at > now_ms);
+        match &step {
+            Step::Ticket(new) => {
+                let old = pending.iter().find_map(|(key, p)| match &p.step {
+                    Step::Ticket(t) if t.user_id == new.user_id => Some(key.clone()),
+                    _ => None,
+                });
+                if let Some(old) = old {
+                    pending.remove(&old);
+                    drop_registrations(&mut pending, &old);
+                }
+            }
+            Step::Add { ticket, .. } => {
+                // It may have been replaced since `begin_add` looked it up.
+                live_ticket(&pending, now_ms, ticket)?;
+                drop_registrations(&mut pending, ticket);
+            }
+            Step::SignIn { .. } => {}
+        }
         let sign_in = step.is_sign_in();
         let open = pending
             .values()
@@ -185,7 +206,8 @@ impl Passkeys {
     /// A token for the link that adds a passkey to the account of `login`,
     /// whose password was checked a moment ago. The ticket keeps the hash that
     /// check was made against: a password replaced since then voids it, and
-    /// here already gives `Expired` instead of a dead link.
+    /// here already gives `Expired` instead of a dead link. The account's
+    /// earlier link stops working.
     pub fn issue_ticket(
         &self,
         db: &Db,
@@ -213,7 +235,8 @@ impl Passkeys {
 
     /// Starts adding a passkey: the ceremony's token, the account's username,
     /// and the options for the browser. The ticket stays usable, so a
-    /// cancelled prompt can be tried again.
+    /// cancelled prompt can be tried again; only the registration started last
+    /// can be finished.
     pub fn begin_add(
         &self,
         db: &Db,
@@ -266,8 +289,8 @@ impl Passkeys {
         Ok((ceremony, username, options))
     }
 
-    /// Checks the browser's answer and stores the passkey. The ticket is used
-    /// up when this succeeds.
+    /// Checks the browser's answer, stores the passkey and returns the
+    /// account's username. The ticket is used up when this succeeds.
     pub fn finish_add(
         &self,
         db: &Db,
@@ -276,7 +299,7 @@ impl Passkeys {
         ceremony: &str,
         name: &str,
         cred: &RegisterPublicKeyCredential,
-    ) -> Result<(), PasskeyError> {
+    ) -> Result<String, PasskeyError> {
         let key = tokens::sha256_hex(ticket);
         let state = match self.take(now_ms, ceremony)? {
             Step::Add { ticket, state } if ticket == key => state,
@@ -290,9 +313,9 @@ impl Passkeys {
         // one ticket cannot both use it.
         let mut pending = self.pending();
         let owner = live_ticket(&pending, now_ms, &key)?;
-        store_new(db, now_ms, &owner, &clean_name(name), &passkey)?;
+        let username = store_new(db, now_ms, &owner, &clean_name(name), &passkey)?;
         pending.remove(&key);
-        Ok(())
+        Ok(username)
     }
 
     /// Starts a sign-in: the ceremony's token and the options for the browser.
@@ -355,6 +378,11 @@ impl Passkeys {
     }
 }
 
+/// Forgets what was started with the ticket `key`.
+fn drop_registrations(pending: &mut HashMap<String, Pending>, key: &str) {
+    pending.retain(|_, p| !matches!(&p.step, Step::Add { ticket, .. } if ticket == key));
+}
+
 fn live_ticket(
     pending: &HashMap<String, Pending>,
     now_ms: i64,
@@ -369,17 +397,17 @@ fn live_ticket(
     }
 }
 
-/// The last step of `finish_add`. The passkey is stored only while the
-/// account's password hash is still the one the ticket was made with, in the
-/// same statement: a reset removes the account's passkeys, and one that was
-/// being added at that moment must not come after it.
+/// The last step of `finish_add`; returns the username. The passkey is stored
+/// only while the account's password hash is still the one the ticket was made
+/// with, in the same statement: a reset removes the account's passkeys, and
+/// one that was being added at that moment must not come after it.
 fn store_new(
     db: &Db,
     now_ms: i64,
     owner: &Ticket,
     name: &str,
     passkey: &Passkey,
-) -> Result<(), PasskeyError> {
+) -> Result<String, PasskeyError> {
     let credential = serde_json::to_string(passkey).map_err(internal)?;
     let mut conn = lock(db);
     let tx = conn
@@ -420,7 +448,15 @@ fn store_new(
     if stored == 0 {
         return Err(PasskeyError::Expired);
     }
-    tx.commit().map_err(internal)
+    let username = tx
+        .query_row(
+            "SELECT username FROM users WHERE id = ?1",
+            [&owner.user_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    tx.commit().map_err(internal)?;
+    Ok(username)
 }
 
 /// The last step of `finish_sign_in`: writes the passkey back and issues the
@@ -569,6 +605,76 @@ mod tests {
         );
         assert_eq!(codes(&db), 1);
         assert_eq!(list(&db, &uid).unwrap()[0].last_used_at, Some(5));
+    }
+
+    fn server() -> Passkeys {
+        Passkeys::new(&Url::parse("https://orca.example.org").unwrap()).unwrap()
+    }
+
+    /// The step a link for the account `user_id` is waiting in.
+    fn ticket(user_id: &str) -> Step {
+        Step::Ticket(Ticket {
+            user_id: user_id.to_string(),
+            password_hash: "hash".into(),
+        })
+    }
+
+    #[test]
+    fn open_links_do_not_block_sign_ins() {
+        let (pk, db) = (server(), open_in_memory());
+        accounts::create_user(&db, 1, "duck", "Duck", "correct horse").unwrap();
+        let login = accounts::verify_login(&db, "duck", "correct horse").unwrap();
+        // Links and registrations share their places.
+        let link = pk.issue_ticket(&db, 1, &login).unwrap();
+        pk.begin_add(&db, 1, &link).unwrap();
+        for n in 2..MAX_PENDING {
+            pk.keep(1, ticket(&n.to_string())).unwrap();
+        }
+        assert_eq!(pk.keep(1, ticket("teal")), Err(PasskeyError::Busy));
+        // Starting again takes the place of the one before.
+        pk.begin_add(&db, 1, &link).unwrap();
+        let orca = OrcaSignIn {
+            challenge: "c".into(),
+            state: "s".into(),
+            loopback: Url::parse("http://127.0.0.1:1/").unwrap(),
+        };
+        pk.begin_sign_in(1, orca).unwrap();
+        // Expired ones make room.
+        pk.keep(1 + CEREMONY_TTL_MS, ticket("teal")).unwrap();
+    }
+
+    #[test]
+    fn one_account_holds_two_places_at_most() {
+        let (pk, db) = (server(), open_in_memory());
+        accounts::create_user(&db, 1, "duck", "Duck", "correct horse").unwrap();
+        let login = accounts::verify_login(&db, "duck", "correct horse").unwrap();
+        for _ in 0..3 {
+            let link = pk.issue_ticket(&db, 1, &login).unwrap();
+            assert_eq!(pk.pending().len(), 1);
+            for _ in 0..3 {
+                pk.begin_add(&db, 1, &link).unwrap();
+                assert_eq!(pk.pending().len(), 2);
+            }
+        }
+    }
+
+    /// A newer link was made while a registration with the old one was being
+    /// started.
+    #[test]
+    fn no_registration_is_kept_for_a_dropped_link() {
+        let pk = server();
+        let old = pk.keep(1, ticket("duck")).unwrap();
+        pk.keep(1, ticket("duck")).unwrap();
+        let (_, state) = pk
+            .webauthn
+            .start_passkey_registration(Uuid::new_v4(), "duck", "Duck", None)
+            .unwrap();
+        let add = Step::Add {
+            ticket: tokens::sha256_hex(&old),
+            state: Box::new(state),
+        };
+        assert_eq!(pk.keep(1, add), Err(PasskeyError::Expired));
+        assert_eq!(pk.pending().len(), 1);
     }
 
     #[test]

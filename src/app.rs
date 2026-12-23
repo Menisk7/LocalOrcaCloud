@@ -43,6 +43,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(routes::sync::router())
         .merge(routes::login::router())
         .merge(routes::oidc::router())
+        .merge(routes::passkeys::router())
         .merge(routes::web::router())
         .merge(routes::admin::router())
         .merge(routes::plugins::router())

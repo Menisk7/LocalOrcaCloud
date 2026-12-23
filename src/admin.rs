@@ -253,9 +253,9 @@ pub fn set_role(
 }
 
 /// Gives the target a new random password and signs it out everywhere. The
-/// password is returned and stored nowhere else; two-step verification stays
-/// as it is. Hashing the new password takes a while, so the time the unlock
-/// is checked at is read from `now` after it.
+/// password is returned and stored nowhere else. Its passkeys are removed;
+/// two-step verification stays as it is. Hashing the new password takes a
+/// while, so the time the unlock is checked at is read from `now` after it.
 pub fn reset_password(
     db: &Db,
     actor_id: &str,

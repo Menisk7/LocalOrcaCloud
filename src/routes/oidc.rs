@@ -42,7 +42,7 @@ struct CallbackQuery {
 }
 
 /// OrcaSlicer's `http://localhost:<port>/callback` listener, and nothing else.
-fn loopback(uri: &str) -> Option<Url> {
+pub(crate) fn loopback(uri: &str) -> Option<Url> {
     let u = Url::parse(uri).ok()?;
     let local = matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
     (u.scheme() == "http"
