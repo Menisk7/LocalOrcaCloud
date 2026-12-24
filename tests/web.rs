@@ -315,7 +315,7 @@ async fn pane_page_has_passkeys_card() {
     assert!(body.contains("rel=\"noopener\""));
 }
 
-/// The way a passkey unlocks the Management page shows only for who has one.
+/// The way a passkey unlocks the Management page shows only for who has one that can.
 #[tokio::test]
 async fn pane_page_unlocks_with_a_passkey() {
     let (app, _, _) = test_app();
@@ -327,7 +327,7 @@ async fn pane_page_unlocks_with_a_passkey() {
         .to_bytes();
     let body = String::from_utf8(body.to_vec()).unwrap();
     for text in [
-        "me.passkeys_enabled && me.has_passkey",
+        "me.passkeys_enabled && me.passkey_unlock",
         "/web/api/admin/unlock-link",
         "Use a passkey",
         "or with your password and code",

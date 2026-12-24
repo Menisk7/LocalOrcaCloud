@@ -474,7 +474,8 @@ async fn link(
             debug::step(|| "made a link to add a passkey".into());
             no_store(json!({"url": format!("{origin}/passkey/add#t={ticket}")}))
         }
-        // The password was replaced since it was checked above.
+        // The password was replaced, or two-step verification was turned on
+        // or off, since it was checked above.
         Ok(Err(PasskeyError::Expired)) => wrong_password(),
         Ok(Err(e)) => refused(ADDING, e),
         Err(r) => r,
@@ -511,7 +512,8 @@ struct UnlockLinkBody {
 }
 
 /// `POST /web/api/admin/unlock-link {minutes}` → the link that unlocks this
-/// pane session for that long, once a passkey of the account confirms it.
+/// pane session for that long, once a passkey of the account that may unlock
+/// (`passkeys::can_unlock`) confirms it.
 async fn unlock_link(
     On(pk): On,
     State(st): State<AppState>,
@@ -536,7 +538,7 @@ async fn unlock_link(
         if !twostep::is_enabled(&db, &s.user.id)? {
             return Ok(Err("totp_not_set_up"));
         }
-        if !passkeys::has_any(&db, &s.user.id)? {
+        if !passkeys::can_unlock(&db, &s.user.id)? {
             return Ok(Err("no_passkey"));
         }
         let request = UnlockRequest {

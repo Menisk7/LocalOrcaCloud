@@ -9,7 +9,7 @@ use crate::admin::{self, AdminError};
 use crate::db::{Db, lock};
 use crate::tokens;
 use anyhow::Context;
-use rusqlite::{OptionalExtension, TransactionBehavior, ffi, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, ffi, params};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -37,7 +37,8 @@ const MAX_NAME: usize = 40;
 #[derive(Debug, PartialEq)]
 pub enum PasskeyError {
     /// The link or the ceremony is unknown, used, too old, or no longer valid
-    /// because the account's password was replaced.
+    /// because the account's password was replaced or its two-step
+    /// verification was turned on or off.
     Expired,
     /// `MAX_PENDING` is reached for this kind of step.
     Busy,
@@ -98,7 +99,17 @@ struct Ticket {
     /// is only good while it is still the account's: a reset or a password
     /// change voids it.
     password_hash: String,
+    /// When two-step verification had been turned on at that check, if it
+    /// was on. The link is only good while this has not changed either:
+    /// turned on since, the link was made without the code, and its passkey
+    /// must not count as one that was added with it (see `unlocking`).
+    two_step_since: Option<i64>,
 }
+
+/// The account of a link to add a passkey (its id, password hash and
+/// `two_step_since`), while the link is still good.
+const TICKET_HOLDS: &str = "id = ?1 AND password_hash = ?2
+     AND (SELECT enabled_at FROM user_totp WHERE user_id = users.id AND confirmed = 1) IS ?3";
 
 /// What a link to unlock was made for. All of it is settled when the link is
 /// made; the browser that opens the link has no say in it.
@@ -140,7 +151,7 @@ enum Step {
         /// The key of the ticket it was started with.
         ticket: String,
         state: Box<PasskeyAuthentication>,
-        /// The account's passkeys, the ones `state` accepts.
+        /// The account's passkeys that may unlock, the ones `state` accepts.
         stored: Vec<Stored>,
     },
     SignIn {
@@ -270,32 +281,31 @@ impl Passkeys {
 
     /// A token for the link that adds a passkey to the account of `login`,
     /// whose password was checked a moment ago. The ticket keeps the hash that
-    /// check was made against: a password replaced since then voids it, and
-    /// here already gives `Expired` instead of a dead link. The account's
-    /// earlier link stops working.
+    /// check was made against and the state of two-step verification then: a
+    /// change of either voids it, and here already gives `Expired` instead of
+    /// a dead link. The account's earlier link stops working.
     pub fn issue_ticket(
         &self,
         db: &Db,
         now_ms: i64,
         login: &VerifiedLogin,
     ) -> Result<String, PasskeyError> {
+        let owner = Ticket {
+            user_id: login.user.id.clone(),
+            password_hash: login.password_hash().to_string(),
+            two_step_since: login.two_step_since(),
+        };
         let current: bool = lock(db)
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND password_hash = ?2)",
-                [login.user.id.as_str(), login.password_hash()],
+                &format!("SELECT EXISTS(SELECT 1 FROM users WHERE {TICKET_HOLDS})"),
+                params![owner.user_id, owner.password_hash, owner.two_step_since],
                 |r| r.get(0),
             )
             .map_err(internal)?;
         if !current {
             return Err(PasskeyError::Expired);
         }
-        self.keep(
-            now_ms,
-            Step::Ticket(Ticket {
-                user_id: login.user.id.clone(),
-                password_hash: login.password_hash().to_string(),
-            }),
-        )
+        self.keep(now_ms, Step::Ticket(owner))
     }
 
     /// Starts adding a passkey: the ceremony's token, the account's username,
@@ -314,8 +324,8 @@ impl Passkeys {
             let conn = lock(db);
             let (username, display_name): (String, String) = conn
                 .query_row(
-                    "SELECT username, display_name FROM users WHERE id = ?1 AND password_hash = ?2",
-                    [&owner.user_id, &owner.password_hash],
+                    &format!("SELECT username, display_name FROM users WHERE {TICKET_HOLDS}"),
+                    params![owner.user_id, owner.password_hash, owner.two_step_since],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
@@ -467,9 +477,10 @@ impl Passkeys {
         accounts::find_by_id(db, &request.user_id).ok()
     }
 
-    /// Starts an unlock. Only the account's own passkeys are asked for. The
-    /// ticket stays usable, so a cancelled prompt can be tried again; only the
-    /// unlock started last can be finished.
+    /// Starts an unlock. Only the account's own passkeys that may unlock are
+    /// asked for (see `unlocking`). The ticket stays usable, so a cancelled
+    /// prompt can be tried again; only the unlock started last can be
+    /// finished.
     pub fn begin_unlock(
         &self,
         db: &Db,
@@ -481,7 +492,8 @@ impl Passkeys {
         let (username, stored) = {
             let conn = lock(db);
             // `finish_unlock` decides; this tells before the browser asks.
-            admin::check_unlock(&conn, now_ms, &request.token_hash, request.epoch)
+            let owner = Some(request.user_id.as_str());
+            admin::check_unlock(&conn, now_ms, owner, &request.token_hash, request.epoch)
                 .map_err(not_open)?;
             let username: String = conn
                 .query_row(
@@ -490,13 +502,7 @@ impl Passkeys {
                     |r| r.get(0),
                 )
                 .map_err(internal)?;
-            let rows = conn
-                .prepare("SELECT id, credential FROM passkeys WHERE user_id = ?1")
-                .and_then(|mut st| {
-                    st.query_map([&request.user_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-                        .collect::<rusqlite::Result<Vec<(String, String)>>>()
-                })
-                .map_err(internal)?;
+            let rows = unlocking(&conn, &request.user_id).map_err(internal)?;
             (username, rows)
         };
         let stored = stored
@@ -637,9 +643,9 @@ fn has_credential(db: &Db, user_id: &str, cred_id: &[u8]) -> Result<bool, Passke
 }
 
 /// The last step of `finish_add`; returns the username. The passkey is stored
-/// only while the account's password hash is still the one the ticket was made
-/// with, in the same statement: a reset removes the account's passkeys, and
-/// one that was being added at that moment must not come after it.
+/// only while the ticket holds (`TICKET_HOLDS`), in the same statement: a
+/// reset removes the account's passkeys, and one that was being added at that
+/// moment must not come after it.
 fn store_new(
     db: &Db,
     now_ms: i64,
@@ -664,16 +670,19 @@ fn store_new(
     }
     let stored = tx
         .execute(
-            "INSERT INTO passkeys(id, user_id, cred_id, name, credential, created_at)
-             SELECT ?1, id, ?3, ?4, ?5, ?6 FROM users WHERE id = ?2 AND password_hash = ?7",
+            &format!(
+                "INSERT INTO passkeys(id, user_id, cred_id, name, credential, created_at)
+                 SELECT ?4, id, ?5, ?6, ?7, ?8 FROM users WHERE {TICKET_HOLDS}"
+            ),
             params![
-                Uuid::new_v4().to_string(),
                 owner.user_id,
+                owner.password_hash,
+                owner.two_step_since,
+                Uuid::new_v4().to_string(),
                 passkey.cred_id(),
                 name,
                 credential,
-                now_ms,
-                owner.password_hash
+                now_ms
             ],
         )
         .map_err(|e| match e {
@@ -740,9 +749,9 @@ fn store_use(
 }
 
 /// The last step of `finish_unlock`: unlocks the pane session and writes the
-/// used passkey back, both or neither. The passkey must still be the
-/// account's and as it was when the unlock was started. It is not when it was
-/// removed meanwhile, or when another use moved its counter on.
+/// used passkey back, both or neither. The passkey must still be one of the
+/// account's that may unlock, and as it was when the unlock was started. It is
+/// not when it was removed meanwhile, or when another use moved its counter on.
 fn store_unlock(
     db: &Db,
     now_ms: i64,
@@ -762,17 +771,19 @@ fn store_unlock(
     } = request;
     // First, so that a reset, which also removes the passkeys, is told as
     // what it is.
-    admin::unlock_in(&tx, now_ms, token_hash, *epoch, *minutes).map_err(not_open)?;
-    let changed = tx
-        .execute(
-            "UPDATE passkeys SET credential = ?4, last_used_at = ?5
-             WHERE id = ?1 AND credential = ?2 AND user_id = ?3",
-            params![used.id, used.credential, user_id, updated, now_ms],
-        )
-        .map_err(internal)?;
-    if changed == 0 {
+    admin::unlock_in(&tx, now_ms, Some(user_id), token_hash, *epoch, *minutes).map_err(not_open)?;
+    let still_good = unlocking(&tx, user_id)
+        .map_err(internal)?
+        .iter()
+        .any(|(id, credential)| *id == used.id && *credential == used.credential);
+    if !still_good {
         return Err(PasskeyError::Unknown);
     }
+    tx.execute(
+        "UPDATE passkeys SET credential = ?2, last_used_at = ?3 WHERE id = ?1",
+        params![used.id, updated, now_ms],
+    )
+    .map_err(internal)?;
     tx.commit().map_err(internal)
 }
 
@@ -805,13 +816,23 @@ pub fn list(db: &Db, user_id: &str) -> rusqlite::Result<Vec<PasskeyRow>> {
     rows.collect()
 }
 
-/// Whether the account has a passkey.
-pub fn has_any(db: &Db, user_id: &str) -> rusqlite::Result<bool> {
-    lock(db).query_row(
-        "SELECT EXISTS(SELECT 1 FROM passkeys WHERE user_id = ?1)",
-        [user_id],
-        |r| r.get(0),
-    )
+/// The account's passkeys that may unlock the account actions, as id and
+/// stored credential: the one place that decides it. Before two-step
+/// verification was turned on, the password alone was enough to add a
+/// passkey, so only those added since then count.
+fn unlocking(conn: &Connection, user_id: &str) -> rusqlite::Result<Vec<(String, String)>> {
+    conn.prepare(
+        "SELECT p.id, p.credential FROM passkeys p
+         JOIN user_totp t ON t.user_id = p.user_id AND t.confirmed = 1
+         WHERE p.user_id = ?1 AND p.created_at >= t.enabled_at",
+    )?
+    .query_map([user_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+    .collect()
+}
+
+/// Whether the account has a passkey that may unlock the account actions.
+pub fn can_unlock(db: &Db, user_id: &str) -> rusqlite::Result<bool> {
+    Ok(!unlocking(&lock(db), user_id)?.is_empty())
 }
 
 /// The library has no way to ask a `Passkey` for this, but stores it.
@@ -901,6 +922,7 @@ mod tests {
         Step::Ticket(Ticket {
             user_id: user_id.to_string(),
             password_hash: "hash".into(),
+            two_step_since: None,
         })
     }
 

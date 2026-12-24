@@ -724,12 +724,12 @@
     }
     const same = JSON.stringify(list) === JSON.stringify(passkeys) && !passkeysFailed;
     passkeys = list; passkeysFailed = false;
-    me.has_passkey = list.length > 0;
     if (!same || force) paintPasskeys();
   }
-  // On the management page it finds out that the first passkey was added in the browser meanwhile.
+  // What the browser page did meanwhile shows when the window is used again.
   window.addEventListener("focus", () => {
-    if (me && me.passkeys_enabled && (onSettingsPage() || (onAdminPage() && !me.has_passkey))) loadPasskeys();
+    if (!me || !me.passkeys_enabled) return;
+    if (onSettingsPage()) loadPasskeys(); else if (onAdminPage()) checkUnlocked();
   });
 
   // The dialog was out of date: two-step turned on elsewhere, or the passkey was removed elsewhere.
@@ -846,7 +846,7 @@
     totp_locked: "Too many wrong codes. Try again in 15 minutes.",
     too_many_attempts: "Too many attempts. Wait a minute and try again.",
     totp_not_set_up: "Set up two-step verification in Settings first.",
-    no_passkey: "You have no passkey any more. Use your password and code.",
+    no_passkey: "You have no passkey that can unlock. Use your password and code.",
     not_found: "Passkeys are turned off on this server. Use your password and code.",
   };
   // Answers that end the action instead of explaining it: the dialog closes with {ended: code}.
@@ -874,8 +874,12 @@
   // Reads the overview into `adm`. False when the page was left (signed out, or no longer an admin).
   // Only the newest load counts: a reply that is not the newest is dropped (false, like a page that was left;
   // the newest load paints for itself).
-  let admSeq = 0;
+  let admSeq = 0, admLoads = 0;
   async function loadAdmin() {
+    admLoads++;
+    try { return await readOverview(); } finally { admLoads--; }
+  }
+  async function readOverview() {
     const mine = ++admSeq;
     const r = await api("/web/api/admin/overview").catch(() => null);
     if (mine !== admSeq) return false;
@@ -908,6 +912,44 @@
     if (!onAdminPage()) return;
     if ((await loadAdmin()) && onAdminPage()) paintAdmin(focusId);
   }
+  // The answer of /web/api/me as {status, me}; status 0 without one, also when it takes too long or `ctl` is aborted.
+  const ME_TIMEOUT_MS = 10000;
+  async function askMe(ctl = new AbortController()) {
+    const timer = setTimeout(() => ctl.abort(), ME_TIMEOUT_MS);
+    try {
+      const r = await api("/web/api/me", {signal: ctl.signal});
+      return {status: r.status, me: r.ok ? await r.json() : null};
+    } catch { return {status: 0, me: null}; }
+    finally { clearTimeout(timer); }
+  }
+  // On window focus: a link to unlock still works after Cancel, so the page may show "locked" when it is not.
+  // Loads and redraws only when the banner is out of date, and never under an open dialog or menu.
+  let admChecking = false;
+  async function checkUnlocked() {
+    const quiet = () => onAdminPage() && document.getElementById("admin-banner")
+      && !openDialog && !admBusy && !admLoads && !document.querySelector(".rowmenu.open");
+    if (admChecking || !quiet()) return;
+    admChecking = true;
+    try {
+      const {status, me: now} = await askMe();
+      if (status === 401) return toHandoff();
+      if (!now) return;
+      me = now;
+      if (!quiet()) return;
+      if (now.role !== "admin") return await noLongerAdmin();
+      if ((now.elevated_until > 0) === !!document.getElementById("adm-lock")) return;
+      const before = adm;
+      if (!(await loadAdmin())) return;
+      if (!adm) { adm = before; return; }  // keep what is shown
+      if (!quiet()) return;
+      const box = document.getElementById("adm"), at = document.activeElement;
+      const had = box.contains(at) ? at.id : null;
+      paintAdmin();
+      if (had === null) return;
+      const same = document.getElementById(had);
+      (same && !same.disabled ? same : box.querySelector("#adm-lock, #adm-unlock")).focus();
+    } finally { admChecking = false; }
+  }
   // A finished dialog: close-by-cancel does nothing, an ending answer is handled, success reloads and tells.
   async function finishAdmin(done, focusId, message) {
     if (!done) return;
@@ -938,30 +980,32 @@
     form.querySelector("#unlock-open, #unlock-copy").focus();
     if (other) { try { window.open(url, "_blank", "noopener"); } catch {} }
 
-    const end = performance.now() + UNLOCK_LINK_MS;
     let timer = 0, asking = false;
+    let ctl = null;
+    // On its own, so that an answer that never comes cannot hold it up. One poll later than the link itself
+    // ends: a passkey used in the last moment is still noticed.
+    const expiry = setTimeout(() => dlg.close({expired: true}), UNLOCK_LINK_MS + UNLOCK_POLL_MS);
     const isOpen = () => openDialog === dlg;
     async function look() {
       if (asking || !isOpen()) return;
       asking = true; clearTimeout(timer);
-      const r = await api("/web/api/me").catch(() => null);
-      const now = r && r.ok ? await r.json().catch(() => null) : null;
+      ctl = new AbortController();
+      const {status, me: now} = await askMe(ctl);
       asking = false;
       if (!isOpen()) return;
-      if (r && r.status === 401) { dlg.close(null, false); return toHandoff(); }
+      if (status === 401) { dlg.close(null, false); return toHandoff(); }
       if (now && now.role !== "admin") return dlg.close({ended: "not_admin"});
       // The server says 0 unless the unlock is live by its own clock.
       if (now && now.elevated_until > 0) return dlg.close({unlocked: true});
-      if (performance.now() >= end) return dlg.close({expired: true});
       timer = setTimeout(look, UNLOCK_POLL_MS);
     }
     timer = setTimeout(look, UNLOCK_POLL_MS);
     window.addEventListener("focus", look);
-    return () => { clearTimeout(timer); window.removeEventListener("focus", look); };
+    return () => { clearTimeout(timer); clearTimeout(expiry); ctl?.abort(); window.removeEventListener("focus", look); };
   }
 
   async function unlockDialog(error) {
-    const withPasskey = me.passkeys_enabled && me.has_passkey;
+    const withPasskey = me.passkeys_enabled && me.passkey_unlock;
     let minutes = 5;
     const choices = [[5, "5 min"], [10, "10 min"], [15, "15 min"], [480, "8 hours"]];
     const pending = dialog({title: "Unlock account actions",
@@ -1003,7 +1047,7 @@
       if (openDialog !== dlg) return;
       if (link) { stopWaiting = waitForPasskey(dlg, link); return; }
       if (why === "not_admin") return dlg.close({ended: why});
-      if (why === "no_passkey") me.has_passkey = false;  // the next dialog leaves the button out
+      if (why === "no_passkey") me.passkey_unlock = false;  // the next dialog leaves the button out
       pk.disabled = ok.disabled = false; pk.focus();
       msg.textContent = UNLOCK_ERRORS[why] || GENERIC;
     };
@@ -1203,6 +1247,8 @@
       <button class="iconbtn" id="adm-refresh" title="Refresh">${icon("refresh")}</button></div>
       <div id="adm"><div class="placeholder">Loading…</div></div>`);
     document.getElementById("adm-refresh").onclick = async () => { if (await loadAdmin()) { paintAdmin(); toast("Refreshed"); } };
+    // Which passkeys can unlock may have changed on the Settings page.
+    if (me.passkeys_enabled) refreshMe().catch(() => {});
     if ((await loadAdmin()) && onAdminPage()) paintAdmin();
   }
 

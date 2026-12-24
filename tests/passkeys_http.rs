@@ -709,7 +709,7 @@ async fn config_and_me_report_passkeys() {
         let (_, cookie) = pane_session(&app, &state, "duck").await;
         let (_, _, me) = call(&app, web_req("GET", "/web/api/me", &cookie, None)).await;
         assert_eq!(me["passkeys_enabled"], json!(on));
-        assert_eq!(me.get("has_passkey"), on.then(|| json!(false)).as_ref());
+        assert_eq!(me.get("passkey_unlock"), on.then(|| json!(false)).as_ref());
     }
 }
 
@@ -765,10 +765,10 @@ async fn unlock_with_a_passkey_opens_the_admin_actions() {
     let (app, state, t) = passkey_app();
     let (_, cookie, secret) = admin_pane(&app, &state, &t, "duck").await;
     let other = another_pane(&app, &state, "duck").await;
-    assert_eq!(me(&app, &cookie).await["has_passkey"], json!(false));
+    assert_eq!(me(&app, &cookie).await["passkey_unlock"], json!(false));
     let proof = json!({"password": PW, "code": code_now(&state, &secret)});
     let mut key = add(&app, &cookie, proof).await;
-    assert_eq!(me(&app, &cookie).await["has_passkey"], json!(true));
+    assert_eq!(me(&app, &cookie).await["passkey_unlock"], json!(true));
 
     let locked = refused(StatusCode::FORBIDDEN, "locked");
     let ticket = unlock_ticket(&app, &cookie, 10).await;
@@ -801,6 +801,46 @@ async fn unlock_with_a_passkey_opens_the_admin_actions() {
     assert_eq!(again, expired);
     advance(&t, 600_000);
     assert_eq!(close_signups(&app, &cookie).await, locked);
+}
+
+/// What the tab is told and what the link route says go together.
+#[tokio::test]
+async fn passkey_from_before_two_step_does_not_unlock() {
+    let (app, state, t) = passkey_app();
+    let (_, cookie) = pane_session(&app, &state, "duck").await;
+    let mut old = add(&app, &cookie, json!({"password": PW})).await;
+    advance(&t, 1000);
+    let secret = enable_two_step(&state, &t, "duck");
+    accounts::set_role(&state.db, "duck", accounts::Role::Admin).unwrap();
+    let five = json!({"minutes": 5});
+    let no_passkey = refused(StatusCode::CONFLICT, "no_passkey");
+    assert_eq!(me(&app, &cookie).await["passkey_unlock"], json!(false));
+    assert_eq!(
+        pane(&app, UNLOCK_LINK, &cookie, five.clone()).await,
+        no_passkey
+    );
+    sign_in_with(&app, &mut old).await;
+
+    advance(&t, 30_000);
+    let proof = json!({"password": PW, "code": code_now(&state, &secret)});
+    let mut new = add(&app, &cookie, proof).await;
+    assert_eq!(me(&app, &cookie).await["passkey_unlock"], json!(true));
+    let ticket = unlock_ticket(&app, &cookie, 5).await;
+    let (_, v) = api(&app, "unlock/begin", json!({"ticket": ticket})).await;
+    let offered = v["options"]["allowCredentials"].as_array().unwrap();
+    assert_eq!(offered.len(), 1);
+    let body = answer_unlock(&app, &mut new, &ticket).await;
+    let (st, _) = api(&app, "unlock/finish", body).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    // Set up again: neither unlocks.
+    accounts::disable_two_step(&state.db, "duck").unwrap();
+    assert_eq!(me(&app, &cookie).await["passkey_unlock"], json!(false));
+    advance(&t, 30_000);
+    enable_two_step(&state, &t, "duck");
+    accounts::set_role(&state.db, "duck", accounts::Role::Admin).unwrap();
+    assert_eq!(me(&app, &cookie).await["passkey_unlock"], json!(false));
+    assert_eq!(pane(&app, UNLOCK_LINK, &cookie, five).await, no_passkey);
 }
 
 #[tokio::test]

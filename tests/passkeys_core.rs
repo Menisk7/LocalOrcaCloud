@@ -45,11 +45,15 @@ async fn add(pk: &Passkeys, db: &Db, uid: &str) -> SoftKey {
     add_with(pk, db, uid, SoftKey::new()).await
 }
 
-async fn add_with(pk: &Passkeys, db: &Db, uid: &str, mut key: SoftKey) -> SoftKey {
-    let ticket = pk.issue_ticket(db, NOW_MS, &login(db, uid)).unwrap();
-    let (ceremony, _, options) = pk.begin_add(db, NOW_MS, &ticket).unwrap();
+async fn add_with(pk: &Passkeys, db: &Db, uid: &str, key: SoftKey) -> SoftKey {
+    add_at(pk, db, NOW_MS, uid, key).await
+}
+
+async fn add_at(pk: &Passkeys, db: &Db, now: i64, uid: &str, mut key: SoftKey) -> SoftKey {
+    let ticket = pk.issue_ticket(db, now, &login(db, uid)).unwrap();
+    let (ceremony, _, options) = pk.begin_add(db, now, &ticket).unwrap();
     let made = key.create(ORIGIN, &options).await;
-    pk.finish_add(db, NOW_MS, &ticket, &ceremony, "Key", &made)
+    pk.finish_add(db, now, &ticket, &ceremony, "Key", &made)
         .unwrap();
     key
 }
@@ -730,12 +734,16 @@ fn open_sign_ins_do_not_block_adding() {
 // Unlocking the account actions of a pane session.
 
 fn two_step(db: &Db, uid: &str) {
-    let setup = twostep::begin_setup(db, &common::TEST_KEY, NOW_MS, uid, "duck").unwrap();
+    two_step_at(db, NOW_MS, uid);
+}
+
+fn two_step_at(db: &Db, now: i64, uid: &str) {
+    let setup = twostep::begin_setup(db, &common::TEST_KEY, now, uid, "duck").unwrap();
     let secret = data_encoding::BASE32_NOPAD
         .decode(setup.secret.as_bytes())
         .unwrap();
-    let code = totp::code_at(&secret, totp::step_at(NOW_MS));
-    twostep::confirm_setup(db, &common::TEST_KEY, NOW_MS, uid, &code).unwrap();
+    let code = totp::code_at(&secret, totp::step_at(now));
+    twostep::confirm_setup(db, &common::TEST_KEY, now, uid, &code).unwrap();
 }
 
 /// An admin with two-step verification.
@@ -871,6 +879,148 @@ async fn unlock_options_name_the_accounts_passkeys() {
         allowed[0].id,
         key.passkey.as_ref().unwrap().credential_id.to_vec()
     );
+}
+
+/// The credential ids the browser is told to accept.
+fn offered(pk: &Passkeys, db: &Db, now: i64, ticket: &str) -> Vec<Vec<u8>> {
+    let started = pk.begin_unlock(db, now, ticket).unwrap();
+    let allowed = started.options.public_key.allow_credentials;
+    allowed.into_iter().map(|c| c.id.to_vec()).collect()
+}
+
+fn id_of(key: &SoftKey) -> Vec<u8> {
+    key.passkey.as_ref().unwrap().credential_id.to_vec()
+}
+
+/// Adding it took only the password, so it must not stand in for the code.
+#[tokio::test]
+async fn passkey_from_before_two_step_signs_in_but_does_not_unlock() {
+    let (pk, db) = server();
+    let uid = account(&db, "duck");
+    let mut old = add(&pk, &db, &uid).await;
+    assert!(!passkeys::can_unlock(&db, &uid).unwrap());
+    let on = NOW_MS + 1;
+    two_step_at(&db, on, &uid);
+    accounts::set_role(&db, "duck", Role::Admin).unwrap();
+    let session = pane(&db, &uid);
+    let ticket = unlock_link(&pk, &db, &uid, &session, 5);
+    assert!(!passkeys::can_unlock(&db, &uid).unwrap());
+    assert_eq!(
+        pk.begin_unlock(&db, on, &ticket).err(),
+        Some(PasskeyError::Unknown)
+    );
+    sign_in(&pk, &db, on, &mut old).await.unwrap();
+
+    // With a newer one as well, only that one is offered and accepted.
+    let mut new = add_at(&pk, &db, on, &uid, SoftKey::new()).await;
+    assert!(passkeys::can_unlock(&db, &uid).unwrap());
+    assert_eq!(offered(&pk, &db, on, &ticket), [id_of(&new)]);
+    assert_eq!(
+        unlock_with(&pk, &db, on, &ticket, &mut old).await,
+        Err(PasskeyError::Unknown)
+    );
+    assert_eq!(elevated(&db, &session), 0);
+    unlock_with(&pk, &db, on, &ticket, &mut new).await.unwrap();
+    assert_eq!(elevated(&db, &session), on + 5 * 60_000);
+    sign_in(&pk, &db, on, &mut old).await.unwrap();
+}
+
+#[tokio::test]
+async fn two_step_set_up_again_leaves_older_passkeys_out() {
+    let (pk, db, uid, session, mut key) = admin_with_key().await;
+    assert!(passkeys::can_unlock(&db, &uid).unwrap());
+    twostep::remove(&lock(&db), &uid).unwrap();
+    assert!(!passkeys::can_unlock(&db, &uid).unwrap());
+    let again = NOW_MS + 60_000;
+    // Started is not turned on.
+    twostep::begin_setup(&db, &common::TEST_KEY, NOW_MS, &uid, "duck").unwrap();
+    assert!(!passkeys::can_unlock(&db, &uid).unwrap());
+    two_step_at(&db, again, &uid);
+    accounts::set_role(&db, "duck", Role::Admin).unwrap();
+    assert!(!passkeys::can_unlock(&db, &uid).unwrap());
+    let ticket = unlock_link(&pk, &db, &uid, &session, 5);
+    assert_eq!(
+        pk.begin_unlock(&db, again, &ticket).err(),
+        Some(PasskeyError::Unknown)
+    );
+    sign_in(&pk, &db, again, &mut key).await.unwrap();
+}
+
+/// Never through the server: when two-step was turned on is not known.
+#[tokio::test]
+async fn unknown_start_of_two_step_unlocks_nothing() {
+    let (_, db, uid, _, _) = admin_with_key().await;
+    lock(&db)
+        .execute("UPDATE user_totp SET enabled_at = NULL", [])
+        .unwrap();
+    assert!(!passkeys::can_unlock(&db, &uid).unwrap());
+}
+
+#[tokio::test]
+async fn age_of_the_passkey_is_checked_again_at_the_end() {
+    let (pk, db, uid, session, mut key) = admin_with_key().await;
+    let ticket = unlock_link(&pk, &db, &uid, &session, 5);
+    let (ceremony, answer) = answer_unlock(&pk, &db, NOW_MS, &ticket, &mut key).await;
+    lock(&db)
+        .execute("UPDATE passkeys SET created_at = created_at - 1", [])
+        .unwrap();
+    let before = stored(&db);
+    assert_eq!(
+        pk.finish_unlock(&db, NOW_MS, &ticket, &ceremony, &answer),
+        Err(PasskeyError::Unknown)
+    );
+    assert_eq!(stored(&db), before);
+}
+
+/// Otherwise a link that took only the password would add a passkey that
+/// counts as one added with the code.
+#[tokio::test]
+async fn link_to_add_is_void_once_two_step_is_turned_on() {
+    let (pk, db) = server();
+    let uid = account(&db, "duck");
+    let checked = login(&db, &uid);
+    let ticket = pk.issue_ticket(&db, NOW_MS, &checked).unwrap();
+    let (ceremony, _, options) = pk.begin_add(&db, NOW_MS, &ticket).unwrap();
+    let made = SoftKey::new().create(ORIGIN, &options).await;
+    two_step_at(&db, NOW_MS + 1, &uid);
+    let later = NOW_MS + 2;
+    assert_eq!(
+        pk.finish_add(&db, later, &ticket, &ceremony, "Key", &made),
+        Err(PasskeyError::Expired)
+    );
+    assert_eq!(
+        pk.begin_add(&db, later, &ticket).err(),
+        Some(PasskeyError::Expired)
+    );
+    // The password was checked before, the link is asked for after.
+    assert_eq!(
+        pk.issue_ticket(&db, later, &checked),
+        Err(PasskeyError::Expired)
+    );
+    assert_eq!(count(&db, &uid), 0);
+}
+
+/// Never through the server, which makes links only for the asker's session.
+#[tokio::test]
+async fn passkey_unlocks_only_a_session_of_its_account() {
+    let (pk, db, uid, _, _) = admin_with_key().await;
+    let teal = admin_account(&db, "teal");
+    let teals = pane(&db, &teal);
+    let ticket = unlock_link(&pk, &db, &uid, &teals, 5);
+    assert_eq!(
+        pk.begin_unlock(&db, NOW_MS, &ticket).err(),
+        Some(PasskeyError::NoLongerOpen)
+    );
+    change_during_unlock(|db, _, session| {
+        let teal = admin_account(db, "teal");
+        lock(db)
+            .execute(
+                "UPDATE web_sessions SET user_id = ?1 WHERE token_hash = ?2",
+                [teal.as_str(), session],
+            )
+            .unwrap();
+    })
+    .await;
 }
 
 /// Makes a link and answers it, runs `change`, and finishes: nothing may be

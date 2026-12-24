@@ -43,7 +43,9 @@ Docker.
 If the server has [passkeys](passkeys.md) turned on, the sign-in window also
 has **Sign in with a passkey**. A passkey takes the place of the password and
 the code, so no code is asked. Admins can also unlock the Management page with
-a passkey, but still need two-step verification turned on.
+a passkey, but still need two-step verification turned on. A passkey added
+before two-step was turned on signs in but does not unlock: remove it and add
+it again.
 
 ## Signing out
 
@@ -74,6 +76,7 @@ two-step verification turned on (see [Turn it on](#turn-it-on)). In this order:
 
 1. Create the account in OrcaSlicer as usual.
 2. In the OrcaCloud tab open **Settings** and turn on two-step verification.
+   If there is a list of passkeys, check it and remove any you do not know.
 3. Run, in the folder with `compose.yaml`:
 
 ```sh
@@ -96,8 +99,9 @@ page.
 Account actions are locked at first. To unlock them, choose how long the unlock
 lasts (5 minutes, 10 minutes, 15 minutes or 8 hours), then enter your password
 and a 6-digit code, or
-[use a passkey](passkeys.md#unlock-the-management-page) if you have one. Press **Lock now** to lock again at any time. The unlock
-only applies to the OrcaCloud tab on that PC.
+[use a passkey](passkeys.md#unlock-the-management-page) if you have one. Press
+**Lock now** to lock again at any time. The unlock only applies to the
+OrcaCloud tab on that PC.
 
 These need the unlock:
 

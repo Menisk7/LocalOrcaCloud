@@ -256,11 +256,11 @@ async fn me(State(st): State<AppState>, WebSession(s): WebSession) -> Response {
         }
         None => 0,
     };
-    let has_passkey = match &st.passkeys {
+    let passkey_unlock = match &st.passkeys {
         Some(_) => {
             let (db, uid) = (st.db.clone(), s.user.id.clone());
-            match blocking(move || crate::passkeys::has_any(&db, &uid)).await {
-                Ok(Ok(has)) => Some(has),
+            match blocking(move || crate::passkeys::can_unlock(&db, &uid)).await {
+                Ok(Ok(can)) => Some(can),
                 Ok(Err(_)) => return internal_error(),
                 Err(r) => return r,
             }
@@ -281,8 +281,8 @@ async fn me(State(st): State<AppState>, WebSession(s): WebSession) -> Response {
         "version": env!("CARGO_PKG_VERSION"),
     });
     // Not there at all while passkeys are off.
-    if let Some(has) = has_passkey {
-        me["has_passkey"] = json!(has);
+    if let Some(can) = passkey_unlock {
+        me["passkey_unlock"] = json!(can);
     }
     Json(me).into_response()
 }

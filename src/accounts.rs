@@ -242,11 +242,18 @@ fn username_base(preferred: Option<&str>) -> String {
 pub struct VerifiedLogin {
     pub user: User,
     password_hash: String,
+    two_step_since: Option<i64>,
 }
 
 impl VerifiedLogin {
     pub(crate) fn password_hash(&self) -> &str {
         &self.password_hash
+    }
+
+    /// When two-step verification had been turned on, as of the moment the
+    /// password hash was read. `None` while it was off.
+    pub(crate) fn two_step_since(&self) -> Option<i64> {
+        self.two_step_since
     }
 }
 
@@ -267,17 +274,22 @@ pub fn verify_login(
     let row = {
         let conn = lock(db);
         conn.query_row(
-            "SELECT id, username, display_name, role, password_hash FROM users WHERE username=?",
+            "SELECT id, username, display_name, role, password_hash,
+                    (SELECT enabled_at FROM user_totp WHERE user_id = users.id AND confirmed = 1)
+             FROM users WHERE username=?",
             [&username],
-            |r| Ok((User::from_row(r)?, r.get::<_, String>(4)?)),
+            |r| Ok((User::from_row(r)?, r.get::<_, String>(4)?, r.get(5)?)),
         )
         .optional()?
     };
     match row {
-        Some((user, password_hash)) if verify_hash(&password_hash, password) => Ok(VerifiedLogin {
-            user,
-            password_hash,
-        }),
+        Some((user, password_hash, two_step_since)) if verify_hash(&password_hash, password) => {
+            Ok(VerifiedLogin {
+                user,
+                password_hash,
+                two_step_since,
+            })
+        }
         Some(_) => Err(AccountError::BadCredentials),
         None => {
             verify_hash(dummy_hash(), password);
@@ -537,11 +549,13 @@ pub fn verify_login_by_id(
     user_id: &str,
     password: &str,
 ) -> Result<VerifiedLogin, AccountError> {
-    let (user, password_hash) = lock(db)
+    let (user, password_hash, two_step_since) = lock(db)
         .query_row(
-            "SELECT id, username, display_name, role, password_hash FROM users WHERE id=?",
+            "SELECT id, username, display_name, role, password_hash,
+                    (SELECT enabled_at FROM user_totp WHERE user_id = users.id AND confirmed = 1)
+             FROM users WHERE id=?",
             [user_id],
-            |r| Ok((User::from_row(r)?, r.get::<_, String>(4)?)),
+            |r| Ok((User::from_row(r)?, r.get::<_, String>(4)?, r.get(5)?)),
         )
         .optional()?
         .ok_or(AccountError::NotFound)?;
@@ -551,6 +565,7 @@ pub fn verify_login_by_id(
     Ok(VerifiedLogin {
         user,
         password_hash,
+        two_step_since,
     })
 }
 

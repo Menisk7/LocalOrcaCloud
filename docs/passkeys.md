@@ -81,7 +81,8 @@ header as the browser sent it. See also
 2. Under **Passkeys** press **Add a passkey**.
 3. Enter your password, and the 6-digit code if you use two-step verification.
 4. Copy the link that appears. It works once, for 10 minutes. A newer link
-   replaces the older one.
+   replaces the older one, and turning two-step verification on or off voids
+   it.
 5. Open the link in a browser on any device that reaches the server, give the
    passkey a name and confirm.
 
@@ -106,6 +107,12 @@ Admins who have a passkey can use it instead of their password and code:
 The Management page then unlocks by itself. The link works once, for 5
 minutes, and only for the OrcaCloud tab it was made in. **Lock now** and
 signing out void it too. Only confirm it if you just pressed Unlock yourself.
+
+**Use a passkey** is not there? A passkey added before two-step verification
+was turned on signs you in, but does not unlock. Remove it and add it again.
+
+Before you make an account an admin, its owner should check the list of
+passkeys in **Settings** and remove any they do not know.
 
 Your password and code keep working there.
 

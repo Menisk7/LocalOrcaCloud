@@ -104,7 +104,7 @@ pub fn unlock(
 ) -> Result<i64, AdminError> {
     let mut conn = db::lock(db);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let until = unlock_in(&tx, now_ms, token_hash, epoch, minutes)?;
+    let until = unlock_in(&tx, now_ms, None, token_hash, epoch, minutes)?;
     tx.commit()?;
     Ok(until)
 }
@@ -124,16 +124,18 @@ pub fn unlock(
 ///
 /// `NotAdmin`, with nothing unlocked, when the session is gone or its account
 /// is no longer an admin with two-step verification: either can happen in
-/// the meantime, and both are read here, at the end.
+/// the meantime, and both are read here, at the end. The same when `owner`
+/// names an account and the session belongs to another one.
 pub fn unlock_in(
     tx: &Transaction,
     now_ms: i64,
+    owner: Option<&str>,
     token_hash: &str,
     epoch: i64,
     minutes: i64,
 ) -> Result<i64, AdminError> {
     debug_assert!(UNLOCK_MINUTES.contains(&minutes));
-    check_unlock(tx, now_ms, token_hash, epoch)?;
+    check_unlock(tx, now_ms, owner, token_hash, epoch)?;
     let until = now_ms + minutes * 60_000;
     tx.execute(
         "UPDATE web_sessions SET elevated_until = ?1 WHERE token_hash = ?2",
@@ -147,6 +149,7 @@ pub fn unlock_in(
 pub fn check_unlock(
     conn: &Connection,
     now_ms: i64,
+    owner: Option<&str>,
     token_hash: &str,
     epoch: i64,
 ) -> Result<(), AdminError> {
@@ -155,8 +158,9 @@ pub fn check_unlock(
             "SELECT s.unlock_epoch FROM web_sessions s
              JOIN users u ON u.id = s.user_id AND u.role = 'admin'
              JOIN user_totp t ON t.user_id = u.id AND t.confirmed = 1
-             WHERE s.token_hash = ?1 AND s.expires_at >= ?2",
-            params![token_hash, now_ms],
+             WHERE s.token_hash = ?1 AND s.expires_at >= ?2
+               AND (?3 IS NULL OR s.user_id = ?3)",
+            params![token_hash, now_ms, owner],
             |r| r.get(0),
         )
         .optional()?;
