@@ -7,6 +7,27 @@ security key, instead of typing your password and a code. Admins can also
 [unlock the Management page](#unlock-the-management-page) with it. It is optional and
 off until you turn it on. Passwords keep working next to it.
 
+## Built-in passkeys or your identity provider?
+
+There are two ways to sign in with a passkey. You need only one, and both can
+be on at once.
+
+| | Built-in passkeys (this page) | [Single sign-on](single-sign-on.md) with a provider such as Kanidm |
+|---|---|---|
+| Good for | A server without a login service of its own | People who already run one |
+| Button | **Sign in with a passkey** | **Sign in with** the provider's name |
+| Who checks the passkey | LocalOrcaCloud | The provider |
+| What to set up | `LOC_PASSKEYS` and `LOC_PUBLIC_URL` | A client at the provider and the `LOC_OIDC_` settings |
+
+- A passkey belongs to one address. A passkey of the provider does not work
+  with **Sign in with a passkey**, and the other way round.
+- Whether your provider offers passkeys depends on the provider.
+- Accounts created by single sign-on do not need a built-in passkey. To add
+  one anyway, for example to unlock the Management page, an admin has to reset
+  the account's password first.
+- A server with `LOC_PASSWORD_LOGIN=off` cannot turn built-in passkeys on, so
+  that the provider alone decides who gets in.
+
 ## How signing in works
 
 The sign-in window in OrcaSlicer shows a **Sign in with a passkey** button. It
@@ -107,6 +128,8 @@ Admins who have a passkey can use it instead of their password and code:
 The Management page then unlocks by itself. The link works once, for 5
 minutes, and only for the OrcaCloud tab it was made in. **Lock now** and
 signing out void it too. Only confirm it if you just pressed Unlock yourself.
+
+![Unlock account actions with a passkey](images/unlock-passkey-dark.png)
 
 **Use a passkey** is not there? A passkey added before two-step verification
 was turned on signs you in, but does not unlock. Remove it and add it again.
