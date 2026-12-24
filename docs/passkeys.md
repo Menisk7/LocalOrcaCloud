@@ -24,7 +24,9 @@ with a passkey does not unlock the Management page; that is a step of its own.
 ## What you need
 
 Passkeys only work with a **name**, never an IP address, and with an `https://`
-page the browser trusts.
+page the browser trusts. You need neither a reverse proxy nor a public domain:
+a line like `192.0.2.10 orca.home.arpa` in the hosts file of each PC is enough
+for the name.
 
 - **A name for the server**, like `orca.example.org` or `orca.home.arpa`. Both
   are a safe choice. A name that is itself a public suffix (like `home.arpa`

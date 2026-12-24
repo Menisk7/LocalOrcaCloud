@@ -329,7 +329,10 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
             ca_port = p;
             let rustls = tls::rustls_config(&paths)?;
             info!("HTTPS listening on 0.0.0.0:{port}");
-            info!("CA download (plain HTTP) on http://{first}:{ca_port}/ca.crt");
+            info!(
+                "CA download (plain HTTP): port {ca_port} of the container, /ca.crt (use the port \
+                 you published it on)"
+            );
             info!("CA SHA-256 fingerprint: {fp}");
             tokio::spawn(renew_daily(
                 tls_dir.clone(),
