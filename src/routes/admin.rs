@@ -104,9 +104,8 @@ pub(crate) fn log_action(actor: &User, action: &str, subject: &str) {
 
 /// One log line per unlock that was refused: a wrong password or code, codes
 /// locked after too many wrong ones, too many password attempts, or a passkey
-/// that did not unlock. It names
-/// the admin and nothing else; which of these it was shows in the status the
-/// same request is answered with.
+/// that did not unlock. It names the admin and nothing else; which of these it
+/// was shows in the status the same request is answered with.
 pub(crate) fn log_refused_unlock(actor: &User) {
     tracing::info!(actor = %actor.username, "admin unlock refused");
 }

@@ -30,7 +30,7 @@
     MESSAGES.expired = "This link has expired or was already used. Press Unlock in OrcaSlicer again.";
     MESSAGES.no_ticket = "Open the link from the OrcaCloud tab again. Reloading this page does not work.";
     MESSAGES.no_longer_open = "This link no longer works: account actions were locked, or you signed out, after it was made. Press Unlock in OrcaSlicer again.";
-    MESSAGES.unknown_passkey = "That passkey does not belong to this account, or it was removed. Try another one, or use your password and code in OrcaSlicer.";
+    MESSAGES.unknown_passkey = "That passkey does not belong to this account, or it was removed. Try another one, or use your password and code in OrcaSlicer. Or try again.";
   } else {
     MESSAGES.expired = "This took too long. Try again, or start again from OrcaSlicer.";
     MESSAGES.bad_request = "OrcaSlicer sent an invalid sign-in request. Return to OrcaSlicer and try again.";

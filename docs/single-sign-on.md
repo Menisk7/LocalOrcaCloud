@@ -31,10 +31,16 @@ keep its provider account out, so remove people at the provider.
 Signing in through the provider skips LocalOrcaCloud's own two-step
 verification, so set up passkeys or two-step verification at the provider.
 
-Accounts created this way have a random password nobody knows. Changing the
-password, two-step verification, adding a [passkey](passkeys.md) and unlocking
-the admin page without one all ask for it, so use `reset-password` (see
-[admin commands](admin.md#accounts)) if someone needs those.
+Accounts created this way have a random password nobody knows. These ask for
+that password:
+
+- changing the password
+- turning two-step verification on or off
+- adding or removing a [passkey](passkeys.md)
+- unlocking the Management page, unless you use a passkey
+
+If someone needs one of them, set a new password with `reset-password` (see
+[admin commands](admin.md#accounts)).
 
 ## Set up the provider
 
