@@ -16,7 +16,8 @@ Set these in the `environment:` section of `compose.yaml`, then run
 | `LOC_GITHUB_TOKEN` | none | GitHub token (no permissions needed) that raises GitHub's request limit for plugin checks, see [plugins](plugins.md#settings) |
 | `LOC_PORT` | `8443` (`8080` with `LOC_TLS=off`) | Main port |
 | `LOC_CA_PORT` | `8080` | Port that serves `ca.crt` |
-| `LOC_OIDC_*`, `LOC_PUBLIC_URL`, `LOC_PASSWORD_LOGIN` | off | Single sign-on through an OpenID Connect provider, see [single sign-on](single-sign-on.md) |
+| `LOC_PASSKEYS`, `LOC_PUBLIC_URL` | off | `LOC_PASSKEYS=on` turns on sign-in with [passkeys](passkeys.md). `LOC_PUBLIC_URL` is then the `https://` name of the server, never an IP address. [Single sign-on](single-sign-on.md) uses it too |
+| `LOC_OIDC_*`, `LOC_PASSWORD_LOGIN` | off | Single sign-on through an OpenID Connect provider, see [single sign-on](single-sign-on.md) |
 
 ## Behind a reverse proxy
 

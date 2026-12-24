@@ -150,6 +150,8 @@
   .keyrow { display: flex; gap: 8px; align-items: center; margin-top: 6px; }
   .keyline { flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; color: var(--text);
              font: 13px/1.4 ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace; word-break: break-all; user-select: all; }
+  a.btn { text-decoration: none; color: var(--text); }
+  .pkrow .tx { min-width: 0; overflow-wrap: anywhere; }
   .danger-zone { border-color: #f3c7c7; background: var(--danger-soft); }
   .center { min-height: 100vh; display: grid; place-items: center; text-align: center; padding: 24px; }
   .center .card { padding: 32px 36px; max-width: 420px; }
@@ -369,6 +371,7 @@
   // server now refuses OrcaSlicer's token, and OrcaSlicer signs itself out.
   async function signOut() {
     clearInterval(admTick);
+    openDialog?.close(null, false);
     await api("/web/api/signout", {method: "POST", body: JSON.stringify({slicer: true})});
     sessionStorage.clear();
     sessionStorage.setItem("loc_out", "1");
@@ -530,7 +533,7 @@
       const onKey = e => {
         if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); if (!busy) close(null); }
         else if (e.key === "Tab") {
-          const els = [...form.querySelectorAll("input, button")].filter(x => !x.disabled);
+          const els = [...form.querySelectorAll("input, button, a[href]")].filter(x => !x.disabled);
           if (!els.length) return;
           const first = els[0], last = els[els.length - 1];
           if (!form.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
@@ -654,6 +657,130 @@
              : `<button class="btn primary" id="twostep-btn">Set up</button>`}</div></div>`;
   }
 
+  // ---- passkeys: sign in to OrcaSlicer without a password (only when the server has them on) ----
+  let passkeys = null, passkeysFailed = false, passkeysSeq = 0;
+  const PASSKEY_ERRORS = {...TWO_STEP_ERRORS,
+    code_required: "Enter the 6-digit code from your authenticator app.",
+    limit_reached: "You have 20 passkeys, the most there can be. Remove one first.",
+    not_found: "That passkey is already gone.",
+  };
+  const passkeyError = why => PASSKEY_ERRORS[why] || "Something went wrong. Try again.";
+  // The dialog closes with {ended: code} when the card is out of date. A missing code only ends it when the
+  // dialog had no code field (two-step was turned on in another window).
+  async function passkeyFail(r, setError, hasCode) {
+    const why = await errOf(r);
+    if (why === "not_found" || (why === "code_required" && !hasCode)) return {ended: why};
+    setError(passkeyError(why)); return false;
+  }
+  const passkeyFields = hasCode => hasCode ? [passwordField, codeField] : [passwordField];
+  const passkeyBody = (v, hasCode) => hasCode ? {password: v.password, code: v.code.trim()} : {password: v.password};
+  const passkeyDate = ms => new Date(ms).toLocaleDateString();
+  // Only a web address is ever used as a link.
+  function webLink(u) {
+    try { const l = new URL(String(u)); return l.protocol === "http:" || l.protocol === "https:" ? l : null; }
+    catch { return null; }
+  }
+
+  function passkeysBody() {
+    if (passkeysFailed && !passkeys) {
+      return `<div class="srow"><div class="tx"><div>Could not load your passkeys.</div><div>Check your connection and try again.</div></div>
+        <button class="btn" id="pk-retry">Try again</button></div>`;
+    }
+    if (!passkeys) return `<div class="srow"><div class="tx"><div>Loading…</div></div></div>`;
+    const rows = passkeys.map(p => `<div class="srow pkrow"><div class="tx"><div>${esc(p.name)}</div>
+        <div>Added ${esc(passkeyDate(p.created_at))}, ${p.last_used_at ? "last used " + esc(passkeyDate(p.last_used_at)) : "never used"}</div></div>
+        <button class="btn danger" data-pk-remove="${esc(p.id)}" id="pk-rm-${esc(p.id)}" aria-label="Remove passkey ${esc(p.name)}">Remove</button></div>`).join("");
+    return `${rows || `<div class="srow"><div class="tx"><div>No passkeys yet</div></div></div>`}
+      <div class="srow"><div class="tx"><div>Add a passkey</div><div>Sign in from OrcaSlicer without typing your password.</div></div>
+        <button class="btn primary" id="pk-add">Add a passkey</button></div>`;
+  }
+  function passkeysCard() {
+    return `<div class="card sect" id="pk-card"><div class="label">PASSKEYS</div><div id="pk-body"></div></div>`;
+  }
+  // Redraw only the card's rows, and keep the focus on the same button when it is still there.
+  function paintPasskeys() {
+    const body = document.getElementById("pk-body");
+    if (!body) return;
+    const had = body.contains(document.activeElement) ? document.activeElement.id : "";
+    body.innerHTML = passkeysBody();
+    body.querySelector("#pk-retry")?.addEventListener("click", () => loadPasskeys(true));
+    body.querySelector("#pk-add")?.addEventListener("click", addPasskey);
+    body.querySelectorAll("[data-pk-remove]").forEach(b => b.onclick = () => removePasskey(b.dataset.pkRemove));
+    if (had) (document.getElementById(had) || document.getElementById("pk-add"))?.focus();
+  }
+  async function loadPasskeys(force) {
+    if (!me || !me.passkeys_enabled) return;
+    const seq = ++passkeysSeq;
+    let list = null;
+    try {
+      const r = await api("/web/api/passkeys");
+      if (r.status === 401) return toHandoff();
+      if (r.ok) list = (await r.json()).data;
+    } catch {}
+    if (seq !== passkeysSeq) return;
+    if (!Array.isArray(list)) {
+      if (passkeys) return;  // keep the list that is shown
+      passkeysFailed = true; paintPasskeys(); return;
+    }
+    const same = JSON.stringify(list) === JSON.stringify(passkeys) && !passkeysFailed;
+    passkeys = list; passkeysFailed = false;
+    if (!same || force) paintPasskeys();
+  }
+  // What the browser page did meanwhile shows when the window is used again.
+  window.addEventListener("focus", () => {
+    if (!me || !me.passkeys_enabled) return;
+    if (onSettingsPage()) loadPasskeys(); else if (onAdminPage()) checkUnlocked();
+  });
+
+  // The dialog was out of date: two-step turned on elsewhere, or the passkey was removed elsewhere.
+  async function afterPasskeyEnded(why) {
+    if (why === "code_required") { await refreshMe(); if (onSettingsPage()) renderSettings(); return toast("Two-step verification is on. Try again with a code."); }
+    await loadPasskeys(true); toast(passkeyError(why));
+  }
+
+  async function addPasskey() {
+    const hasCode = !!me.totp_enabled;
+    let link = null;
+    const first = await dialog({title: "Add a passkey",
+      text: hasCode ? "Enter your password and a current code." : "Enter your password to start.",
+      fields: passkeyFields(hasCode), submit: "Continue",
+      onSubmit: async (v, setError) => {
+        const r = await dialogPost("/web/api/passkeys/link", passkeyBody(v, hasCode));
+        if (!r.ok) return passkeyFail(r, setError, hasCode);
+        link = webLink((await r.json().catch(() => ({}))).url);
+        if (!link) { setError("Something went wrong. Try again."); return false; }
+        return true;
+      }});
+    if (!first || !link) { if (first && first.ended) await afterPasskeyEnded(first.ended); return; }
+    const url = link.href;
+    // OrcaSlicer keeps a link to its own address inside this tab, so the button is only for another address.
+    const other = link.origin !== location.origin;
+    await dialog({title: "Add a passkey", text: "Open this link in your browser on this PC. It works once, for 10 minutes.",
+      html: `<div class="keyrow"><div class="keyline" id="pk-link">${esc(url)}</div>
+          <button type="button" class="btn" id="pk-copy" data-copy="pk-link">Copy link</button></div>
+        ${other ? `<p style="margin-top:10px"><a class="btn" id="pk-open" href="${esc(url)}" target="_blank" rel="noopener">Open in browser</a></p>` : ""}`,
+      submit: "Done", onSubmit: async () => true});
+    await loadPasskeys(true);
+  }
+
+  async function removePasskey(id) {
+    const p = (passkeys || []).find(x => String(x.id) === String(id));
+    if (!p) return;
+    const hasCode = !!me.totp_enabled;
+    const done = await dialog({title: `Remove "${p.name}"?`,
+      text: hasCode ? "Enter your password and a current code. You can add it again later." : "Enter your password. You can add it again later.",
+      fields: passkeyFields(hasCode), submit: "Remove", danger: true,
+      onSubmit: async (v, setError) => {
+        const r = await dialogPost(`/web/api/passkeys/${encodeURIComponent(p.id)}/remove`, passkeyBody(v, hasCode));
+        if (r.ok) return true;
+        return passkeyFail(r, setError, hasCode);
+      }});
+    if (!done) return;
+    if (done.ended) return afterPasskeyEnded(done.ended);
+    await loadPasskeys(true);
+    toast("Passkey removed.");
+  }
+
   function renderSettings() {
     const theme = store.get("loc_theme") || "system";
     shell("settings", `<div class="top"><div class="titles"><div class="trow"><h1 style="font-size:24px">User settings</h1><span data-upd="pill">${updPill()}</span></div>
@@ -675,6 +802,7 @@
             <input type="password" id="new2" placeholder="Repeat new password" autocomplete="new-password" required>
             <div><button class="btn primary" type="submit">Change password</button></div><div class="msg" id="pwmsg"></div></form></div>
         ${twoStepCard()}
+        ${me.passkeys_enabled ? passkeysCard() : ""}
         <div class="card sect"><div class="label">SESSION</div>
           <div class="srow"><div class="tx"><div>Sign out</div><div>Signs OrcaSlicer on this PC out of LocalOrcaCloud.</div></div>
             <button class="btn" id="so2">Sign out</button></div></div>
@@ -683,6 +811,7 @@
     root.querySelectorAll("[data-theme]").forEach(b => b.onclick = () => { store.set("loc_theme", b.dataset.theme); applyTheme(); renderSettings(); });
     document.getElementById("so2").onclick = signOut;
     document.getElementById("twostep-btn").onclick = me.totp_enabled ? turnOffTwoStep : setUpTwoStep;
+    if (me.passkeys_enabled) { paintPasskeys(); loadPasskeys(); }
     document.getElementById("pw").onsubmit = async e => {
       e.preventDefault();
       const m = document.getElementById("pwmsg"), n1 = document.getElementById("new1").value;
@@ -717,6 +846,8 @@
     totp_locked: "Too many wrong codes. Try again in 15 minutes.",
     too_many_attempts: "Too many attempts. Wait a minute and try again.",
     totp_not_set_up: "Set up two-step verification in Settings first.",
+    no_passkey: "You have no passkey that can unlock. Use your password and code.",
+    not_found: "Passkeys are turned off on this server. Use your password and code.",
   };
   // Answers that end the action instead of explaining it: the dialog closes with {ended: code}.
   const ENDS = new Set(["locked", "not_admin", "not_found"]);
@@ -743,8 +874,12 @@
   // Reads the overview into `adm`. False when the page was left (signed out, or no longer an admin).
   // Only the newest load counts: a reply that is not the newest is dropped (false, like a page that was left;
   // the newest load paints for itself).
-  let admSeq = 0;
+  let admSeq = 0, admLoads = 0;
   async function loadAdmin() {
+    admLoads++;
+    try { return await readOverview(); } finally { admLoads--; }
+  }
+  async function readOverview() {
     const mine = ++admSeq;
     const r = await api("/web/api/admin/overview").catch(() => null);
     if (mine !== admSeq) return false;
@@ -777,6 +912,44 @@
     if (!onAdminPage()) return;
     if ((await loadAdmin()) && onAdminPage()) paintAdmin(focusId);
   }
+  // The answer of /web/api/me as {status, me}; status 0 without one, also when it takes too long or `ctl` is aborted.
+  const ME_TIMEOUT_MS = 10000;
+  async function askMe(ctl = new AbortController()) {
+    const timer = setTimeout(() => ctl.abort(), ME_TIMEOUT_MS);
+    try {
+      const r = await api("/web/api/me", {signal: ctl.signal});
+      return {status: r.status, me: r.ok ? await r.json() : null};
+    } catch { return {status: 0, me: null}; }
+    finally { clearTimeout(timer); }
+  }
+  // On window focus: a link to unlock still works after Cancel, so the page may show "locked" when it is not.
+  // Loads and redraws only when the banner is out of date, and never under an open dialog or menu.
+  let admChecking = false;
+  async function checkUnlocked() {
+    const quiet = () => onAdminPage() && document.getElementById("admin-banner")
+      && !openDialog && !admBusy && !admLoads && !document.querySelector(".rowmenu.open");
+    if (admChecking || !quiet()) return;
+    admChecking = true;
+    try {
+      const {status, me: now} = await askMe();
+      if (status === 401) return toHandoff();
+      if (!now) return;
+      me = now;
+      if (!quiet()) return;
+      if (now.role !== "admin") return await noLongerAdmin();
+      if ((now.elevated_until > 0) === !!document.getElementById("adm-lock")) return;
+      const before = adm;
+      if (!(await loadAdmin())) return;
+      if (!adm) { adm = before; return; }  // keep what is shown
+      if (!quiet()) return;
+      const box = document.getElementById("adm"), at = document.activeElement;
+      const had = box.contains(at) ? at.id : null;
+      paintAdmin();
+      if (had === null) return;
+      const same = document.getElementById(had);
+      (same && !same.disabled ? same : box.querySelector("#adm-lock, #adm-unlock")).focus();
+    } finally { admChecking = false; }
+  }
   // A finished dialog: close-by-cancel does nothing, an ending answer is handled, success reloads and tells.
   async function finishAdmin(done, focusId, message) {
     if (!done) return;
@@ -790,14 +963,58 @@
     await reloadAdmin(); toast("That account no longer exists.");
   }
 
-  async function unlockDialog() {
+  // How long the server keeps a link to unlock, and how often to look whether it was used.
+  const UNLOCK_LINK_MS = 5 * 60 * 1000, UNLOCK_POLL_MS = 2000;
+  // Turns the open unlock dialog `dlg` into the one that waits for the browser, and closes it with the outcome.
+  function waitForPasskey(dlg, link) {
+    const form = dlg.back.firstElementChild, url = link.href;
+    form.querySelector(".form").remove();
+    form.querySelector("[type=submit]").remove();
+    form.querySelector(".msg").textContent = "";
+    // OrcaSlicer keeps a link to its own address inside this tab, so the button is only for another address.
+    const other = link.origin !== location.origin;
+    form.querySelector("#unlock-body").innerHTML = `<p role="status">Confirm in your browser. This page unlocks by itself.</p>
+      <div class="keyrow"><div class="keyline" id="unlock-link">${esc(url)}</div>
+        <button type="button" class="btn" id="unlock-copy" data-copy="unlock-link">Copy link</button></div>
+      ${other ? `<p style="margin-top:10px"><a class="btn primary" id="unlock-open" href="${esc(url)}" target="_blank" rel="noopener">Open in browser</a></p>` : ""}`;
+    form.querySelector("#unlock-open, #unlock-copy").focus();
+    if (other) { try { window.open(url, "_blank", "noopener"); } catch {} }
+
+    let timer = 0, asking = false;
+    let ctl = null;
+    // On its own, so that an answer that never comes cannot hold it up. One poll later than the link itself
+    // ends: a passkey used in the last moment is still noticed.
+    const expiry = setTimeout(() => dlg.close({expired: true}), UNLOCK_LINK_MS + UNLOCK_POLL_MS);
+    const isOpen = () => openDialog === dlg;
+    async function look() {
+      if (asking || !isOpen()) return;
+      asking = true; clearTimeout(timer);
+      ctl = new AbortController();
+      const {status, me: now} = await askMe(ctl);
+      asking = false;
+      if (!isOpen()) return;
+      if (status === 401) { dlg.close(null, false); return toHandoff(); }
+      if (now && now.role !== "admin") return dlg.close({ended: "not_admin"});
+      // The server says 0 unless the unlock is live by its own clock.
+      if (now && now.elevated_until > 0) return dlg.close({unlocked: true});
+      timer = setTimeout(look, UNLOCK_POLL_MS);
+    }
+    timer = setTimeout(look, UNLOCK_POLL_MS);
+    window.addEventListener("focus", look);
+    return () => { clearTimeout(timer); clearTimeout(expiry); ctl?.abort(); window.removeEventListener("focus", look); };
+  }
+
+  async function unlockDialog(error) {
+    const withPasskey = me.passkeys_enabled && me.passkey_unlock;
     let minutes = 5;
     const choices = [[5, "5 min"], [10, "10 min"], [15, "15 min"], [480, "8 hours"]];
     const pending = dialog({title: "Unlock account actions",
-      html: `<div class="label" style="margin-top:12px">UNLOCK FOR</div>
+      html: `${withPasskey ? `<div id="unlock-body">` : ""}<div class="label" style="margin-top:12px">UNLOCK FOR</div>
         <div class="segs" id="unlock-mins" role="group" aria-label="Unlock for">${choices.map(([m, t]) =>
           `<button type="button" data-m="${m}" aria-pressed="${m === minutes}" class="${m === minutes ? "on" : ""}">${t}</button>`).join("")}</div>
-        <p id="unlock-note" style="min-height:20px"></p>`,
+        <p id="unlock-note" style="min-height:20px"></p>${withPasskey ? `
+        <button type="button" class="btn primary" id="unlock-pk">Use a passkey</button>
+        <p style="margin-top:14px">or with your password and code</p></div>` : ""}`,
       fields: [{id: "password", label: "Password", type: "password", placeholder: "Password", autocomplete: "current-password"}, codeField],
       submit: "Unlock",
       onSubmit: async (v, setError) => {
@@ -815,8 +1032,30 @@
       });
       document.getElementById("unlock-note").textContent = minutes === 480 ? "This page stays unlocked on this PC for 8 hours." : "";
     });
+    const dlg = openDialog;
+    let stopWaiting = () => {};
+    if (withPasskey) dlg.back.querySelector("#unlock-pk").onclick = async e => {
+      const pk = e.currentTarget, ok = dlg.back.querySelector("[type=submit]"), msg = dlg.back.querySelector(".msg");
+      if (ok.disabled) return;  // the password is being checked
+      pk.disabled = ok.disabled = true; msg.textContent = "";
+      let link = null, why = "";
+      try {
+        const r = await dialogPost("/web/api/admin/unlock-link", {minutes});
+        if (r.ok) link = webLink((await r.json()).url);
+        else why = await errOf(r);
+      } catch (err) { if (err === SESSION_ENDED) return; }
+      if (openDialog !== dlg) return;
+      if (link) { stopWaiting = waitForPasskey(dlg, link); return; }
+      if (why === "not_admin") return dlg.close({ended: why});
+      if (why === "no_passkey") me.passkey_unlock = false;  // the next dialog leaves the button out
+      pk.disabled = ok.disabled = false; pk.focus();
+      msg.textContent = UNLOCK_ERRORS[why] || GENERIC;
+    };
+    if (error) dlg.back.querySelector(".msg").textContent = error;
     const done = await pending;
+    stopWaiting();
     if (!done) return;
+    if (done.expired) return unlockDialog("The link has expired. Try again.");
     if (done.ended) return endedBy(done.ended);
     if (done.relocked) { if (adm) adm.until = 0; paintAdmin("adm-unlock"); return toast("Locked."); }
     await reloadAdmin("adm-lock");
@@ -961,7 +1200,7 @@
             <button id="adm-open" class="${adm.open ? "on" : ""}" aria-pressed="${adm.open}" ${locked ? "disabled" : ""}>Open</button>
             <button id="adm-closed" class="${adm.open ? "" : "on"}" aria-pressed="${!adm.open}" ${locked ? "disabled" : ""}>Closed</button></div></div></div>
       <div class="card sect"><div class="label">ACCOUNTS</div>${adm.accounts.map(a => accountRow(a, locked)).join("")}</div>`;
-    document.getElementById("adm-unlock")?.addEventListener("click", unlockDialog);
+    document.getElementById("adm-unlock")?.addEventListener("click", () => unlockDialog());
     document.getElementById("adm-lock")?.addEventListener("click", lockNow);
     document.getElementById("adm-open").onclick = () => { if (!adm.open) setSignups(true); };
     document.getElementById("adm-closed").onclick = () => { if (adm.open) setSignups(false); };
@@ -1008,6 +1247,8 @@
       <button class="iconbtn" id="adm-refresh" title="Refresh">${icon("refresh")}</button></div>
       <div id="adm"><div class="placeholder">Loading…</div></div>`);
     document.getElementById("adm-refresh").onclick = async () => { if (await loadAdmin()) { paintAdmin(); toast("Refreshed"); } };
+    // Which passkeys can unlock may have changed on the Settings page.
+    if (me.passkeys_enabled) refreshMe().catch(() => {});
     if ((await loadAdmin()) && onAdminPage()) paintAdmin();
   }
 

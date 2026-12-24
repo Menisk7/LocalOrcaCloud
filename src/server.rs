@@ -208,6 +208,14 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
         }
         None => None,
     };
+    let passkeys = match &cfg.passkeys {
+        Some(origin) => {
+            let passkeys = crate::passkeys::Passkeys::new(origin)?;
+            info!("passkeys on, for {}", passkeys.origin());
+            Some(Arc::new(passkeys))
+        }
+        None => None,
+    };
     let plugins = match cfg.plugins.clone() {
         Some(settings) => Some(Arc::new(plugins::Plugins::new(
             settings,
@@ -241,6 +249,7 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
         password_login: cfg.password_login,
         oidc,
         plugins,
+        passkeys,
     };
     let app = build_router(state).layer(
         TraceLayer::new_for_http()
@@ -320,7 +329,10 @@ pub async fn serve(cfg: Config, ready: Option<oneshot::Sender<(u16, u16)>>) -> a
             ca_port = p;
             let rustls = tls::rustls_config(&paths)?;
             info!("HTTPS listening on 0.0.0.0:{port}");
-            info!("CA download (plain HTTP) on http://{first}:{ca_port}/ca.crt");
+            info!(
+                "CA download (plain HTTP): port {ca_port}, path /ca.crt (if the container publishes \
+                 it on another port, use that one)"
+            );
             info!("CA SHA-256 fingerprint: {fp}");
             tokio::spawn(renew_daily(
                 tls_dir.clone(),

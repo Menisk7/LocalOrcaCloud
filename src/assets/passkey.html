@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LocalOrcaCloud</title>
+<link rel="stylesheet" href="/passkey/app.css">
+<script src="/passkey/app.js" defer></script>
+</head>
+<body>
+<main>
+  <h1>LocalOrcaCloud</h1>
+  <noscript><p>This page needs JavaScript.</p></noscript>
+  <form id="add" hidden>
+    <h2>Add a passkey</h2>
+    <p id="account-row" hidden>For the account <strong id="account"></strong>.</p>
+    <label for="name">Name</label>
+    <input id="name" name="name" maxlength="40" autocomplete="off" placeholder="Laptop, phone, security key" aria-describedby="name-note">
+    <p class="note" id="name-note">So you can tell your passkeys apart later.</p>
+    <button class="submit" id="add-go" type="submit" disabled>Add passkey</button>
+  </form>
+  <div id="sign-in" hidden>
+    <h2>Sign in to OrcaSlicer</h2>
+    <button class="submit" id="sign-in-go" type="button">Sign in with a passkey</button>
+  </div>
+  <div id="unlock" hidden>
+    <h2>Unlock account actions</h2>
+    <div id="unlock-row" hidden>
+      <p>Unlock account actions for <strong id="unlock-account"></strong> for <strong id="unlock-time"></strong>.</p>
+      <p class="note">Only confirm this if you just pressed Unlock in OrcaSlicer.</p>
+    </div>
+    <button class="submit" id="unlock-go" type="button" disabled>Unlock with a passkey</button>
+  </div>
+  <p id="status" role="status"></p>
+  <p id="error" role="alert"></p>
+</main>
+</body>
+</html>

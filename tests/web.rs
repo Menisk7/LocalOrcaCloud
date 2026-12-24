@@ -283,6 +283,62 @@ async fn pane_page_has_two_step_and_admin_ui() {
 }
 
 #[tokio::test]
+async fn pane_page_has_passkeys_card() {
+    let (app, _, _) = test_app();
+    let resp = tower::ServiceExt::oneshot(
+        app.clone(),
+        Request::get("/app/settings").body(Body::empty()).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = String::from_utf8(
+        http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("PASSKEYS"));
+    // Nothing shows, and nothing is requested, unless the server says passkeys are on.
+    assert!(body.contains("me.passkeys_enabled"));
+    assert!(body.contains("/web/api/passkeys"));
+    assert!(body.contains("/web/api/passkeys/link"));
+    assert!(body.contains("/remove"));
+    assert!(body.contains("Add a passkey"));
+    assert!(
+        body.contains("Open this link in your browser on this PC. It works once, for 10 minutes.")
+    );
+    assert!(body.contains("Copy link"));
+    assert!(body.contains("Open in browser"));
+    assert!(body.contains("rel=\"noopener\""));
+}
+
+/// The way a passkey unlocks the Management page shows only for who has one that can.
+#[tokio::test]
+async fn pane_page_unlocks_with_a_passkey() {
+    let (app, _, _) = test_app();
+    let req = Request::get("/app/admin").body(Body::empty()).unwrap();
+    let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
+    let body = http_body_util::BodyExt::collect(resp.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    for text in [
+        "me.passkeys_enabled && me.passkey_unlock",
+        "/web/api/admin/unlock-link",
+        "Use a passkey",
+        "or with your password and code",
+        "Confirm in your browser. This page unlocks by itself.",
+        "The link has expired. Try again.",
+    ] {
+        assert!(body.contains(text), "{text}");
+    }
+}
+
+#[tokio::test]
 async fn cloud_page_has_plugin_ui() {
     let (app, _, _) = test_app();
     let resp = tower::ServiceExt::oneshot(

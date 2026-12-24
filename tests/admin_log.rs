@@ -7,9 +7,13 @@
 
 mod common;
 
-use axum::http::StatusCode;
+use axum::{body::Body, http::Request, http::StatusCode};
 use common::*;
-use localorcacloud::{totp, twostep};
+use localorcacloud::{
+    app::{AppState, build_router},
+    passkeys::Passkeys,
+    totp, twostep,
+};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 
@@ -44,8 +48,14 @@ fn capture_log() -> (Arc<Mutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
 
 #[tokio::test]
 async fn refused_unlocks_are_logged_with_the_username_only() {
-    let (app, state, t) = test_app();
-    let (_, duck, secret) = admin_pane(&app, &state, &t, "duck").await;
+    let (_, state, t) = test_app();
+    let origin = "https://orca.example.org".parse().unwrap();
+    let state = AppState {
+        passkeys: Some(Arc::new(Passkeys::new(&origin).unwrap())),
+        ..state
+    };
+    let app = build_router(state.clone());
+    let (uid, duck, secret) = admin_pane(&app, &state, &t, "duck").await;
     advance(&t, 30_000);
     let code = code_now(&state, &secret);
     // Six digits that are not a valid code right now.
@@ -93,7 +103,57 @@ async fn refused_unlocks_are_logged_with_the_username_only() {
     unlock(&app, &state, &t, &duck, &secret, 5).await;
     assert_eq!(refusals(), 17);
 
+    // The same for a passkey: a link, and an answer that does not pass.
+    let mut key = common::soft_key::SoftKey::new();
+    let pk = state.passkeys.as_ref().unwrap();
+    let login = localorcacloud::accounts::verify_login_by_id(&state.db, &uid, PW).unwrap();
+    let now = (state.clock)();
+    let link = pk.issue_ticket(&state.db, now, &login).unwrap();
+    let (ceremony, _, options) = pk.begin_add(&state.db, now, &link).unwrap();
+    let made = key.create("https://orca.example.org", &options).await;
+    pk.finish_add(&state.db, now, &link, &ceremony, "Key", &made)
+        .unwrap();
+    let mut tickets = Vec::new();
+    for (good, refused) in [(false, 18), (true, 18)] {
+        let body = Some(json!({"minutes": 5}));
+        let req = web_req("POST", "/web/api/admin/unlock-link", &duck, body);
+        let (st, _, v) = call(&app, req).await;
+        assert_eq!(st, StatusCode::OK);
+        let ticket = v["url"].as_str().unwrap().split_once("#t=").unwrap().1;
+        tickets.push(ticket.to_string());
+        let page = |path: &str, body: serde_json::Value| {
+            let req = Request::post(format!("/passkey/api/unlock/{path}"))
+                .header("content-type", "application/json")
+                .header("origin", "https://orca.example.org")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let app = app.clone();
+            async move { call(&app, req).await }
+        };
+        let (_, _, v) = page("begin", json!({"ticket": ticket})).await;
+        let options = serde_json::from_value(json!({"publicKey": v["options"]})).unwrap();
+        let mut answer = key.get("https://orca.example.org", &options).await;
+        if !good {
+            answer.response.signature.reverse();
+        }
+        let body = json!({"ticket": ticket, "ceremony": v["ceremony"], "credential": answer});
+        let before = logged().matches("action=\"unlock\"").count();
+        let (st, _, _) = page("finish", body.clone()).await;
+        assert_eq!(st.is_success(), good);
+        assert_eq!(refusals(), refused);
+        let after = logged().matches("action=\"unlock\"").count();
+        assert_eq!(after - before, usize::from(good));
+        // A link nobody can be found for names nobody.
+        if good {
+            assert_eq!(page("finish", body).await.0, StatusCode::GONE);
+            assert_eq!(refusals(), refused);
+        }
+    }
+
     let text = logged();
+    for ticket in &tickets {
+        assert!(!text.contains(ticket.as_str()), "{text}");
+    }
     for line in text.lines().filter(|l| l.contains("unlock refused")) {
         assert_eq!(line.trim(), "admin unlock refused actor=duck");
     }

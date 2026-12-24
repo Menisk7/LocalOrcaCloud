@@ -29,7 +29,8 @@ docker compose exec localorcacloud /localorcacloud admin revoke-sessions <userna
 `list-users` shows, for every account, the username, display name, id, role,
 and `two-step on` or `two-step off`. `reset-password` prints a new random
 password. `delete-user` removes the account and all its presets.
-`revoke-sessions` signs the person out everywhere.
+`revoke-sessions` signs the person out everywhere. `reset-password` also
+removes the account's [passkeys](passkeys.md).
 
 ## Roles and two-step verification
 

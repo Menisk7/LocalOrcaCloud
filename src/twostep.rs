@@ -257,8 +257,10 @@ pub fn remove(conn: &Connection, user_id: &str) -> rusqlite::Result<Removed> {
         "UPDATE users SET role = 'user' WHERE id = ?1 AND role = 'admin'",
         [user_id],
     )? > 0;
+    // The count also voids an unlock that is under way (see `admin::unlock_in`).
     conn.execute(
-        "UPDATE web_sessions SET elevated_until = 0 WHERE user_id = ?1",
+        "UPDATE web_sessions SET elevated_until = 0, unlock_epoch = unlock_epoch + 1
+         WHERE user_id = ?1",
         [user_id],
     )?;
     Ok(Removed {

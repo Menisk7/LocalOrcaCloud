@@ -6,6 +6,7 @@ pub mod config;
 pub mod db;
 pub mod debug;
 pub mod oidc;
+pub mod passkeys;
 pub mod plugins;
 pub mod proxy;
 pub mod routes;

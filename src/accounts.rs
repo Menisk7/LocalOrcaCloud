@@ -233,7 +233,8 @@ fn username_base(preferred: Option<&str>) -> String {
     }
 }
 
-/// An account whose password `verify_login` has just checked. It keeps the
+/// An account whose password `verify_login` or `verify_login_by_id` has just
+/// checked. It keeps the
 /// stored hash the check was made against, so that what the sign-in does next
 /// can depend on that hash still being the account's (see
 /// `tokens::issue_auth_code_for`). The hash cannot be read outside this crate
@@ -241,11 +242,18 @@ fn username_base(preferred: Option<&str>) -> String {
 pub struct VerifiedLogin {
     pub user: User,
     password_hash: String,
+    two_step_since: Option<i64>,
 }
 
 impl VerifiedLogin {
     pub(crate) fn password_hash(&self) -> &str {
         &self.password_hash
+    }
+
+    /// When two-step verification had been turned on, as of the moment the
+    /// password hash was read. `None` while it was off.
+    pub(crate) fn two_step_since(&self) -> Option<i64> {
+        self.two_step_since
     }
 }
 
@@ -266,17 +274,22 @@ pub fn verify_login(
     let row = {
         let conn = lock(db);
         conn.query_row(
-            "SELECT id, username, display_name, role, password_hash FROM users WHERE username=?",
+            "SELECT id, username, display_name, role, password_hash,
+                    (SELECT enabled_at FROM user_totp WHERE user_id = users.id AND confirmed = 1)
+             FROM users WHERE username=?",
             [&username],
-            |r| Ok((User::from_row(r)?, r.get::<_, String>(4)?)),
+            |r| Ok((User::from_row(r)?, r.get::<_, String>(4)?, r.get(5)?)),
         )
         .optional()?
     };
     match row {
-        Some((user, password_hash)) if verify_hash(&password_hash, password) => Ok(VerifiedLogin {
-            user,
-            password_hash,
-        }),
+        Some((user, password_hash, two_step_since)) if verify_hash(&password_hash, password) => {
+            Ok(VerifiedLogin {
+                user,
+                password_hash,
+                two_step_since,
+            })
+        }
         Some(_) => Err(AccountError::BadCredentials),
         None => {
             verify_hash(dummy_hash(), password);
@@ -302,8 +315,9 @@ pub fn list_users(db: &Db) -> Vec<User> {
 }
 
 /// Replaces the password of `user_id` after checking `current`. Desktop
-/// sessions are kept, so OrcaSlicer stays signed in. `BadCredentials` also
-/// when the password was replaced by someone else while this ran.
+/// sessions and passkeys are kept, so OrcaSlicer stays signed in.
+/// `BadCredentials` also when the password was replaced by someone else while
+/// this ran.
 pub fn change_password(
     db: &Db,
     user_id: &str,
@@ -403,11 +417,13 @@ pub(crate) fn generate_password() -> Result<(String, String), AccountError> {
     Ok((password, hash))
 }
 
-/// Stores `hash` as the password of `user_id` and signs the account out
-/// everywhere. Two-step verification is left as it is. Run it inside a
-/// transaction: a sign-in that checked the old password must find either the
-/// old hash and have its code removed here, or the new hash and get no code
-/// (see `tokens::issue_auth_code_for`).
+/// Stores `hash` as the password of `user_id`, signs the account out
+/// everywhere and removes its passkeys: whoever the reset is meant to keep
+/// out may have added one. Two-step verification is left as it is. Run it
+/// inside a transaction: a sign-in that checked the old password must find
+/// either the old hash and have its code removed here, or the new hash and get
+/// no code (see `tokens::issue_auth_code_for`). A passkey being added at that
+/// moment is kept out the same way (see `passkeys::Passkeys::finish_add`).
 pub(crate) fn replace_password(
     conn: &rusqlite::Connection,
     user_id: &str,
@@ -418,6 +434,7 @@ pub(crate) fn replace_password(
         params![hash, user_id],
     )?;
     sign_out_everywhere(conn, user_id)?;
+    conn.execute("DELETE FROM passkeys WHERE user_id=?", [user_id])?;
     Ok(())
 }
 
@@ -468,8 +485,11 @@ pub(crate) fn set_role_by_id(
         params![role.as_str(), user_id],
     )?;
     if role == Role::User {
+        // The count also voids an unlock that is under way, in case the
+        // account is an admin again before it finishes (see `admin::unlock_in`).
         conn.execute(
-            "UPDATE web_sessions SET elevated_until=0 WHERE user_id=?",
+            "UPDATE web_sessions SET elevated_until=0, unlock_epoch=unlock_epoch+1
+             WHERE user_id=?",
             [user_id],
         )?;
     }
@@ -522,21 +542,36 @@ pub fn disable_two_step(db: &Db, username: &str) -> Result<twostep::Removed, Acc
     Ok(removed)
 }
 
-/// Checks `password` against the account `user_id`.
-pub fn check_password(db: &Db, user_id: &str, password: &str) -> Result<(), AccountError> {
-    let hash: String = lock(db)
+/// Checks `password` against the account `user_id`, for what must depend on
+/// the checked password still being the account's (see `VerifiedLogin`).
+pub fn verify_login_by_id(
+    db: &Db,
+    user_id: &str,
+    password: &str,
+) -> Result<VerifiedLogin, AccountError> {
+    let (user, password_hash, two_step_since) = lock(db)
         .query_row(
-            "SELECT password_hash FROM users WHERE id=?",
+            "SELECT id, username, display_name, role, password_hash,
+                    (SELECT enabled_at FROM user_totp WHERE user_id = users.id AND confirmed = 1)
+             FROM users WHERE id=?",
             [user_id],
-            |r| r.get(0),
+            |r| Ok((User::from_row(r)?, r.get::<_, String>(4)?, r.get(5)?)),
         )
         .optional()?
         .ok_or(AccountError::NotFound)?;
-    if verify_hash(&hash, password) {
-        Ok(())
-    } else {
-        Err(AccountError::BadCredentials)
+    if !verify_hash(&password_hash, password) {
+        return Err(AccountError::BadCredentials);
     }
+    Ok(VerifiedLogin {
+        user,
+        password_hash,
+        two_step_since,
+    })
+}
+
+/// Checks `password` against the account `user_id`.
+pub fn check_password(db: &Db, user_id: &str, password: &str) -> Result<(), AccountError> {
+    verify_login_by_id(db, user_id, password).map(drop)
 }
 
 pub fn revoke_sessions(db: &Db, username: &str) -> Result<usize, AccountError> {

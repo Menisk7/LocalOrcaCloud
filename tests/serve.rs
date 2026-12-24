@@ -16,6 +16,7 @@ fn cfg(dir: &std::path::Path, tls: TlsMode) -> Config {
         password_login: true,
         oidc: None,
         plugins: None,
+        passkeys: None,
     }
 }
 

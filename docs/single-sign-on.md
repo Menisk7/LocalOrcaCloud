@@ -31,9 +31,16 @@ keep its provider account out, so remove people at the provider.
 Signing in through the provider skips LocalOrcaCloud's own two-step
 verification, so set up passkeys or two-step verification at the provider.
 
-Accounts created this way have a random password nobody knows. Changing the
-password, two-step verification and unlocking the admin page all ask for it, so
-use `reset-password` (see [admin commands](admin.md#accounts)) if someone needs those.
+Accounts created this way have a random password nobody knows. These ask for
+that password:
+
+- changing the password
+- turning two-step verification on or off
+- adding or removing a [passkey](passkeys.md)
+- unlocking the Management page, unless you use a passkey
+
+If someone needs one of them, set a new password with `reset-password` (see
+[admin commands](admin.md#accounts)).
 
 ## Set up the provider
 
@@ -66,6 +73,6 @@ The issuer is then `https://<kanidm>/oauth2/openid/orcacloud`.
 | `LOC_OIDC_CLIENT_ID` | The client ID |
 | `LOC_OIDC_CLIENT_SECRET` | The client secret, or use `LOC_OIDC_CLIENT_SECRET_FILE` |
 | `LOC_OIDC_CLIENT_SECRET_FILE` | A file holding the client secret |
-| `LOC_PUBLIC_URL` | The URL OrcaSlicer uses for this server, e.g. `https://orca.example.org` |
+| `LOC_PUBLIC_URL` | The URL OrcaSlicer uses for this server, e.g. `https://orca.example.org`. [Passkeys](passkeys.md) use the same setting |
 | `LOC_OIDC_NAME` | The name on the sign-in button. Default `single sign-on` |
 | `LOC_PASSWORD_LOGIN` | `off` hides password sign-in and sign-up. Default `on`. Only allowed with single sign-on |

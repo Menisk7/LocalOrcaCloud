@@ -11,7 +11,7 @@
 use crate::accounts::{self, AccountError, Role, User};
 use crate::db::{self, Db};
 use crate::{settings, twostep};
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 /// The lengths an unlock can have, in minutes.
 pub const UNLOCK_MINUTES: [i64; 4] = [5, 10, 15, 480];
@@ -94,20 +94,7 @@ pub fn unlock_epoch(db: &Db, token_hash: &str) -> rusqlite::Result<i64> {
 
 /// The second step: unlocks the account actions of the pane session
 /// `token_hash` for `minutes` and returns the time the unlock ends. The
-/// caller has checked the password and the code.
-///
-/// Checking the password takes a while, and a `lock` that arrives in that
-/// time was asked for after this unlock, so it has to win. Every `lock`
-/// counts the session's `unlock_epoch` up, and the unlock is written only
-/// while the count is still `epoch`, the one `unlock_epoch` read in the first
-/// step; otherwise this is `Locked` and nothing is written. Comparing
-/// `elevated_until` instead would miss a lock that came after another unlock:
-/// it is 0 before and after the two. Unlocks do not count up: of two that
-/// overlap, each let in by its own password and code, the later write stands.
-///
-/// `NotAdmin`, with nothing unlocked, when the session is gone or its account
-/// is no longer an admin with two-step verification: either can happen while
-/// the password is being checked, and both are read here, at the end.
+/// caller has checked the password and the code. See `unlock_in`.
 pub fn unlock(
     db: &Db,
     now_ms: i64,
@@ -115,31 +102,72 @@ pub fn unlock(
     epoch: i64,
     minutes: i64,
 ) -> Result<i64, AdminError> {
-    debug_assert!(UNLOCK_MINUTES.contains(&minutes));
-    let until = now_ms + minutes * 60_000;
     let mut conn = db::lock(db);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let current: Option<i64> = tx
+    let until = unlock_in(&tx, now_ms, None, token_hash, epoch, minutes)?;
+    tx.commit()?;
+    Ok(until)
+}
+
+/// Unlocks in the caller's transaction, which the caller commits: the one
+/// place that decides whether an unlock may be written, for the password and
+/// for a passkey.
+///
+/// Checking who asks takes a while, and a `lock` that arrives in that time
+/// was asked for after this unlock, so it has to win. Every `lock` counts the
+/// session's `unlock_epoch` up, and the unlock is written only while the
+/// count is still `epoch`, the one `unlock_epoch` read in the first step;
+/// otherwise this is `Locked` and nothing is written. Comparing
+/// `elevated_until` instead would miss a lock that came after another unlock:
+/// it is 0 before and after the two. Unlocks do not count up: of two that
+/// overlap, each let in by its own check, the later write stands.
+///
+/// `NotAdmin`, with nothing unlocked, when the session is gone or its account
+/// is no longer an admin with two-step verification: either can happen in
+/// the meantime, and both are read here, at the end. The same when `owner`
+/// names an account and the session belongs to another one.
+pub fn unlock_in(
+    tx: &Transaction,
+    now_ms: i64,
+    owner: Option<&str>,
+    token_hash: &str,
+    epoch: i64,
+    minutes: i64,
+) -> Result<i64, AdminError> {
+    debug_assert!(UNLOCK_MINUTES.contains(&minutes));
+    check_unlock(tx, now_ms, owner, token_hash, epoch)?;
+    let until = now_ms + minutes * 60_000;
+    tx.execute(
+        "UPDATE web_sessions SET elevated_until = ?1 WHERE token_hash = ?2",
+        params![until, token_hash],
+    )?;
+    Ok(until)
+}
+
+/// Whether an unlock of the pane session `token_hash` that began at `epoch`
+/// may still go through; the errors are those of `unlock_in`.
+pub fn check_unlock(
+    conn: &Connection,
+    now_ms: i64,
+    owner: Option<&str>,
+    token_hash: &str,
+    epoch: i64,
+) -> Result<(), AdminError> {
+    let current: Option<i64> = conn
         .query_row(
             "SELECT s.unlock_epoch FROM web_sessions s
              JOIN users u ON u.id = s.user_id AND u.role = 'admin'
              JOIN user_totp t ON t.user_id = u.id AND t.confirmed = 1
-             WHERE s.token_hash = ?1",
-            [token_hash],
+             WHERE s.token_hash = ?1 AND s.expires_at >= ?2
+               AND (?3 IS NULL OR s.user_id = ?3)",
+            params![token_hash, now_ms, owner],
             |r| r.get(0),
         )
         .optional()?;
     match current {
         None => Err(AdminError::NotAdmin),
         Some(current) if current != epoch => Err(AdminError::Locked),
-        Some(_) => {
-            tx.execute(
-                "UPDATE web_sessions SET elevated_until = ?1 WHERE token_hash = ?2",
-                params![until, token_hash],
-            )?;
-            tx.commit()?;
-            Ok(until)
-        }
+        Some(_) => Ok(()),
     }
 }
 
@@ -253,9 +281,9 @@ pub fn set_role(
 }
 
 /// Gives the target a new random password and signs it out everywhere. The
-/// password is returned and stored nowhere else; two-step verification stays
-/// as it is. Hashing the new password takes a while, so the time the unlock
-/// is checked at is read from `now` after it.
+/// password is returned and stored nowhere else. Its passkeys are removed;
+/// two-step verification stays as it is. Hashing the new password takes a
+/// while, so the time the unlock is checked at is read from `now` after it.
 pub fn reset_password(
     db: &Db,
     actor_id: &str,

@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 pub mod fake_github;
+pub mod soft_key;
 
 use axum::{
     Router,
@@ -39,6 +40,7 @@ pub fn test_app() -> (Router, AppState, Arc<AtomicI64>) {
         password_login: true,
         oidc: None,
         plugins: None,
+        passkeys: None,
     };
     (build_router(state.clone()), state, t)
 }
