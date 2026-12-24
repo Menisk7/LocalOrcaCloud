@@ -1,14 +1,17 @@
 //! Passkeys in the system browser: the page OrcaSlicer opens to sign in, the
-//! page a link from the OrcaCloud tab opens to add one, and the API behind
-//! both. They work only at the address in `LOC_PUBLIC_URL`. The tab's own
-//! calls to list, add and remove passkeys are here as well.
+//! pages that links from the OrcaCloud tab open to add one or to unlock the
+//! account actions with one, and the API behind them. They work only at the
+//! address in `LOC_PUBLIC_URL`. The tab's own calls to list, add and remove
+//! passkeys and to make those links are here as well.
 
 use crate::{
     accounts::{User, VerifiedLogin},
+    admin,
     app::{AppState, blocking, internal_error},
     debug,
-    passkeys::{self, MAX_PER_ACCOUNT, OrcaSignIn, PasskeyError, Passkeys},
+    passkeys::{self, MAX_PER_ACCOUNT, OrcaSignIn, PasskeyError, Passkeys, UnlockRequest},
     routes::{
+        admin::{AdminUser, log_action, log_refused_unlock},
         login::{client_ip, read_json, too_many, valid_challenge},
         oidc::loopback,
         web::{WebUser, code_error, err, pane_login},
@@ -18,7 +21,7 @@ use crate::{
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{FromRequestParts, Path, Request, State},
+    extract::{FromRequest, FromRequestParts, Path, Request, State},
     http::{HeaderMap, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -44,12 +47,16 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/passkey/add", get(add_page))
         .route("/passkey/sign-in", get(sign_in_page))
+        .route("/passkey/unlock", get(unlock_page))
         .route("/passkey/app.js", get(script))
         .route("/passkey/app.css", get(style))
         .route("/passkey/api/add/begin", post(add_begin))
         .route("/passkey/api/add/finish", post(add_finish))
         .route("/passkey/api/sign-in/begin", post(sign_in_begin))
         .route("/passkey/api/sign-in/finish", post(sign_in_finish))
+        .route("/passkey/api/unlock/begin", post(unlock_begin))
+        .route("/passkey/api/unlock/finish", post(unlock_finish))
+        .route("/web/api/admin/unlock-link", post(unlock_link))
         .route("/web/api/passkeys", get(list))
         .route("/web/api/passkeys/link", post(link))
         .route("/web/api/passkeys/{id}/remove", post(remove))
@@ -93,6 +100,11 @@ async fn add_page(_: On) -> Response {
 
 async fn sign_in_page(_: On) -> Response {
     debug::step(|| "opened the page to sign in with a passkey".into());
+    asset("text/html; charset=utf-8", PAGE)
+}
+
+async fn unlock_page(_: On) -> Response {
+    debug::step(|| "opened a link to unlock account actions".into());
     asset("text/html; charset=utf-8", PAGE)
 }
 
@@ -148,6 +160,13 @@ fn no_store(body: serde_json::Value) -> Response {
 /// Maps a failed step to its response. `doing` starts the debug line.
 fn refused(doing: &'static str, e: PasskeyError) -> Response {
     let (status, code, why, fix) = match e {
+        PasskeyError::Expired if doing == UNLOCKING => (
+            StatusCode::GONE,
+            "expired",
+            "it took too long, or the link was used before".to_string(),
+            "Press Unlock in the OrcaCloud tab again. A link works for 5 minutes, once, and only \
+             until a newer one is made.",
+        ),
         PasskeyError::Expired => (
             StatusCode::GONE,
             "expired",
@@ -173,6 +192,22 @@ fn refused(doing: &'static str, e: PasskeyError) -> Response {
             "this passkey is already stored".into(),
             "",
         ),
+        PasskeyError::NoLongerOpen => (
+            StatusCode::CONFLICT,
+            "no_longer_open",
+            "since the link was made, the page was locked or signed out, or the account is no \
+             longer an admin with two-step verification"
+                .into(),
+            "Press Unlock in the OrcaCloud tab again.",
+        ),
+        PasskeyError::Unknown if doing == UNLOCKING => (
+            StatusCode::UNAUTHORIZED,
+            "unknown_passkey",
+            "the passkey is not one of this account, was removed, or was used elsewhere at the \
+             same moment"
+                .into(),
+            "Try again with a passkey of this account, or unlock with the password and a code.",
+        ),
         PasskeyError::Unknown => (
             StatusCode::UNAUTHORIZED,
             "unknown_passkey",
@@ -194,6 +229,7 @@ fn refused(doing: &'static str, e: PasskeyError) -> Response {
 
 const ADDING: &str = "adding a passkey";
 const SIGNING_IN: &str = "signing in with a passkey";
+const UNLOCKING: &str = "unlocking account actions with a passkey";
 
 #[derive(Deserialize)]
 struct AddBegin {
@@ -466,5 +502,146 @@ async fn remove(
         Ok(Ok(false)) => err(StatusCode::NOT_FOUND, "not_found"),
         Ok(Err(e)) => store_error(e),
         Err(r) => r,
+    }
+}
+
+#[derive(Deserialize)]
+struct UnlockLinkBody {
+    minutes: i64,
+}
+
+/// `POST /web/api/admin/unlock-link {minutes}` → the link that unlocks this
+/// pane session for that long, once a passkey of the account confirms it.
+async fn unlock_link(
+    On(pk): On,
+    State(st): State<AppState>,
+    AdminUser(s): AdminUser,
+    req: Request,
+) -> Response {
+    let ip = client_ip(&req);
+    let body = match Bytes::from_request(req, &st).await {
+        Ok(b) => b,
+        Err(r) => return r.into_response(),
+    };
+    let minutes = match serde_json::from_slice::<UnlockLinkBody>(&body) {
+        Ok(b) if admin::UNLOCK_MINUTES.contains(&b.minutes) => b.minutes,
+        _ => return err(StatusCode::BAD_REQUEST, "invalid_request"),
+    };
+    let now = (st.clock)();
+    if !st.login_limiter.begin_admit(&ip, now) {
+        return too_many();
+    }
+    let (db, origin) = (st.db.clone(), pk.origin());
+    let made = blocking(move || {
+        if !twostep::is_enabled(&db, &s.user.id)? {
+            return Ok(Err("totp_not_set_up"));
+        }
+        if !passkeys::has_any(&db, &s.user.id)? {
+            return Ok(Err("no_passkey"));
+        }
+        let request = UnlockRequest {
+            epoch: admin::unlock_epoch(&db, &s.token_hash)?,
+            user_id: s.user.id,
+            token_hash: s.token_hash,
+            minutes,
+        };
+        Ok::<_, rusqlite::Error>(Ok(pk.issue_unlock_ticket(now, request)))
+    })
+    .await;
+    match made {
+        Ok(Ok(Ok(Ok(ticket)))) => {
+            debug::step(|| "made a link to unlock account actions with a passkey".into());
+            no_store(json!({"url": format!("{origin}/passkey/unlock#t={ticket}")}))
+        }
+        Ok(Ok(Ok(Err(e)))) => refused(UNLOCKING, e),
+        Ok(Ok(Err(code))) => err(StatusCode::CONFLICT, code),
+        Ok(Err(e)) => store_error(e),
+        Err(r) => r,
+    }
+}
+
+#[derive(Deserialize)]
+struct UnlockBegin {
+    ticket: String,
+}
+
+async fn unlock_begin(On(pk): On, State(st): State<AppState>, req: Request) -> Response {
+    let ip = client_ip(&req);
+    let b: UnlockBegin = match read_own(&pk, req).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let now = (st.clock)();
+    if !st.login_limiter.begin_admit(&ip, now) {
+        return too_many();
+    }
+    let db = st.db.clone();
+    match blocking(move || pk.begin_unlock(&db, now, &b.ticket)).await {
+        Ok(Ok(started)) => {
+            debug::user(&started.username);
+            debug::step(|| {
+                "is asked by the browser for a passkey to unlock account actions".into()
+            });
+            no_store(json!({
+                "ceremony": started.ceremony,
+                "username": started.username,
+                "minutes": started.minutes,
+                "options": started.options.public_key,
+            }))
+        }
+        Ok(Err(e)) => refused(UNLOCKING, e),
+        Err(r) => r,
+    }
+}
+
+/// How long to unlock is not asked here: that was settled with the link.
+#[derive(Deserialize)]
+struct UnlockFinish {
+    ticket: String,
+    ceremony: String,
+    credential: PublicKeyCredential,
+}
+
+async fn unlock_finish(On(pk): On, State(st): State<AppState>, req: Request) -> Response {
+    let ip = client_ip(&req);
+    let b: UnlockFinish = match read_own(&pk, req).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let now = (st.clock)();
+    let (db, limiter) = (st.db.clone(), st.login_limiter.clone());
+    let done = blocking(move || {
+        // Read before the link is used up. Nobody for a link that is not live.
+        let user = pk.unlocker(&db, now, &b.ticket);
+        // Counted before it is checked, like a sign-in.
+        if !limiter.passkey_admit(&ip, now) {
+            return (user, None);
+        }
+        let done = pk.finish_unlock(&db, now, &b.ticket, &b.ceremony, &b.credential);
+        if done.is_ok() {
+            limiter.passkey_forgive(&ip, now);
+        }
+        (user, Some(done))
+    })
+    .await;
+    let (user, done) = match done {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    if let Some(user) = &user {
+        debug::user(&user.username);
+        match &done {
+            Some(Ok(())) => log_action(user, "unlock", &user.username),
+            Some(Err(PasskeyError::Internal)) => {}
+            _ => log_refused_unlock(user),
+        }
+    }
+    match done {
+        Some(Ok(())) => {
+            debug::step(|| "unlocked account actions with a passkey".into());
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Some(Err(e)) => refused(UNLOCKING, e),
+        None => too_many(),
     }
 }

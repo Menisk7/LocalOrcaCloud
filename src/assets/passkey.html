@@ -23,6 +23,14 @@
     <h2>Sign in to OrcaSlicer</h2>
     <button class="submit" id="sign-in-go" type="button">Sign in with a passkey</button>
   </div>
+  <div id="unlock" hidden>
+    <h2>Unlock account actions</h2>
+    <div id="unlock-row" hidden>
+      <p>Unlock account actions for <strong id="unlock-account"></strong> for <strong id="unlock-time"></strong>.</p>
+      <p class="note">Only confirm this if you just pressed Unlock in OrcaSlicer.</p>
+    </div>
+    <button class="submit" id="unlock-go" type="button" disabled>Unlock with a passkey</button>
+  </div>
   <p id="status" role="status"></p>
   <p id="error" role="alert"></p>
 </main>

@@ -4,8 +4,9 @@
 //! whose role is `admin` right now (`AdminUser`); the role is read from the
 //! database on each request. Looking at the account list, locking, and
 //! signing an account out need no more than that. Everything that changes an
-//! account or the server needs a session that was unlocked with the password
-//! and a two-step code a short while ago (`UnlockedAdmin`).
+//! account or the server needs a session that was unlocked a short while ago
+//! (`UnlockedAdmin`), with the password and a two-step code (`unlock`) or with
+//! a passkey (`routes::passkeys`).
 
 use crate::accounts::{self, Role, User};
 use crate::admin::{self, AdminError};
@@ -97,15 +98,16 @@ fn admin_error(e: AdminError) -> Response {
 
 /// One log line per admin action that went through. Usernames only: nothing
 /// that was typed or generated belongs here.
-fn log_action(actor: &User, action: &str, subject: &str) {
+pub(crate) fn log_action(actor: &User, action: &str, subject: &str) {
     tracing::info!(actor = %actor.username, action, subject = %subject, "admin action");
 }
 
 /// One log line per unlock that was refused: a wrong password or code, codes
-/// locked after too many wrong ones, or too many password attempts. It names
+/// locked after too many wrong ones, too many password attempts, or a passkey
+/// that did not unlock. It names
 /// the admin and nothing else; which of these it was shows in the status the
 /// same request is answered with.
-fn log_refused_unlock(actor: &User) {
+pub(crate) fn log_refused_unlock(actor: &User) {
     tracing::info!(actor = %actor.username, "admin unlock refused");
 }
 

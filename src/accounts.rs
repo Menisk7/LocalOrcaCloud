@@ -473,8 +473,11 @@ pub(crate) fn set_role_by_id(
         params![role.as_str(), user_id],
     )?;
     if role == Role::User {
+        // The count also voids an unlock that is under way, in case the
+        // account is an admin again before it finishes (see `admin::unlock_in`).
         conn.execute(
-            "UPDATE web_sessions SET elevated_until=0 WHERE user_id=?",
+            "UPDATE web_sessions SET elevated_until=0, unlock_epoch=unlock_epoch+1
+             WHERE user_id=?",
             [user_id],
         )?;
     }

@@ -13,10 +13,10 @@ use common::soft_key::SoftKey;
 use common::*;
 use http_body_util::BodyExt;
 use localorcacloud::{
-    accounts,
+    accounts, admin,
     app::{AppState, build_router},
     db::lock,
-    passkeys::{CEREMONY_TTL_MS, MAX_PER_ACCOUNT, Passkeys},
+    passkeys::{CEREMONY_TTL_MS, MAX_PER_ACCOUNT, Passkeys, UNLOCK_TTL_MS},
 };
 use serde_json::{Value, json};
 use std::{
@@ -28,6 +28,7 @@ use webauthn_rs::prelude::Url;
 
 const ORIGIN: &str = "https://orca.example.org";
 const PW: &str = "correct horse battery";
+const UNLOCK_LINK: &str = "/web/api/admin/unlock-link";
 const LOOPBACK: &str = "http://localhost:13618/callback";
 
 fn passkey_app() -> (Router, AppState, Arc<AtomicI64>) {
@@ -148,18 +149,26 @@ async fn rows(app: &Router, cookie: &str) -> Vec<Value> {
 
 #[tokio::test]
 async fn off_means_not_found() {
-    let (app, state, _) = test_app();
+    let (app, state, t) = test_app();
     let (_, cookie) = pane_session(&app, &state, "duck").await;
     for uri in [
         "/passkey/add",
         "/passkey/sign-in",
+        "/passkey/unlock",
         "/passkey/app.js",
         "/passkey/app.css",
         "/web/api/passkeys",
     ] {
         assert_eq!(call(&app, get(uri)).await.0, StatusCode::NOT_FOUND, "{uri}");
     }
-    for path in ["add/begin", "add/finish", "sign-in/begin", "sign-in/finish"] {
+    for path in [
+        "add/begin",
+        "add/finish",
+        "sign-in/begin",
+        "sign-in/finish",
+        "unlock/begin",
+        "unlock/finish",
+    ] {
         let (st, _) = api(&app, path, from_orca()).await;
         assert_eq!(st, StatusCode::NOT_FOUND, "{path}");
     }
@@ -169,6 +178,11 @@ async fn off_means_not_found() {
             let got = pane(&app, uri, cookie, json!({"password": PW})).await;
             assert_eq!(got, refused(StatusCode::NOT_FOUND, "not_found"), "{uri}");
         }
+    }
+    let (_, admins, _) = admin_pane(&app, &state, &t, "teal").await;
+    for cookie in [admins.as_str(), cookie.as_str(), "loc_web=none"] {
+        let got = pane(&app, UNLOCK_LINK, cookie, json!({"minutes": 5})).await;
+        assert_eq!(got, refused(StatusCode::NOT_FOUND, "not_found"));
     }
 }
 
@@ -483,7 +497,14 @@ async fn bad_loopback_is_refused() {
 #[tokio::test]
 async fn bodies_are_limited() {
     let (app, _, _) = passkey_app();
-    for path in ["add/begin", "add/finish", "sign-in/begin", "sign-in/finish"] {
+    for path in [
+        "add/begin",
+        "add/finish",
+        "sign-in/begin",
+        "sign-in/finish",
+        "unlock/begin",
+        "unlock/finish",
+    ] {
         assert_eq!(
             api(&app, path, json!({"x": "x".repeat(64 * 1024)})).await,
             refused(StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
@@ -510,7 +531,11 @@ async fn text(app: &Router, uri: &str) -> (HeaderMap, String) {
 #[tokio::test]
 async fn page_headers() {
     let (app, _, _) = passkey_app();
-    for uri in ["/passkey/add", "/passkey/sign-in?code_challenge=x&state=y"] {
+    for uri in [
+        "/passkey/add",
+        "/passkey/sign-in?code_challenge=x&state=y",
+        "/passkey/unlock",
+    ] {
         let (h, body) = text(&app, uri).await;
         for (name, value) in [
             ("content-type", "text/html; charset=utf-8"),
@@ -684,5 +709,269 @@ async fn config_and_me_report_passkeys() {
         let (_, cookie) = pane_session(&app, &state, "duck").await;
         let (_, _, me) = call(&app, web_req("GET", "/web/api/me", &cookie, None)).await;
         assert_eq!(me["passkeys_enabled"], json!(on));
+        assert_eq!(me.get("has_passkey"), on.then(|| json!(false)).as_ref());
     }
+}
+
+/// An admin `duck` with a passkey: the pane cookie and the key.
+async fn admin_with_key(app: &Router, state: &AppState, t: &Arc<AtomicI64>) -> (String, SoftKey) {
+    let (_, cookie, secret) = admin_pane(app, state, t, "duck").await;
+    let proof = json!({"password": PW, "code": code_now(state, &secret)});
+    let key = add(app, &cookie, proof).await;
+    (cookie, key)
+}
+
+/// The ticket in a fresh link that unlocks the pane `cookie`.
+async fn unlock_ticket(app: &Router, cookie: &str, minutes: i64) -> String {
+    let req = web_req(
+        "POST",
+        UNLOCK_LINK,
+        cookie,
+        Some(json!({"minutes": minutes})),
+    );
+    let (st, h, v) = call(app, req).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(h["cache-control"], "no-store");
+    let url = v["url"].as_str().unwrap();
+    let ticket = url
+        .strip_prefix("https://orca.example.org/passkey/unlock#t=")
+        .unwrap_or_else(|| panic!("{url}"));
+    assert!(ticket.len() >= 32);
+    ticket.to_string()
+}
+
+/// Opens the link and answers, up to what the page sends last.
+async fn answer_unlock(app: &Router, key: &mut SoftKey, ticket: &str) -> Value {
+    let (st, h, v) = call(app, browser("unlock/begin", &json!({"ticket": ticket}))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(h["cache-control"], "no-store");
+    let options = serde_json::from_value(json!({"publicKey": v["options"]})).unwrap();
+    let credential = key.get(ORIGIN, &options).await;
+    json!({"ticket": ticket, "ceremony": v["ceremony"], "credential": credential})
+}
+
+async fn me(app: &Router, cookie: &str) -> Value {
+    let (st, _, v) = call(app, web_req("GET", "/web/api/me", cookie, None)).await;
+    assert_eq!(st, StatusCode::OK);
+    v
+}
+
+async fn close_signups(app: &Router, cookie: &str) -> (StatusCode, Value) {
+    pane(app, "/web/api/admin/signup", cookie, json!({"open": false})).await
+}
+
+#[tokio::test]
+async fn unlock_with_a_passkey_opens_the_admin_actions() {
+    let (app, state, t) = passkey_app();
+    let (_, cookie, secret) = admin_pane(&app, &state, &t, "duck").await;
+    let other = another_pane(&app, &state, "duck").await;
+    assert_eq!(me(&app, &cookie).await["has_passkey"], json!(false));
+    let proof = json!({"password": PW, "code": code_now(&state, &secret)});
+    let mut key = add(&app, &cookie, proof).await;
+    assert_eq!(me(&app, &cookie).await["has_passkey"], json!(true));
+
+    let locked = refused(StatusCode::FORBIDDEN, "locked");
+    let ticket = unlock_ticket(&app, &cookie, 10).await;
+    let (st, v) = api(&app, "unlock/begin", json!({"ticket": ticket})).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        (&v["username"], &v["minutes"]),
+        (&json!("duck"), &json!(10))
+    );
+    assert_eq!(v["options"]["userVerification"], "required");
+    assert_eq!(
+        v["options"]["allowCredentials"].as_array().unwrap().len(),
+        1
+    );
+    // Opening the page unlocks nothing.
+    assert_eq!(close_signups(&app, &cookie).await, locked);
+
+    let body = answer_unlock(&app, &mut key, &ticket).await;
+    let done = api(&app, "unlock/finish", body.clone()).await;
+    assert_eq!(done, (StatusCode::NO_CONTENT, Value::Null));
+    let until = json!(NOW_MS + 30_000 + 600_000);
+    assert_eq!(me(&app, &cookie).await["elevated_until"], until);
+    assert_eq!(close_signups(&app, &cookie).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(close_signups(&app, &other).await, locked);
+
+    // Nothing of it works twice.
+    let expired = refused(StatusCode::GONE, "expired");
+    assert_eq!(api(&app, "unlock/finish", body).await, expired);
+    let again = api(&app, "unlock/begin", json!({"ticket": ticket})).await;
+    assert_eq!(again, expired);
+    advance(&t, 600_000);
+    assert_eq!(close_signups(&app, &cookie).await, locked);
+}
+
+#[tokio::test]
+async fn unlock_minutes_come_only_from_the_link() {
+    let (app, state, t) = passkey_app();
+    let (cookie, mut key) = admin_with_key(&app, &state, &t).await;
+    let ticket = unlock_ticket(&app, &cookie, 5).await;
+    let (_, v) = api(
+        &app,
+        "unlock/begin",
+        json!({"ticket": ticket, "minutes": 480}),
+    )
+    .await;
+    assert_eq!(v["minutes"], json!(5));
+    let mut body = answer_unlock(&app, &mut key, &ticket).await;
+    body["minutes"] = json!(480);
+    let (st, _) = api(&app, "unlock/finish", body).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let until = json!((state.clock)() + 300_000);
+    assert_eq!(me(&app, &cookie).await["elevated_until"], until);
+}
+
+#[tokio::test]
+async fn unlock_link_needs_an_admin_two_step_and_a_passkey() {
+    let (app, state, t) = passkey_app();
+    let link = |cookie: String, body: Value| {
+        let app = app.clone();
+        async move { pane(&app, UNLOCK_LINK, &cookie, body).await }
+    };
+    let five = json!({"minutes": 5});
+    let (_, user) = pane_session(&app, &state, "mallard").await;
+    let signed_out = refused(StatusCode::UNAUTHORIZED, "signed_out");
+    assert_eq!(link("loc_web=none".into(), five.clone()).await, signed_out);
+    let not_admin = refused(StatusCode::FORBIDDEN, "not_admin");
+    assert_eq!(link(user, five.clone()).await, not_admin);
+
+    let (_, cookie, secret) = admin_pane(&app, &state, &t, "duck").await;
+    let mut req = web_req("POST", UNLOCK_LINK, &cookie, Some(five.clone()));
+    req.headers_mut().remove("x-loc-web");
+    let (st, _, v) = call(&app, req).await;
+    assert_eq!((st, v), refused(StatusCode::FORBIDDEN, "missing_header"));
+    let invalid = refused(StatusCode::BAD_REQUEST, "invalid_request");
+    for body in [
+        json!({}),
+        json!([]),
+        json!({"minutes": 0}),
+        json!({"minutes": -5}),
+        json!({"minutes": 6}),
+        json!({"minutes": 100_000}),
+        json!({"minutes": "5"}),
+        Value::Null,
+    ] {
+        assert_eq!(link(cookie.clone(), body.clone()).await, invalid, "{body}");
+    }
+    let no_passkey = refused(StatusCode::CONFLICT, "no_passkey");
+    assert_eq!(link(cookie.clone(), five.clone()).await, no_passkey);
+    let proof = json!({"password": PW, "code": code_now(&state, &secret)});
+    add(&app, &cookie, proof).await;
+    for minutes in admin::UNLOCK_MINUTES {
+        unlock_ticket(&app, &cookie, minutes).await;
+    }
+    // An admin whose two-step row is lost (never through the server).
+    lock(&state.db)
+        .execute("DELETE FROM user_totp", [])
+        .unwrap();
+    let not_set_up = refused(StatusCode::CONFLICT, "totp_not_set_up");
+    assert_eq!(link(cookie, five).await, not_set_up);
+}
+
+#[tokio::test]
+async fn unlock_is_refused_from_another_origin() {
+    let (app, state, t) = passkey_app();
+    let (cookie, mut key) = admin_with_key(&app, &state, &t).await;
+    let ticket = unlock_ticket(&app, &cookie, 5).await;
+    let body = answer_unlock(&app, &mut key, &ticket).await;
+    for path in ["unlock/begin", "unlock/finish"] {
+        for origin in ["https://evil.example.net", "https://192.0.2.7", "null"] {
+            let mut req = browser(path, &body);
+            req.headers_mut().insert("origin", origin.parse().unwrap());
+            let (st, _, v) = call(&app, req).await;
+            assert_eq!(st, StatusCode::FORBIDDEN);
+            assert_eq!(v, json!({"error": "wrong_origin", "origin": ORIGIN}));
+        }
+        let mut req = browser(path, &body);
+        req.headers_mut()
+            .insert(header::CONTENT_TYPE, "text/plain".parse().unwrap());
+        assert_eq!(call(&app, req).await.0, StatusCode::FORBIDDEN);
+    }
+    let (st, _) = api(&app, "unlock/finish", body).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn unlock_link_is_void_after_lock_now_and_reset() {
+    let (app, state, t) = passkey_app();
+    let (cookie, mut key) = admin_with_key(&app, &state, &t).await;
+    let closed = refused(StatusCode::CONFLICT, "no_longer_open");
+    let ticket = unlock_ticket(&app, &cookie, 480).await;
+    let body = answer_unlock(&app, &mut key, &ticket).await;
+    let (st, _) = pane(&app, "/web/api/admin/lock", &cookie, json!({})).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(api(&app, "unlock/finish", body).await, closed);
+    let again = api(&app, "unlock/begin", json!({"ticket": ticket})).await;
+    assert_eq!(again, closed);
+    assert_eq!(me(&app, &cookie).await["elevated_until"], json!(0));
+
+    let ticket = unlock_ticket(&app, &cookie, 480).await;
+    let body = answer_unlock(&app, &mut key, &ticket).await;
+    accounts::reset_password(&state.db, "duck").unwrap();
+    assert_eq!(api(&app, "unlock/finish", body).await, closed);
+}
+
+#[tokio::test]
+async fn an_old_unlock_link_is_refused() {
+    let (app, state, t) = passkey_app();
+    let (cookie, _) = admin_with_key(&app, &state, &t).await;
+    let ticket = unlock_ticket(&app, &cookie, 5).await;
+    advance(&t, UNLOCK_TTL_MS);
+    for ticket in [ticket.as_str(), "", "made up"] {
+        assert_eq!(
+            api(&app, "unlock/begin", json!({"ticket": ticket})).await,
+            refused(StatusCode::GONE, "expired")
+        );
+    }
+}
+
+#[tokio::test]
+async fn unlocking_is_rate_limited() {
+    let (app, state, t) = passkey_app();
+    let (cookie, mut key) = admin_with_key(&app, &state, &t).await;
+    let (one, two) = ([192, 0, 2, 1], [192, 0, 2, 2]);
+    let too_many = refused(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts");
+    let link_from = |ip: [u8; 4]| {
+        let mut req = web_req("POST", UNLOCK_LINK, &cookie, Some(json!({"minutes": 5})));
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((ip, 4000))));
+        let app = app.clone();
+        async move {
+            let (st, _, v) = call(&app, req).await;
+            (st, v)
+        }
+    };
+    let ticket = json!({"ticket": unlock_ticket(&app, &cookie, 5).await});
+    for _ in 0..15 {
+        let (st, _) = api_from(&app, one, "unlock/begin", &ticket).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = api_from(&app, one, "sign-in/begin", &from_orca()).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    assert_eq!(api_from(&app, one, "unlock/begin", &ticket).await, too_many);
+    assert_eq!(link_from(one).await, too_many);
+    assert_eq!(link_from(two).await.0, StatusCode::OK);
+
+    // Unlocking with success does not count as a failure; failures do.
+    for _ in 0..3 {
+        let ticket = unlock_ticket(&app, &cookie, 5).await;
+        let body = answer_unlock(&app, &mut key, &ticket).await;
+        let (st, _) = api_from(&app, one, "unlock/finish", &body).await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+    }
+    let ticket = unlock_ticket(&app, &cookie, 5).await;
+    let good = answer_unlock(&app, &mut key, &ticket).await;
+    let mut bad = good.clone();
+    bad["ticket"] = json!("made up");
+    bad["ceremony"] = json!("made up");
+    for _ in 0..30 {
+        let (st, _) = api_from(&app, one, "unlock/finish", &bad).await;
+        assert_eq!(st, StatusCode::GONE);
+    }
+    assert_eq!(api_from(&app, one, "unlock/finish", &good).await, too_many);
+    // It did not use the link up.
+    let (st, _) = api_from(&app, two, "unlock/finish", &good).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
 }

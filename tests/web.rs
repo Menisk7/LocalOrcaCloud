@@ -315,6 +315,29 @@ async fn pane_page_has_passkeys_card() {
     assert!(body.contains("rel=\"noopener\""));
 }
 
+/// The way a passkey unlocks the Management page shows only for who has one.
+#[tokio::test]
+async fn pane_page_unlocks_with_a_passkey() {
+    let (app, _, _) = test_app();
+    let req = Request::get("/app/admin").body(Body::empty()).unwrap();
+    let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
+    let body = http_body_util::BodyExt::collect(resp.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    for text in [
+        "me.passkeys_enabled && me.has_passkey",
+        "/web/api/admin/unlock-link",
+        "Use a passkey",
+        "or with your password and code",
+        "Confirm in your browser. This page unlocks by itself.",
+        "The link has expired. Try again.",
+    ] {
+        assert!(body.contains(text), "{text}");
+    }
+}
+
 #[tokio::test]
 async fn cloud_page_has_plugin_ui() {
     let (app, _, _) = test_app();

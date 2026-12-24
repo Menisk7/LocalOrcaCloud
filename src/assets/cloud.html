@@ -371,6 +371,7 @@
   // server now refuses OrcaSlicer's token, and OrcaSlicer signs itself out.
   async function signOut() {
     clearInterval(admTick);
+    openDialog?.close(null, false);
     await api("/web/api/signout", {method: "POST", body: JSON.stringify({slicer: true})});
     sessionStorage.clear();
     sessionStorage.setItem("loc_out", "1");
@@ -723,9 +724,13 @@
     }
     const same = JSON.stringify(list) === JSON.stringify(passkeys) && !passkeysFailed;
     passkeys = list; passkeysFailed = false;
+    me.has_passkey = list.length > 0;
     if (!same || force) paintPasskeys();
   }
-  window.addEventListener("focus", () => { if (onSettingsPage() && me && me.passkeys_enabled) loadPasskeys(); });
+  // On the management page it finds out that the first passkey was added in the browser meanwhile.
+  window.addEventListener("focus", () => {
+    if (me && me.passkeys_enabled && (onSettingsPage() || (onAdminPage() && !me.has_passkey))) loadPasskeys();
+  });
 
   // The dialog was out of date: two-step turned on elsewhere, or the passkey was removed elsewhere.
   async function afterPasskeyEnded(why) {
@@ -841,6 +846,8 @@
     totp_locked: "Too many wrong codes. Try again in 15 minutes.",
     too_many_attempts: "Too many attempts. Wait a minute and try again.",
     totp_not_set_up: "Set up two-step verification in Settings first.",
+    no_passkey: "You have no passkey any more. Use your password and code.",
+    not_found: "Passkeys are turned off on this server. Use your password and code.",
   };
   // Answers that end the action instead of explaining it: the dialog closes with {ended: code}.
   const ENDS = new Set(["locked", "not_admin", "not_found"]);
@@ -914,14 +921,56 @@
     await reloadAdmin(); toast("That account no longer exists.");
   }
 
-  async function unlockDialog() {
+  // How long the server keeps a link to unlock, and how often to look whether it was used.
+  const UNLOCK_LINK_MS = 5 * 60 * 1000, UNLOCK_POLL_MS = 2000;
+  // Turns the open unlock dialog `dlg` into the one that waits for the browser, and closes it with the outcome.
+  function waitForPasskey(dlg, link) {
+    const form = dlg.back.firstElementChild, url = link.href;
+    form.querySelector(".form").remove();
+    form.querySelector("[type=submit]").remove();
+    form.querySelector(".msg").textContent = "";
+    // OrcaSlicer keeps a link to its own address inside this tab, so the button is only for another address.
+    const other = link.origin !== location.origin;
+    form.querySelector("#unlock-body").innerHTML = `<p role="status">Confirm in your browser. This page unlocks by itself.</p>
+      <div class="keyrow"><div class="keyline" id="unlock-link">${esc(url)}</div>
+        <button type="button" class="btn" id="unlock-copy" data-copy="unlock-link">Copy link</button></div>
+      ${other ? `<p style="margin-top:10px"><a class="btn primary" id="unlock-open" href="${esc(url)}" target="_blank" rel="noopener">Open in browser</a></p>` : ""}`;
+    form.querySelector("#unlock-open, #unlock-copy").focus();
+    if (other) { try { window.open(url, "_blank", "noopener"); } catch {} }
+
+    const end = performance.now() + UNLOCK_LINK_MS;
+    let timer = 0, asking = false;
+    const isOpen = () => openDialog === dlg;
+    async function look() {
+      if (asking || !isOpen()) return;
+      asking = true; clearTimeout(timer);
+      const r = await api("/web/api/me").catch(() => null);
+      const now = r && r.ok ? await r.json().catch(() => null) : null;
+      asking = false;
+      if (!isOpen()) return;
+      if (r && r.status === 401) { dlg.close(null, false); return toHandoff(); }
+      if (now && now.role !== "admin") return dlg.close({ended: "not_admin"});
+      // The server says 0 unless the unlock is live by its own clock.
+      if (now && now.elevated_until > 0) return dlg.close({unlocked: true});
+      if (performance.now() >= end) return dlg.close({expired: true});
+      timer = setTimeout(look, UNLOCK_POLL_MS);
+    }
+    timer = setTimeout(look, UNLOCK_POLL_MS);
+    window.addEventListener("focus", look);
+    return () => { clearTimeout(timer); window.removeEventListener("focus", look); };
+  }
+
+  async function unlockDialog(error) {
+    const withPasskey = me.passkeys_enabled && me.has_passkey;
     let minutes = 5;
     const choices = [[5, "5 min"], [10, "10 min"], [15, "15 min"], [480, "8 hours"]];
     const pending = dialog({title: "Unlock account actions",
-      html: `<div class="label" style="margin-top:12px">UNLOCK FOR</div>
+      html: `${withPasskey ? `<div id="unlock-body">` : ""}<div class="label" style="margin-top:12px">UNLOCK FOR</div>
         <div class="segs" id="unlock-mins" role="group" aria-label="Unlock for">${choices.map(([m, t]) =>
           `<button type="button" data-m="${m}" aria-pressed="${m === minutes}" class="${m === minutes ? "on" : ""}">${t}</button>`).join("")}</div>
-        <p id="unlock-note" style="min-height:20px"></p>`,
+        <p id="unlock-note" style="min-height:20px"></p>${withPasskey ? `
+        <button type="button" class="btn primary" id="unlock-pk">Use a passkey</button>
+        <p style="margin-top:14px">or with your password and code</p></div>` : ""}`,
       fields: [{id: "password", label: "Password", type: "password", placeholder: "Password", autocomplete: "current-password"}, codeField],
       submit: "Unlock",
       onSubmit: async (v, setError) => {
@@ -939,8 +988,30 @@
       });
       document.getElementById("unlock-note").textContent = minutes === 480 ? "This page stays unlocked on this PC for 8 hours." : "";
     });
+    const dlg = openDialog;
+    let stopWaiting = () => {};
+    if (withPasskey) dlg.back.querySelector("#unlock-pk").onclick = async e => {
+      const pk = e.currentTarget, ok = dlg.back.querySelector("[type=submit]"), msg = dlg.back.querySelector(".msg");
+      if (ok.disabled) return;  // the password is being checked
+      pk.disabled = ok.disabled = true; msg.textContent = "";
+      let link = null, why = "";
+      try {
+        const r = await dialogPost("/web/api/admin/unlock-link", {minutes});
+        if (r.ok) link = webLink((await r.json()).url);
+        else why = await errOf(r);
+      } catch (err) { if (err === SESSION_ENDED) return; }
+      if (openDialog !== dlg) return;
+      if (link) { stopWaiting = waitForPasskey(dlg, link); return; }
+      if (why === "not_admin") return dlg.close({ended: why});
+      if (why === "no_passkey") me.has_passkey = false;  // the next dialog leaves the button out
+      pk.disabled = ok.disabled = false; pk.focus();
+      msg.textContent = UNLOCK_ERRORS[why] || GENERIC;
+    };
+    if (error) dlg.back.querySelector(".msg").textContent = error;
     const done = await pending;
+    stopWaiting();
     if (!done) return;
+    if (done.expired) return unlockDialog("The link has expired. Try again.");
     if (done.ended) return endedBy(done.ended);
     if (done.relocked) { if (adm) adm.until = 0; paintAdmin("adm-unlock"); return toast("Locked."); }
     await reloadAdmin("adm-lock");
@@ -1085,7 +1156,7 @@
             <button id="adm-open" class="${adm.open ? "on" : ""}" aria-pressed="${adm.open}" ${locked ? "disabled" : ""}>Open</button>
             <button id="adm-closed" class="${adm.open ? "" : "on"}" aria-pressed="${!adm.open}" ${locked ? "disabled" : ""}>Closed</button></div></div></div>
       <div class="card sect"><div class="label">ACCOUNTS</div>${adm.accounts.map(a => accountRow(a, locked)).join("")}</div>`;
-    document.getElementById("adm-unlock")?.addEventListener("click", unlockDialog);
+    document.getElementById("adm-unlock")?.addEventListener("click", () => unlockDialog());
     document.getElementById("adm-lock")?.addEventListener("click", lockNow);
     document.getElementById("adm-open").onclick = () => { if (!adm.open) setSignups(true); };
     document.getElementById("adm-closed").onclick = () => { if (adm.open) setSignups(false); };

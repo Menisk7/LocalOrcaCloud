@@ -4,14 +4,16 @@ mod common;
 
 use common::soft_key::{SoftKey, replay, said_from};
 use common::{CHALLENGE, NOW_MS, VERIFIER};
-use localorcacloud::accounts::{self, AccountError, VerifiedLogin};
+use localorcacloud::accounts::{self, AccountError, Role, VerifiedLogin};
 use localorcacloud::db::{self, Db, lock};
 use localorcacloud::passkeys::{
     self, CEREMONY_TTL_MS, MAX_PENDING, MAX_PER_ACCOUNT, OrcaSignIn, PasskeyError, Passkeys,
-    SignedIn,
+    SignedIn, UNLOCK_TTL_MS, UnlockRequest,
 };
-use localorcacloud::tokens;
-use webauthn_rs::prelude::{RegisterPublicKeyCredential, Url, Uuid, WebauthnError};
+use localorcacloud::{admin, tokens, totp, twostep, web};
+use webauthn_rs::prelude::{
+    PublicKeyCredential, RegisterPublicKeyCredential, Url, Uuid, WebauthnError,
+};
 
 const ORIGIN: &str = "https://orca.example.org";
 const PW: &str = "correct horse battery";
@@ -723,4 +725,490 @@ fn open_sign_ins_do_not_block_adding() {
     pk.begin_add(&db, NOW_MS, &ticket).unwrap();
     // Expired ones make room.
     pk.begin_sign_in(NOW_MS + CEREMONY_TTL_MS, orca()).unwrap();
+}
+
+// Unlocking the account actions of a pane session.
+
+fn two_step(db: &Db, uid: &str) {
+    let setup = twostep::begin_setup(db, &common::TEST_KEY, NOW_MS, uid, "duck").unwrap();
+    let secret = data_encoding::BASE32_NOPAD
+        .decode(setup.secret.as_bytes())
+        .unwrap();
+    let code = totp::code_at(&secret, totp::step_at(NOW_MS));
+    twostep::confirm_setup(db, &common::TEST_KEY, NOW_MS, uid, &code).unwrap();
+}
+
+/// An admin with two-step verification.
+fn admin_account(db: &Db, name: &str) -> String {
+    let uid = account(db, name);
+    two_step(db, &uid);
+    accounts::set_role(db, name, Role::Admin).unwrap();
+    uid
+}
+
+/// Opens a pane session; returns its token hash.
+fn pane(db: &Db, uid: &str) -> String {
+    let handoff = web::issue_handoff(db, NOW_MS, uid, "desk").unwrap();
+    let cookie = web::redeem_handoff(db, NOW_MS, &handoff).unwrap().unwrap();
+    web::session(db, NOW_MS, &cookie)
+        .unwrap()
+        .unwrap()
+        .token_hash
+}
+
+/// The ticket of a link that unlocks the pane session `session`.
+fn unlock_link(pk: &Passkeys, db: &Db, uid: &str, session: &str, minutes: i64) -> String {
+    let request = UnlockRequest {
+        user_id: uid.into(),
+        token_hash: session.into(),
+        epoch: admin::unlock_epoch(db, session).unwrap(),
+        minutes,
+    };
+    pk.issue_unlock_ticket(NOW_MS, request).unwrap()
+}
+
+/// Opens the link and answers with `key`; returns the ceremony and the answer.
+async fn answer_unlock(
+    pk: &Passkeys,
+    db: &Db,
+    now: i64,
+    ticket: &str,
+    key: &mut SoftKey,
+) -> (String, PublicKeyCredential) {
+    let mut started = pk.begin_unlock(db, now, ticket).unwrap();
+    // A key that ignores which passkeys the server asked for.
+    started.options.public_key.allow_credentials.clear();
+    let answer = key.get(ORIGIN, &started.options).await;
+    (started.ceremony, answer)
+}
+
+async fn unlock_with(
+    pk: &Passkeys,
+    db: &Db,
+    now: i64,
+    ticket: &str,
+    key: &mut SoftKey,
+) -> Result<(), PasskeyError> {
+    let (ceremony, answer) = answer_unlock(pk, db, now, ticket, key).await;
+    pk.finish_unlock(db, now, ticket, &ceremony, &answer)
+}
+
+fn elevated(db: &Db, session: &str) -> i64 {
+    lock(db)
+        .query_row(
+            "SELECT elevated_until FROM web_sessions WHERE token_hash = ?1",
+            [session],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// What is stored of all passkeys and pane sessions.
+fn stored(db: &Db) -> Vec<String> {
+    let conn = lock(db);
+    let mut stmt = conn
+        .prepare(
+            "SELECT id || credential || ifnull(last_used_at, '-') FROM passkeys
+             UNION ALL
+             SELECT token_hash || elevated_until || ' ' || unlock_epoch FROM web_sessions",
+        )
+        .unwrap();
+    let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+    rows.map(Result::unwrap).collect()
+}
+
+/// An admin `duck` with a passkey that counts and one pane session.
+async fn admin_with_key() -> (Passkeys, Db, String, String, SoftKey) {
+    let (pk, db) = server();
+    let uid = admin_account(&db, "duck");
+    let mut key = SoftKey::new();
+    key.counts = true;
+    let key = add_with(&pk, &db, &uid, key).await;
+    let session = pane(&db, &uid);
+    (pk, db, uid, session, key)
+}
+
+#[tokio::test]
+async fn unlocks_only_that_session_for_the_chosen_minutes() {
+    let (pk, db, uid, session, mut key) = admin_with_key().await;
+    let other = pane(&db, &uid);
+    let teal = admin_account(&db, "teal");
+    let teals = pane(&db, &teal);
+    for (n, minutes) in admin::UNLOCK_MINUTES.into_iter().enumerate() {
+        let now = NOW_MS + n as i64;
+        let ticket = unlock_link(&pk, &db, &uid, &session, minutes);
+        let (ceremony, answer) = answer_unlock(&pk, &db, now, &ticket, &mut key).await;
+        pk.finish_unlock(&db, now, &ticket, &ceremony, &answer)
+            .unwrap();
+        assert_eq!(elevated(&db, &session), now + minutes * 60_000);
+        assert_eq!(
+            passkeys::list(&db, &uid).unwrap()[0].last_used_at,
+            Some(now)
+        );
+    }
+    assert_eq!((elevated(&db, &other), elevated(&db, &teals)), (0, 0));
+    assert_eq!(codes(&db), 0);
+}
+
+#[tokio::test]
+async fn unlock_options_name_the_accounts_passkeys() {
+    let (pk, db, uid, session, key) = admin_with_key().await;
+    let teal = account(&db, "teal");
+    add(&pk, &db, &teal).await;
+    let ticket = unlock_link(&pk, &db, &uid, &session, 480);
+    let started = pk.begin_unlock(&db, NOW_MS, &ticket).unwrap();
+    assert_eq!((started.username.as_str(), started.minutes), ("duck", 480));
+    assert_eq!(pk.unlocker(&db, NOW_MS, &ticket).unwrap().username, "duck");
+    assert!(pk.unlocker(&db, NOW_MS, "made up").is_none());
+    let v = serde_json::to_value(&started.options).unwrap();
+    assert!(v.get("mediation").is_none());
+    let v = &v["publicKey"];
+    assert_eq!(v["rpId"], "orca.example.org");
+    assert_eq!(v["userVerification"], "required");
+    let allowed = started.options.public_key.allow_credentials;
+    assert_eq!(allowed.len(), 1);
+    assert_eq!(
+        allowed[0].id,
+        key.passkey.as_ref().unwrap().credential_id.to_vec()
+    );
+}
+
+/// Makes a link and answers it, runs `change`, and finishes: nothing may be
+/// unlocked or written. The link itself is dead too.
+async fn change_during_unlock(change: impl FnOnce(&Db, &str, &str)) {
+    let (pk, db, uid, session, mut key) = admin_with_key().await;
+    let ticket = unlock_link(&pk, &db, &uid, &session, 480);
+    let (ceremony, answer) = answer_unlock(&pk, &db, NOW_MS, &ticket, &mut key).await;
+    change(&db, &uid, &session);
+    let before = stored(&db);
+    assert_eq!(
+        pk.finish_unlock(&db, NOW_MS, &ticket, &ceremony, &answer),
+        Err(PasskeyError::NoLongerOpen)
+    );
+    assert_eq!(
+        pk.begin_unlock(&db, NOW_MS, &ticket).err(),
+        Some(PasskeyError::NoLongerOpen)
+    );
+    assert_eq!(stored(&db), before);
+}
+
+#[tokio::test]
+async fn lock_after_the_link_wins() {
+    change_during_unlock(|db, _, session| admin::lock(db, session).unwrap()).await;
+}
+
+#[tokio::test]
+async fn unlock_is_dead_after_sign_out() {
+    let gone = |db: &Db, _: &str, session: &str| {
+        lock(db)
+            .execute("DELETE FROM web_sessions WHERE token_hash = ?1", [session])
+            .unwrap();
+    };
+    change_during_unlock(gone).await;
+    change_during_unlock(|db, uid, _| {
+        admin::sign_out(db, uid, uid).unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn unlock_is_dead_after_the_session_ran_out() {
+    change_during_unlock(|db, _, session| {
+        lock(db)
+            .execute(
+                "UPDATE web_sessions SET expires_at = ?1 WHERE token_hash = ?2",
+                (NOW_MS - 1, session),
+            )
+            .unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn unlock_is_dead_after_a_reset() {
+    change_during_unlock(|db, _, _| {
+        accounts::reset_password(db, "duck").unwrap();
+    })
+    .await;
+}
+
+/// Also when the account is an admin again by the time the link is used.
+#[tokio::test]
+async fn unlock_is_dead_after_demotion() {
+    change_during_unlock(|db, _, _| {
+        accounts::set_role(db, "duck", Role::User).unwrap();
+    })
+    .await;
+    change_during_unlock(|db, _, _| {
+        accounts::set_role(db, "duck", Role::User).unwrap();
+        accounts::set_role(db, "duck", Role::Admin).unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn unlock_is_dead_after_two_step_was_removed() {
+    change_during_unlock(|db, uid, _| {
+        twostep::remove(&lock(db), uid).unwrap();
+    })
+    .await;
+    change_during_unlock(|db, uid, _| {
+        twostep::remove(&lock(db), uid).unwrap();
+        two_step(db, uid);
+        accounts::set_role(db, "duck", Role::Admin).unwrap();
+    })
+    .await;
+    // The row is lost and the role stays (never through the server).
+    change_during_unlock(|db, _, _| {
+        lock(db).execute("DELETE FROM user_totp", []).unwrap();
+    })
+    .await;
+}
+
+/// Not even when that account is an admin with an unlock link of its own.
+#[tokio::test]
+async fn passkey_of_another_account_does_not_unlock() {
+    let (pk, db, uid, session, mut key) = admin_with_key().await;
+    let teal = admin_account(&db, "teal");
+    let mut teals = add(&pk, &db, &teal).await;
+    let teal_session = pane(&db, &teal);
+    let ducks = unlock_link(&pk, &db, &uid, &session, 5);
+    let teals_link = unlock_link(&pk, &db, &teal, &teal_session, 5);
+    let before = stored(&db);
+    let (ceremony, mut answer) = answer_unlock(&pk, &db, NOW_MS, &ducks, &mut teals).await;
+    // The signature does not cover the user handle, so it can be swapped.
+    answer.response.user_handle = Some(Uuid::parse_str(&uid).unwrap().as_bytes().to_vec());
+    assert_eq!(
+        pk.finish_unlock(&db, NOW_MS, &ducks, &ceremony, &answer),
+        Err(PasskeyError::Unknown)
+    );
+    // Teal's own ceremony does not go with duck's link.
+    let (ceremony, answer) = answer_unlock(&pk, &db, NOW_MS, &teals_link, &mut teals).await;
+    assert_eq!(
+        pk.finish_unlock(&db, NOW_MS, &ducks, &ceremony, &answer),
+        Err(PasskeyError::Expired)
+    );
+    assert_eq!(stored(&db), before);
+    // The failed tries did not use the link up.
+    unlock_with(&pk, &db, NOW_MS, &ducks, &mut key)
+        .await
+        .unwrap();
+}
+
+/// Neither kind of link, nor a sign-in, can be used for something else.
+#[tokio::test]
+async fn unlock_links_and_other_steps_do_not_mix() {
+    let (pk, db, uid, session, mut key) = admin_with_key().await;
+    let add_link = pk.issue_ticket(&db, NOW_MS, &login(&db, &uid)).unwrap();
+    let ticket = unlock_link(&pk, &db, &uid, &session, 5);
+    let expired = Some(PasskeyError::Expired);
+    assert_eq!(pk.begin_unlock(&db, NOW_MS, &add_link).err(), expired);
+    assert_eq!(pk.begin_add(&db, NOW_MS, &ticket).err(), expired);
+    let (ceremony, options) = pk.begin_sign_in(NOW_MS, orca()).unwrap();
+    let answer = key.get(ORIGIN, &options).await;
+    assert_eq!(
+        pk.finish_unlock(&db, NOW_MS, &ticket, &ceremony, &answer),
+        Err(PasskeyError::Expired)
+    );
+    let (ceremony, answer) = answer_unlock(&pk, &db, NOW_MS, &ticket, &mut key).await;
+    assert_eq!(
+        pk.finish_sign_in(&db, NOW_MS, &ceremony, &answer).err(),
+        Some(PasskeyError::Expired)
+    );
+    assert_eq!((elevated(&db, &session), codes(&db)), (0, 0));
+    // Making an unlock link left the link to add a passkey alone.
+    pk.begin_add(&db, NOW_MS, &add_link).unwrap();
+}
+
+#[tokio::test]
+async fn unlock_link_works_once() {
+    let (pk, db, uid, session, mut key) = admin_with_key().await;
+    let ticket = unlock_link(&pk, &db, &uid, &session, 5);
+    let (first, _) = answer_unlock(&pk, &db, NOW_MS, &ticket, &mut key).await;
+    // Starting again drops what was started before.
+    let (second, answer) = answer_unlock(&pk, &db, NOW_MS, &ticket, &mut key).await;
+    let expired = Err(PasskeyError::Expired);
+    assert_eq!(
+        pk.finish_unlock(&db, NOW_MS, &ticket, &first, &answer),
+        expired
+    );
+    pk.finish_unlock(&db, NOW_MS, &ticket, &second, &answer)
+        .unwrap();
+    lock(&db)
+        .execute("UPDATE web_sessions SET elevated_until = 0", [])
+        .unwrap();
+    assert_eq!(
+        pk.finish_unlock(&db, NOW_MS, &ticket, &second, &answer),
+        expired
+    );
+    assert_eq!(
+        pk.begin_unlock(&db, NOW_MS, &ticket).err(),
+        Some(PasskeyError::Expired)
+    );
+    assert_eq!(elevated(&db, &session), 0);
+}
+
+#[tokio::test]
+async fn unlock_ceremony_is_tried_once() {
+    let (pk, db, uid, session, mut key) = admin_with_key().await;
+    let ticket = unlock_link(&pk, &db, &uid, &session, 5);
+    let (ceremony, answer) = answer_unlock(&pk, &db, NOW_MS, &ticket, &mut key).await;
+    let mut wrong = answer.clone();
+    said_from(
+        &mut wrong.response.client_data_json,
+        "https://evil.example.net",
+    );
+    assert_eq!(
+        pk.finish_unlock(&db, NOW_MS, &ticket, &ceremony, &wrong),
+        Err(PasskeyError::Rejected(WebauthnError::InvalidRPOrigin))
+    );
+    assert_eq!(
+        pk.finish_unlock(&db, NOW_MS, &ticket, &ceremony, &answer),
+        Err(PasskeyError::Expired)
+    );
+    assert_eq!(elevated(&db, &session), 0);
+}
+
+#[tokio::test]
+async fn unlock_link_expires_after_five_minutes() {
+    let (pk, db, uid, session, mut key) = admin_with_key().await;
+    assert_eq!(UNLOCK_TTL_MS, 5 * 60_000);
+    let late = NOW_MS + UNLOCK_TTL_MS;
+    let ticket = unlock_link(&pk, &db, &uid, &session, 5);
+    // Started just in time, finished too late.
+    let (ceremony, answer) = answer_unlock(&pk, &db, late - 1, &ticket, &mut key).await;
+    assert!(pk.unlocker(&db, late, &ticket).is_none());
+    assert_eq!(
+        pk.finish_unlock(&db, late, &ticket, &ceremony, &answer),
+        Err(PasskeyError::Expired)
+    );
+    assert_eq!(
+        pk.begin_unlock(&db, late, &ticket).err(),
+        Some(PasskeyError::Expired)
+    );
+    assert_eq!(elevated(&db, &session), 0);
+    let ticket = unlock_link(&pk, &db, &uid, &session, 5);
+    unlock_with(&pk, &db, late - 1, &ticket, &mut key)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn newer_unlock_link_replaces_the_older() {
+    let (pk, db, uid, session, mut key) = admin_with_key().await;
+    let other = pane(&db, &uid);
+    let others = unlock_link(&pk, &db, &uid, &other, 5);
+    let old = unlock_link(&pk, &db, &uid, &session, 480);
+    let (ceremony, answer) = answer_unlock(&pk, &db, NOW_MS, &old, &mut key).await;
+    let new = unlock_link(&pk, &db, &uid, &session, 5);
+    assert_eq!(
+        pk.finish_unlock(&db, NOW_MS, &old, &ceremony, &answer),
+        Err(PasskeyError::Expired)
+    );
+    assert_eq!(
+        pk.begin_unlock(&db, NOW_MS, &old).err(),
+        Some(PasskeyError::Expired)
+    );
+    unlock_with(&pk, &db, NOW_MS, &new, &mut key).await.unwrap();
+    assert_eq!(elevated(&db, &session), NOW_MS + 5 * 60_000);
+    // The link of another pane session is left alone.
+    unlock_with(&pk, &db, NOW_MS, &others, &mut key)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn removed_passkey_cannot_unlock() {
+    let (pk, db, uid, session, mut key) = admin_with_key().await;
+    let ticket = unlock_link(&pk, &db, &uid, &session, 5);
+    let (ceremony, answer) = answer_unlock(&pk, &db, NOW_MS, &ticket, &mut key).await;
+    let id = passkeys::list(&db, &uid).unwrap()[0].id.clone();
+    assert!(passkeys::remove(&db, &uid, &id).unwrap());
+    let before = stored(&db);
+    assert_eq!(
+        pk.finish_unlock(&db, NOW_MS, &ticket, &ceremony, &answer),
+        Err(PasskeyError::Unknown)
+    );
+    // An empty list of passkeys would let the browser offer any.
+    assert_eq!(
+        pk.begin_unlock(&db, NOW_MS, &ticket).err(),
+        Some(PasskeyError::Unknown)
+    );
+    assert_eq!(stored(&db), before);
+    assert_eq!(elevated(&db, &session), 0);
+}
+
+#[tokio::test]
+async fn failed_unlock_changes_nothing() {
+    let (pk, db, uid, session, mut key) = admin_with_key().await;
+    let ticket = unlock_link(&pk, &db, &uid, &session, 5);
+    let before = stored(&db);
+    // Not verified by PIN or fingerprint.
+    key.verifies = false;
+    assert_eq!(
+        unlock_with(&pk, &db, NOW_MS, &ticket, &mut key).await,
+        Err(PasskeyError::Rejected(WebauthnError::UserNotVerified))
+    );
+    key.verifies = true;
+    // Signed for something else.
+    let (ceremony, mut answer) = answer_unlock(&pk, &db, NOW_MS, &ticket, &mut key).await;
+    let (_, options) = pk.begin_sign_in(NOW_MS, orca()).unwrap();
+    answer.response.signature = key.get(ORIGIN, &options).await.response.signature;
+    assert_eq!(
+        pk.finish_unlock(&db, NOW_MS, &ticket, &ceremony, &answer),
+        Err(PasskeyError::Rejected(WebauthnError::AuthenticationFailure))
+    );
+    // The stored passkey moved on while the browser was asking.
+    let (ceremony, answer) = answer_unlock(&pk, &db, NOW_MS, &ticket, &mut key).await;
+    lock(&db)
+        .execute("UPDATE passkeys SET credential = credential || ' '", [])
+        .unwrap();
+    let moved = stored(&db);
+    assert_eq!(
+        pk.finish_unlock(&db, NOW_MS, &ticket, &ceremony, &answer),
+        Err(PasskeyError::Unknown)
+    );
+    assert_eq!(stored(&db), moved);
+    lock(&db)
+        .execute("UPDATE passkeys SET credential = trim(credential)", [])
+        .unwrap();
+    assert_eq!(stored(&db), before);
+    unlock_with(&pk, &db, NOW_MS, &ticket, &mut key)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn lower_counter_does_not_unlock() {
+    let (pk, db, uid, session, mut key) = admin_with_key().await;
+    let mut cloned = SoftKey::new();
+    cloned.passkey = key.passkey.clone();
+    for _ in 0..2 {
+        let ticket = unlock_link(&pk, &db, &uid, &session, 5);
+        unlock_with(&pk, &db, NOW_MS, &ticket, &mut key)
+            .await
+            .unwrap();
+    }
+    admin::lock(&db, &session).unwrap();
+    let ticket = unlock_link(&pk, &db, &uid, &session, 5);
+    assert_eq!(
+        unlock_with(&pk, &db, NOW_MS, &ticket, &mut cloned).await,
+        Err(PasskeyError::Rejected(
+            WebauthnError::CredentialPossibleCompromise
+        ))
+    );
+    assert_eq!(elevated(&db, &session), 0);
+}
+
+/// Anyone can start a sign-in, so those must not take the places of unlocks.
+#[tokio::test]
+async fn open_sign_ins_do_not_block_unlocking() {
+    let (pk, db, uid, session, mut key) = admin_with_key().await;
+    for _ in 0..MAX_PENDING {
+        pk.begin_sign_in(NOW_MS, orca()).unwrap();
+    }
+    let ticket = unlock_link(&pk, &db, &uid, &session, 5);
+    unlock_with(&pk, &db, NOW_MS, &ticket, &mut key)
+        .await
+        .unwrap();
 }

@@ -256,7 +256,18 @@ async fn me(State(st): State<AppState>, WebSession(s): WebSession) -> Response {
         }
         None => 0,
     };
-    Json(json!({
+    let has_passkey = match &st.passkeys {
+        Some(_) => {
+            let (db, uid) = (st.db.clone(), s.user.id.clone());
+            match blocking(move || crate::passkeys::has_any(&db, &uid)).await {
+                Ok(Ok(has)) => Some(has),
+                Ok(Err(_)) => return internal_error(),
+                Err(r) => return r,
+            }
+        }
+        None => None,
+    };
+    let mut me = json!({
         "plugin_updates": plugin_updates,
         "plugins_enabled": st.plugins.is_some(),
         "passkeys_enabled": st.passkeys.is_some(),
@@ -268,8 +279,12 @@ async fn me(State(st): State<AppState>, WebSession(s): WebSession) -> Response {
         "totp_since": since,
         "elevated_until": elevated,
         "version": env!("CARGO_PKG_VERSION"),
-    }))
-    .into_response()
+    });
+    // Not there at all while passkeys are off.
+    if let Some(has) = has_passkey {
+        me["has_passkey"] = json!(has);
+    }
+    Json(me).into_response()
 }
 
 async fn profiles(State(st): State<AppState>, WebUser(u): WebUser) -> Response {

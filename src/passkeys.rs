@@ -1,9 +1,11 @@
-//! Passkeys: adding one to an account and signing in with one. `webauthn-rs`
+//! Passkeys: adding one to an account, signing in with one, and unlocking the
+//! account actions of the Management page with one. `webauthn-rs`
 //! does all the checking of what a browser sends; this keeps the passkeys and
 //! what was started but not finished yet. Time is Unix milliseconds, passed
 //! in by the caller.
 
-use crate::accounts::VerifiedLogin;
+use crate::accounts::{self, User, VerifiedLogin};
+use crate::admin::{self, AdminError};
 use crate::db::{Db, lock};
 use crate::tokens;
 use anyhow::Context;
@@ -13,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use webauthn_rs::prelude::{
     CreationChallengeResponse, CredentialID, DiscoverableAuthentication, Passkey,
-    PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential,
+    PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential,
     RequestChallengeResponse, Url, Uuid, Webauthn, WebauthnBuilder, WebauthnError,
 };
 use webauthn_rs_proto::ResidentKeyRequirement;
@@ -21,11 +23,13 @@ use webauthn_rs_proto::ResidentKeyRequirement;
 /// How long a link to add a passkey works, and how long the browser has to
 /// answer once a sign-in or registration was started.
 pub const CEREMONY_TTL_MS: i64 = 10 * 60_000;
+/// How long a link to unlock the account actions works.
+pub const UNLOCK_TTL_MS: i64 = 5 * 60_000;
 /// Passkeys one account can have.
 pub const MAX_PER_ACCOUNT: usize = 20;
-/// Sign-ins that can be open at the same time, and separately links and
-/// registrations: anyone can start a sign-in, and that must not keep people
-/// from adding a passkey.
+/// Sign-ins that can be open at the same time, and separately links and what
+/// was started with them: anyone can start a sign-in, and that must not keep
+/// people from adding a passkey or unlocking.
 pub const MAX_PENDING: usize = 4096;
 /// Characters kept of a passkey's name.
 const MAX_NAME: usize = 40;
@@ -44,6 +48,9 @@ pub enum PasskeyError {
     Unknown,
     /// The passkey is already stored, for this account or another one.
     AlreadyAdded,
+    /// Since the link to unlock was made, the pane session was locked or
+    /// ended, or its account is no longer an admin with two-step verification.
+    NoLongerOpen,
     Internal,
 }
 
@@ -93,12 +100,48 @@ struct Ticket {
     password_hash: String,
 }
 
+/// What a link to unlock was made for. All of it is settled when the link is
+/// made; the browser that opens the link has no say in it.
+#[derive(Clone)]
+pub struct UnlockRequest {
+    pub user_id: String,
+    /// The pane session that is to be unlocked, always one of `user_id`.
+    pub token_hash: String,
+    /// What `admin::unlock_epoch` gave for it when the link was asked for.
+    pub epoch: i64,
+    /// One of `admin::UNLOCK_MINUTES`.
+    pub minutes: i64,
+}
+
+/// A started unlock, for the page that asks to confirm it.
+pub struct UnlockStarted {
+    pub ceremony: String,
+    pub username: String,
+    pub minutes: i64,
+    pub options: RequestChallengeResponse,
+}
+
+/// A stored passkey as it was when an unlock with it was started.
+struct Stored {
+    id: String,
+    credential: String,
+    passkey: Passkey,
+}
+
 enum Step {
     Ticket(Ticket),
+    UnlockTicket(UnlockRequest),
     Add {
         /// The key of the ticket it was started with.
         ticket: String,
         state: Box<PasskeyRegistration>,
+    },
+    Unlock {
+        /// The key of the ticket it was started with.
+        ticket: String,
+        state: Box<PasskeyAuthentication>,
+        /// The account's passkeys, the ones `state` accepts.
+        stored: Vec<Stored>,
     },
     SignIn {
         state: Box<DiscoverableAuthentication>,
@@ -109,6 +152,23 @@ enum Step {
 impl Step {
     fn is_sign_in(&self) -> bool {
         matches!(self, Step::SignIn { .. })
+    }
+
+    fn ttl_ms(&self) -> i64 {
+        match self {
+            Step::UnlockTicket(_) | Step::Unlock { .. } => UNLOCK_TTL_MS,
+            _ => CEREMONY_TTL_MS,
+        }
+    }
+
+    /// Whether `newer` takes the place of this ticket: one link to add a
+    /// passkey per account, one link to unlock per pane session.
+    fn replaced_by(&self, newer: &Step) -> bool {
+        match (self, newer) {
+            (Step::Ticket(old), Step::Ticket(new)) => old.user_id == new.user_id,
+            (Step::UnlockTicket(old), Step::UnlockTicket(new)) => old.token_hash == new.token_hash,
+            _ => false,
+        }
     }
 }
 
@@ -156,27 +216,32 @@ impl Passkeys {
     }
 
     /// Keeps `step` until it is used or expires, and returns its token. A
-    /// ticket replaces the account's earlier one, and a registration the
-    /// earlier one of its ticket, so one account never takes more than two of
-    /// the places it shares with the others.
+    /// ticket replaces the earlier one of its account (to add a passkey) or
+    /// pane session (to unlock), and what is started with a ticket replaces
+    /// what was started with it before. So one account or pane session never
+    /// takes more than two of the places it shares with the others.
     fn keep(&self, now_ms: i64, step: Step) -> Result<String, PasskeyError> {
         let mut pending = self.pending();
         pending.retain(|_, p| p.expires_at > now_ms);
         match &step {
-            Step::Ticket(new) => {
-                let old = pending.iter().find_map(|(key, p)| match &p.step {
-                    Step::Ticket(t) if t.user_id == new.user_id => Some(key.clone()),
-                    _ => None,
-                });
+            Step::Ticket(_) | Step::UnlockTicket(_) => {
+                let old = pending
+                    .iter()
+                    .find(|(_, p)| p.step.replaced_by(&step))
+                    .map(|(key, _)| key.clone());
                 if let Some(old) = old {
                     pending.remove(&old);
-                    drop_registrations(&mut pending, &old);
+                    drop_started(&mut pending, &old);
                 }
             }
+            // The ticket may have been replaced since it was looked up.
             Step::Add { ticket, .. } => {
-                // It may have been replaced since `begin_add` looked it up.
                 live_ticket(&pending, now_ms, ticket)?;
-                drop_registrations(&mut pending, ticket);
+                drop_started(&mut pending, ticket);
+            }
+            Step::Unlock { ticket, .. } => {
+                live_unlock(&pending, now_ms, ticket)?;
+                drop_started(&mut pending, ticket);
             }
             Step::SignIn { .. } => {}
         }
@@ -189,7 +254,7 @@ impl Passkeys {
             return Err(PasskeyError::Busy);
         }
         let token = tokens::random_token();
-        let expires_at = now_ms + CEREMONY_TTL_MS;
+        let expires_at = now_ms + step.ttl_ms();
         pending.insert(tokens::sha256_hex(&token), Pending { expires_at, step });
         Ok(token)
     }
@@ -370,10 +435,7 @@ impl Passkeys {
             .optional()
             .map_err(internal)?
             .ok_or(PasskeyError::Unknown)?;
-        let mut passkey: Passkey = serde_json::from_str(&stored).map_err(|_| {
-            tracing::error!("cannot read the stored passkey {id}");
-            PasskeyError::Internal
-        })?;
+        let mut passkey = read_stored(&id, &stored)?;
         let result = self
             .webauthn
             .finish_discoverable_authentication_v2(cred, *state, &passkey)
@@ -387,11 +449,136 @@ impl Passkeys {
             orca,
         })
     }
+
+    /// A token for the link that unlocks what `request` says. The earlier
+    /// link of the same pane session stops working.
+    pub fn issue_unlock_ticket(
+        &self,
+        now_ms: i64,
+        request: UnlockRequest,
+    ) -> Result<String, PasskeyError> {
+        self.keep(now_ms, Step::UnlockTicket(request))
+    }
+
+    /// The account a link to unlock was made for, while the link works.
+    pub fn unlocker(&self, db: &Db, now_ms: i64, ticket: &str) -> Option<User> {
+        let key = tokens::sha256_hex(ticket);
+        let request = live_unlock(&self.pending(), now_ms, &key).ok()?;
+        accounts::find_by_id(db, &request.user_id).ok()
+    }
+
+    /// Starts an unlock. Only the account's own passkeys are asked for. The
+    /// ticket stays usable, so a cancelled prompt can be tried again; only the
+    /// unlock started last can be finished.
+    pub fn begin_unlock(
+        &self,
+        db: &Db,
+        now_ms: i64,
+        ticket: &str,
+    ) -> Result<UnlockStarted, PasskeyError> {
+        let key = tokens::sha256_hex(ticket);
+        let request = live_unlock(&self.pending(), now_ms, &key)?;
+        let (username, stored) = {
+            let conn = lock(db);
+            // `finish_unlock` decides; this tells before the browser asks.
+            admin::check_unlock(&conn, now_ms, &request.token_hash, request.epoch)
+                .map_err(not_open)?;
+            let username: String = conn
+                .query_row(
+                    "SELECT username FROM users WHERE id = ?1",
+                    [&request.user_id],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            let rows = conn
+                .prepare("SELECT id, credential FROM passkeys WHERE user_id = ?1")
+                .and_then(|mut st| {
+                    st.query_map([&request.user_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        .collect::<rusqlite::Result<Vec<(String, String)>>>()
+                })
+                .map_err(internal)?;
+            (username, rows)
+        };
+        let stored = stored
+            .into_iter()
+            .map(|(id, credential)| {
+                let passkey = read_stored(&id, &credential)?;
+                Ok(Stored {
+                    id,
+                    credential,
+                    passkey,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // With an empty list the browser would offer any passkey.
+        if stored.is_empty() {
+            return Err(PasskeyError::Unknown);
+        }
+        let passkeys: Vec<Passkey> = stored.iter().map(|s| s.passkey.clone()).collect();
+        let (options, state) = self
+            .webauthn
+            .start_passkey_authentication(&passkeys)
+            .map_err(internal)?;
+        let step = Step::Unlock {
+            ticket: key,
+            state: Box::new(state),
+            stored,
+        };
+        Ok(UnlockStarted {
+            ceremony: self.keep(now_ms, step)?,
+            username,
+            minutes: request.minutes,
+            options,
+        })
+    }
+
+    /// Checks the browser's answer and unlocks the pane session the ticket was
+    /// made for. The ticket is used up when this succeeds.
+    pub fn finish_unlock(
+        &self,
+        db: &Db,
+        now_ms: i64,
+        ticket: &str,
+        ceremony: &str,
+        cred: &PublicKeyCredential,
+    ) -> Result<(), PasskeyError> {
+        let key = tokens::sha256_hex(ticket);
+        let (state, stored) = match self.take(now_ms, ceremony)? {
+            Step::Unlock {
+                ticket,
+                state,
+                stored,
+            } if ticket == key => (state, stored),
+            _ => return Err(PasskeyError::Expired),
+        };
+        let result = self
+            .webauthn
+            .finish_passkey_authentication(cred, &state)
+            .map_err(|e| match e {
+                WebauthnError::CredentialNotFound => PasskeyError::Unknown,
+                e => PasskeyError::Rejected(e),
+            })?;
+        let mut used = stored
+            .into_iter()
+            .find(|s| s.passkey.cred_id() == result.cred_id())
+            .ok_or(PasskeyError::Unknown)?;
+        used.passkey.update_credential(&result);
+        // Held until the unlock is written: the ticket cannot be replaced or
+        // used a second time meanwhile.
+        let mut pending = self.pending();
+        let request = live_unlock(&pending, now_ms, &key)?;
+        store_unlock(db, now_ms, &request, &used)?;
+        pending.remove(&key);
+        Ok(())
+    }
 }
 
 /// Forgets what was started with the ticket `key`.
-fn drop_registrations(pending: &mut HashMap<String, Pending>, key: &str) {
-    pending.retain(|_, p| !matches!(&p.step, Step::Add { ticket, .. } if ticket == key));
+fn drop_started(pending: &mut HashMap<String, Pending>, key: &str) {
+    pending.retain(|_, p| match &p.step {
+        Step::Add { ticket, .. } | Step::Unlock { ticket, .. } => ticket != key,
+        _ => true,
+    });
 }
 
 fn live_ticket(
@@ -406,6 +593,36 @@ fn live_ticket(
         }) if *expires_at > now_ms => Ok(t.clone()),
         _ => Err(PasskeyError::Expired),
     }
+}
+
+/// Like `live_ticket`, for a link to unlock.
+fn live_unlock(
+    pending: &HashMap<String, Pending>,
+    now_ms: i64,
+    key: &str,
+) -> Result<UnlockRequest, PasskeyError> {
+    match pending.get(key) {
+        Some(Pending {
+            expires_at,
+            step: Step::UnlockTicket(request),
+        }) if *expires_at > now_ms => Ok(request.clone()),
+        _ => Err(PasskeyError::Expired),
+    }
+}
+
+/// Why the rules of an unlock refused it.
+fn not_open(e: AdminError) -> PasskeyError {
+    match e {
+        AdminError::NotAdmin | AdminError::Locked => PasskeyError::NoLongerOpen,
+        _ => PasskeyError::Internal,
+    }
+}
+
+fn read_stored(id: &str, credential: &str) -> Result<Passkey, PasskeyError> {
+    serde_json::from_str(credential).map_err(|_| {
+        tracing::error!("cannot read the stored passkey {id}");
+        PasskeyError::Internal
+    })
 }
 
 /// Whether the account has the passkey with this credential id.
@@ -522,6 +739,43 @@ fn store_use(
     Ok((username, code))
 }
 
+/// The last step of `finish_unlock`: unlocks the pane session and writes the
+/// used passkey back, both or neither. The passkey must still be the
+/// account's and as it was when the unlock was started. It is not when it was
+/// removed meanwhile, or when another use moved its counter on.
+fn store_unlock(
+    db: &Db,
+    now_ms: i64,
+    request: &UnlockRequest,
+    used: &Stored,
+) -> Result<(), PasskeyError> {
+    let updated = serde_json::to_string(&used.passkey).map_err(internal)?;
+    let mut conn = lock(db);
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(internal)?;
+    let UnlockRequest {
+        user_id,
+        token_hash,
+        epoch,
+        minutes,
+    } = request;
+    // First, so that a reset, which also removes the passkeys, is told as
+    // what it is.
+    admin::unlock_in(&tx, now_ms, token_hash, *epoch, *minutes).map_err(not_open)?;
+    let changed = tx
+        .execute(
+            "UPDATE passkeys SET credential = ?4, last_used_at = ?5
+             WHERE id = ?1 AND credential = ?2 AND user_id = ?3",
+            params![used.id, used.credential, user_id, updated, now_ms],
+        )
+        .map_err(internal)?;
+    if changed == 0 {
+        return Err(PasskeyError::Unknown);
+    }
+    tx.commit().map_err(internal)
+}
+
 /// A name as it is stored: one short line, never blank.
 fn clean_name(name: &str) -> String {
     let name: String = name.chars().filter(|c| !c.is_control()).collect();
@@ -549,6 +803,15 @@ pub fn list(db: &Db, user_id: &str) -> rusqlite::Result<Vec<PasskeyRow>> {
         })
     })?;
     rows.collect()
+}
+
+/// Whether the account has a passkey.
+pub fn has_any(db: &Db, user_id: &str) -> rusqlite::Result<bool> {
+    lock(db).query_row(
+        "SELECT EXISTS(SELECT 1 FROM passkeys WHERE user_id = ?1)",
+        [user_id],
+        |r| r.get(0),
+    )
 }
 
 /// The library has no way to ask a `Passkey` for this, but stores it.

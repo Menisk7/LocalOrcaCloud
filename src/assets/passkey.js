@@ -1,10 +1,12 @@
-// The two passkey pages: /passkey/add (a link from the OrcaCloud tab) and
-// /passkey/sign-in (opened by OrcaSlicer).
+// The three passkey pages: /passkey/add and /passkey/unlock (links from the
+// OrcaCloud tab) and /passkey/sign-in (opened by OrcaSlicer).
 (function () {
   "use strict";
   var $ = function (id) { return document.getElementById(id); };
   var adding = location.pathname === "/passkey/add";
-  var button = $(adding ? "add-go" : "sign-in-go");
+  var unlocking = location.pathname === "/passkey/unlock";
+  var step = adding ? "add" : unlocking ? "unlock" : "sign-in";
+  var button = $(step + "-go");
   // The server and the browser give up after some minutes. What was started
   // longer ago than this is not used for another try.
   var REUSE_MS = 4 * 60 * 1000;
@@ -24,6 +26,11 @@
     MESSAGES.expired = "This link has expired or was already used. Make a new one in the OrcaCloud tab.";
     MESSAGES.no_ticket = "Open the link from the OrcaCloud tab again. Reloading this page does not work.";
     MESSAGES.InvalidStateError = "This device already has a passkey for this account.";
+  } else if (unlocking) {
+    MESSAGES.expired = "This link has expired or was already used. Press Unlock in OrcaSlicer again.";
+    MESSAGES.no_ticket = "Open the link from the OrcaCloud tab again. Reloading this page does not work.";
+    MESSAGES.no_longer_open = "This link no longer works: account actions were locked, or you signed out, after it was made. Press Unlock in OrcaSlicer again.";
+    MESSAGES.unknown_passkey = "That passkey does not belong to this account, or it was removed. Try another one, or use your password and code in OrcaSlicer.";
   } else {
     MESSAGES.expired = "This took too long. Try again, or start again from OrcaSlicer.";
     MESSAGES.bad_request = "OrcaSlicer sent an invalid sign-in request. Return to OrcaSlicer and try again.";
@@ -77,7 +84,7 @@
 
   // Failures are thrown as {name, origin?}, like the browser's own errors.
   function post(path, body) {
-    return fetch("/passkey/api/" + (adding ? "add/" : "sign-in/") + path, {
+    return fetch("/passkey/api/" + step + "/" + path, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body)
@@ -103,7 +110,7 @@
 
   // What the page was opened with.
   var given = {};
-  if (adding) {
+  if (adding || unlocking) {
     given.ticket = new URLSearchParams(location.hash.slice(1)).get("t") || "";
     // Out of the address bar and the history.
     history.replaceState(null, "", location.pathname);
@@ -125,7 +132,7 @@
       if (!window.isSecureContext || !window.PublicKeyCredential || !navigator.credentials) {
         throw { name: "unsupported" };
       }
-      started = { at: Date.now(), ceremony: r.ceremony, username: r.username, options: decodeOptions(r.options) };
+      started = { at: Date.now(), ceremony: r.ceremony, username: r.username, minutes: r.minutes, options: decodeOptions(r.options) };
       return started;
     });
   }
@@ -135,10 +142,8 @@
     if (!credential) { throw { name: "NotAllowedError" }; }
     var body = { ceremony: started.ceremony, credential: encodeCredential(credential) };
     started = null;
-    if (adding) {
-      body.ticket = given.ticket;
-      body.name = $("name").value;
-    }
+    if (given.ticket) { body.ticket = given.ticket; }
+    if (adding) { body.name = $("name").value; }
     return post("finish", body);
   }
 
@@ -156,6 +161,31 @@
     }).then(finish).then(function () {
       $("add").hidden = true;
       say("Passkey added. You can close this page.", "");
+    }).catch(failed);
+  }
+
+  // Says what the link unlocks. Until that is on the page, the button only
+  // tries to load it again: nobody is asked to confirm something unread.
+  function showUnlock() {
+    button.disabled = true;
+    say("", "");
+    (given.ticket ? begin() : Promise.reject({ name: "no_ticket" })).then(function (s) {
+      $("unlock-account").textContent = "@" + s.username;
+      $("unlock-time").textContent = s.minutes === 480 ? "8 hours" : s.minutes + " minutes";
+      $("unlock-row").hidden = false;
+      button.disabled = false;
+    }).catch(failed);
+  }
+
+  function unlock() {
+    if ($("unlock-row").hidden) { showUnlock(); return; }
+    button.disabled = true;
+    say("Follow the steps your browser shows.", "");
+    begin().then(function (s) {
+      return navigator.credentials.get({ publicKey: s.options });
+    }).then(finish).then(function () {
+      $("unlock").hidden = true;
+      say("Unlocked. You can close this page and go back to OrcaSlicer.", "");
     }).catch(failed);
   }
 
@@ -203,6 +233,10 @@
       button.disabled = false;
       $("name").focus();
     }).catch(failed);
+  } else if (unlocking) {
+    $("unlock").hidden = false;
+    button.addEventListener("click", unlock);
+    showUnlock();
   } else {
     $("sign-in").hidden = false;
     button.addEventListener("click", function () { signIn(false); });
