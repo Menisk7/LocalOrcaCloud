@@ -133,5 +133,5 @@ OrcaSlicer starts** or you sign in again.
 
 `.github/workflows/image.yml` runs the tests and then builds and publishes
 multi-arch images (amd64 and arm64) to `ghcr.io/menisk7/localorcacloud`. A
-release tag such as `v0.3.0` is published as `0.3.0` and `0.3`; every push to
+release tag such as `v0.4.0` is published as `0.4.0` and `0.4`; every push to
 `main` is published as `latest`. In a fork it publishes to your own account.

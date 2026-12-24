@@ -21,8 +21,8 @@ If you use the ready-made image:
 docker compose pull && docker compose up -d
 ```
 
-The image line in `compose.yaml` names a release series, such as `0.3`. To
-move to a newer series, change that number first, e.g. `0.2` to `0.3` (see
+The image line in `compose.yaml` names a release series, such as `0.4`. To
+move to a newer series, change that number first, e.g. `0.3` to `0.4` (see
 [Image tags](#image-tags)).
 
 If you built it yourself:
@@ -41,11 +41,11 @@ docker compose exec localorcacloud /localorcacloud --version
 
 ## Image tags
 
-The ready-made `compose.yaml` asks for `ghcr.io/menisk7/localorcacloud:0.3`.
+The ready-made `compose.yaml` asks for `ghcr.io/menisk7/localorcacloud:0.4`.
 To use a different tag, change that line.
 
 | Tag | What you get |
 |---|---|
-| `0.3` | The newest release in the 0.3 series. Each update brings its fixes. To move to a newer series, change the number. |
-| `0.3.0` | Exactly that release. It never changes. |
+| `0.4` | The newest release in the 0.4 series. Each update brings its fixes. To move to a newer series, change the number. |
+| `0.4.0` | Exactly that release. It never changes. |
 | `latest` | The current state of `main`. It can contain changes that are not in a release yet. |
