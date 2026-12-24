@@ -42,8 +42,8 @@ Docker.
 
 If the server has [passkeys](passkeys.md) turned on, the sign-in window also
 has **Sign in with a passkey**. A passkey takes the place of the password and
-the code, so no code is asked. Admins still need two-step verification, and
-unlocking the Management page still needs password and code.
+the code, so no code is asked. Admins can also unlock the Management page with
+a passkey, but still need two-step verification turned on.
 
 ## Signing out
 
@@ -93,9 +93,10 @@ page.
 
 ## The Management page
 
-Account actions are locked at first. To unlock them, enter your password and a
-6-digit code, and choose how long the unlock lasts: 5 minutes, 10 minutes,
-15 minutes or 8 hours. Press **Lock now** to lock again at any time. The unlock
+Account actions are locked at first. To unlock them, choose how long the unlock
+lasts (5 minutes, 10 minutes, 15 minutes or 8 hours), then enter your password
+and a 6-digit code, or
+[use a passkey](passkeys.md#unlock-the-management-page) if you have one. Press **Lock now** to lock again at any time. The unlock
 only applies to the OrcaCloud tab on that PC.
 
 These need the unlock:

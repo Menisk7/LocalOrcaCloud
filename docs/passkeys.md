@@ -3,7 +3,8 @@
 [← Back to the README](../README.md)
 
 A passkey lets you sign in to OrcaSlicer with your fingerprint, a PIN or a
-security key, instead of typing your password and a code. It is optional and
+security key, instead of typing your password and a code. Admins can also
+[unlock the Management page](#unlock-the-management-page) with it. It is optional and
 off until you turn it on. Passwords keep working next to it.
 
 ## How signing in works
@@ -17,8 +18,8 @@ The browser has to run on the same PC as OrcaSlicer, because OrcaSlicer
 receives the result on a local port.
 
 A passkey replaces the password and the 6-digit code at sign-in. Admins still
-need [two-step verification](two-step-verification.md) turned on, and
-unlocking the Management page still needs password and code.
+need [two-step verification](two-step-verification.md) turned on. Signing in
+with a passkey does not unlock the Management page; that is a step of its own.
 
 ## What you need
 
@@ -88,6 +89,23 @@ used up.
 
 Each account can have up to 20 passkeys. Remove one in the same place with
 **Remove**; that also asks for your password.
+
+## Unlock the Management page
+
+Admins who have a passkey can use it instead of their password and code:
+
+1. On the [Management page](two-step-verification.md#the-management-page)
+   press **Unlock** and choose for how long.
+2. Press **Use a passkey**. Your browser opens a page of your server. If it
+   does not, press **Open in browser**, or copy the link into your browser.
+3. The page says which account it unlocks and for how long. Press **Unlock
+   with a passkey** and confirm.
+
+The Management page then unlocks by itself. The link works once, for 5
+minutes, and only for the OrcaCloud tab it was made in. **Lock now** and
+signing out void it too. Only confirm it if you just pressed Unlock yourself.
+
+Your password and code keep working there.
 
 ## Which passkeys work
 
